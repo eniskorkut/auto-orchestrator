@@ -1,0 +1,5 @@
+# Direct runtime requirements from upstream tag v1.6.0.
+requests>=2.28
+loguru>=0.7
+PyYAML>=6.0
+yt-dlp[default]==2026.8.19

@@ -22,6 +22,69 @@ class GlobalInstallTests(unittest.TestCase):
         self.assertIn("id: 'auto-orchestrator'",(self.home/'.config/opencode/plugins/auto_orchestrator.js').read_text())
         self.assertTrue((self.home/'.gemini/config/skills/auto-orchestrator/SKILL.md').exists())
         self.assertTrue((self.home/'.gemini/config/agents/auto_explorer/agent.md').exists())
+
+    def test_web_research_skill_bundle_installs_for_each_global_platform(self):
+        self.run_install()
+        execute(self.home, {'cursor'})
+        source = Path(__file__).resolve().parents[1] / '.agents/skills/web-research'
+        expected = {p.relative_to(source).as_posix()
+                    for p in source.rglob('*') if p.is_file() and not p.is_symlink()}
+        roots = (
+            self.home/'.codex/skills/web-research',
+            self.home/'.config/opencode/skills/web-research',
+            self.home/'.gemini/config/skills/web-research',
+            self.home/'.gemini/antigravity-cli/skills/web-research',
+            self.home/'.cursor/skills/web-research',
+        )
+        for root in roots:
+            actual = {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}
+            self.assertEqual(expected, actual, str(root))
+            for relative in ('SKILL.md', 'scripts/web_research.py',
+                             'scripts/lib/pipeline.py', 'references/research-runbook.md',
+                             'THIRD_PARTY_NOTICES.md'):
+                self.assertEqual((root/relative).read_bytes(),
+                                 (source/relative).read_bytes(),
+                                 f'{root}: {relative}')
+            for relative in expected:
+                self.assertEqual((root/relative).read_bytes(),
+                                 (source/relative).read_bytes(),
+                                 f'{root}: {relative}')
+                source_mode = (source/relative).stat().st_mode & 0o777
+                if os.name != 'nt' and source_mode & 0o111:
+                    self.assertEqual((root/relative).stat().st_mode & 0o777,
+                                     source_mode, f'{root}: {relative}')
+
+    def test_global_uninstall_preserves_preexisting_identical_skill_file(self):
+        source = Path(__file__).resolve().parents[1] / '.agents/skills/web-research'
+        relative = 'scripts/web_research.py'
+        existing = self.home/'.codex/skills/web-research'/relative
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes((source/relative).read_bytes())
+        self.run_install()
+        self.run_install(uninstall=True)
+        self.assertTrue(existing.is_file())
+        self.assertEqual(existing.read_bytes(), (source/relative).read_bytes())
+        self.assertFalse((self.home/'.codex/skills/web-research/SKILL.md').exists())
+
+    def test_global_reinstall_preserves_preexisting_obsolete_skill_file(self):
+        self.run_install()
+        obsolete = self.home/'.codex/skills/web-research/scripts/preexisting-obsolete.py'
+        obsolete.write_text('pre-existing file', encoding='utf-8')
+        manifest_path = self.home/'.auto-orchestrator/auto-orchestrator-global-manifest.json'
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest['files'][str(obsolete)] = hashlib.sha256(obsolete.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+        self.run_install()
+        self.assertEqual(obsolete.read_text(encoding='utf-8'), 'pre-existing file')
+
+    def test_global_legacy_manifest_uninstall_removes_generated_skill(self):
+        self.run_install()
+        manifest_path = self.home/'.auto-orchestrator/auto-orchestrator-global-manifest.json'
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest.pop('created')
+        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+        self.run_install(uninstall=True)
+        self.assertFalse((self.home/'.codex/skills/web-research/SKILL.md').exists())
     def test_idempotent(self):
         self.run_install()
         self.run_install()
@@ -40,12 +103,17 @@ class GlobalInstallTests(unittest.TestCase):
         self.run_install(uninstall=True)
         self.assertIn('Keep security checks.',path.read_text())
         self.assertNotIn(BEGIN,path.read_text())
+        self.assertFalse((self.home/'.codex/skills/web-research/SKILL.md').exists())
     def test_preserves_modified_files_on_uninstall(self):
         self.run_install()
         path=self.home/'.config/opencode/agents/auto_tester.md'
         path.write_text('my customization')
+        web_skill = self.home/'.config/opencode/skills/web-research/scripts/web_research.py'
+        web_skill.write_text('my web research customization', encoding='utf-8')
         notes=self.run_install(uninstall=True)
         self.assertTrue(path.exists())
+        self.assertEqual(web_skill.read_text(encoding='utf-8'),
+                         'my web research customization')
         self.assertIn('preserved modified file','\n'.join(notes))
         self.assertFalse((self.home/'.gemini/config/skills/auto-orchestrator/SKILL.md').exists())
     def test_collision_is_preflighted(self):
@@ -158,6 +226,7 @@ class GlobalInstallTests(unittest.TestCase):
         manifest = json.loads(manifest_path.read_text())
         manifest['files'][str(old.resolve())] = hashlib.sha256(
             old.read_bytes()).hexdigest()
+        manifest.setdefault('created', []).append(str(old.resolve()))
         manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
         notes = self.run_install()
         self.assertFalse(old.exists())
@@ -178,6 +247,7 @@ class GlobalInstallTests(unittest.TestCase):
         obsolete.write_text('obsolete integration\n', encoding='utf-8')
         manifest['files'][str(obsolete.resolve())] = hashlib.sha256(
             obsolete.read_bytes()).hexdigest()
+        manifest.setdefault('created', []).append(str(obsolete.resolve()))
         manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
         notes = self.run_install()
         self.assertEqual(skill.read_text(encoding='utf-8'),

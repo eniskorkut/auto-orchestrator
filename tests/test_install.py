@@ -39,6 +39,20 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((self.dest/'.codex/skills/teamwork/SKILL.md').exists())
         self.assertTrue((self.dest/'.opencode/skills/teamwork/SKILL.md').exists())
         self.assertTrue((self.dest/'tools/perf.py').exists())
+        source = ROOT/'.agents/skills/web-research'
+        installed = self.dest/'.agents/skills/web-research'
+        expected = {p.relative_to(source).as_posix()
+                    for p in source.rglob('*') if p.is_file() and not p.is_symlink()}
+        actual = {p.relative_to(installed).as_posix()
+                  for p in installed.rglob('*') if p.is_file()}
+        self.assertEqual(expected, actual)
+        for relative in expected:
+            self.assertEqual((installed/relative).read_bytes(),
+                             (source/relative).read_bytes(), relative)
+            source_mode = (source/relative).stat().st_mode & 0o777
+            if os.name != 'nt' and source_mode & 0o111:
+                self.assertEqual((installed/relative).stat().st_mode & 0o777,
+                                 source_mode, relative)
 
     def test_opencode_project_install_has_plugin_and_trusted_helpers(self):
         self.call('opencode')
@@ -94,6 +108,32 @@ class InstallerTests(unittest.TestCase):
         self.call('opencode')
         self.assertFalse((self.dest/'.codex').exists())
         self.assertFalse((self.dest/'.agents/agents').exists())
+        self.assertTrue((self.dest/'.agents/skills/web-research/SKILL.md').is_file())
+
+    def test_project_reinstall_prunes_obsolete_web_research_files(self):
+        self.call('all')
+        relative = '.agents/skills/web-research/scripts/obsolete.py'
+        obsolete = self.dest/relative
+        obsolete.write_text('obsolete managed file', encoding='utf-8')
+        manifest_path = self.dest/MANIFEST_RELATIVE
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest['files'][relative] = hashlib.sha256(obsolete.read_bytes()).hexdigest()
+        manifest['created'].append(relative)
+        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+        self.call('opencode')
+        self.assertFalse(obsolete.exists())
+
+    def test_project_reinstall_preserves_preexisting_obsolete_web_research_file(self):
+        self.call('all')
+        relative = '.agents/skills/web-research/scripts/preexisting-obsolete.py'
+        preexisting = self.dest/relative
+        preexisting.write_text('pre-existing file', encoding='utf-8')
+        manifest_path = self.dest/MANIFEST_RELATIVE
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest['files'][relative] = hashlib.sha256(preexisting.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+        self.call('opencode')
+        self.assertEqual(preexisting.read_text(encoding='utf-8'), 'pre-existing file')
 
     def test_scoped_reinstall_preserves_other_platform_integration(self):
         self.call('all')
@@ -118,7 +158,9 @@ class InstallerTests(unittest.TestCase):
         self.call('opencode')
         generated = self.dest/'tools/dashboard.py'
         modified = self.dest/'tools/dashboard_assets/app.css'
+        modified_skill = self.dest/'.agents/skills/web-research/scripts/web_research.py'
         modified.write_text('user customization', encoding='utf-8')
+        modified_skill.write_text('user customization', encoding='utf-8')
         self.assertTrue(generated.is_file())
         dry = dict(uninstall(self.dest, dry_run=True))
         self.assertTrue(generated.is_file())
@@ -126,7 +168,10 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(dry['tools/dashboard.py'], 'would-remove')
         result = dict(uninstall(self.dest))
         self.assertFalse(generated.exists())
+        self.assertFalse((self.dest/'.agents/skills/web-research/SKILL.md').exists())
         self.assertEqual(modified.read_text(encoding='utf-8'),
+                         'user customization')
+        self.assertEqual(modified_skill.read_text(encoding='utf-8'),
                          'user customization')
         self.assertEqual(result['tools/dashboard_assets/app.css'], 'preserved')
         self.assertEqual(user_file.read_text(), 'user notes')

@@ -88,6 +88,27 @@ def skill_files()->dict[str,bytes]:
     root=ROOT/'.agents/skills/auto-orchestrator'
     return {p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink() and not p.parent.is_symlink()}
 
+def web_research_skill_files()->dict[str,bytes]:
+    root=ROOT/'.agents/skills/web-research'
+    return {p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink() and not p.parent.is_symlink()}
+
+def web_research_skill_modes()->dict[str,int]:
+    root=ROOT/'.agents/skills/web-research'
+    return {p.relative_to(root).as_posix():p.stat().st_mode & 0o777
+            for p in root.rglob('*')
+            if p.is_file() and not p.is_symlink() and not p.parent.is_symlink()
+            and p.stat().st_mode & 0o111}
+
+def web_research_global_roots(home:Path,platforms:set[str])->tuple[Path,...]:
+    roots=[]
+    if 'codex' in platforms: roots.append(home/'.codex/skills/web-research')
+    if 'opencode' in platforms: roots.append(home/'.config/opencode/skills/web-research')
+    if 'antigravity' in platforms:
+        roots.extend((home/'.gemini/config/skills/web-research',
+                      home/'.gemini/antigravity-cli/skills/web-research'))
+    if 'cursor' in platforms: roots.append(home/'.cursor/skills/web-research')
+    return tuple(roots)
+
 def grill_skill_files()->dict[str,bytes]:
     root=ROOT/'.agents/skills/grill-me'
     return {p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
@@ -120,12 +141,16 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
     skills=skill_files()
     def skills_at(base):
         for path,content in skills.items(): files[base/path]=content
+    web_research=web_research_skill_files()
+    def web_research_at(base):
+        for path,content in web_research.items(): files[base/path]=content
     dashboard=dashboard_files()
     def dashboard_at(base):
         for path,content in dashboard.items(): files[base/path]=content
     if 'codex' in platforms:
         codex=home/'.codex'
         skills_at(codex/'skills/auto-orchestrator')
+        web_research_at(codex/'skills/web-research')
         for path,content in grill_skill_files().items():
             files[codex/'skills/grill-me'/path]=content
         for path,content in codex_skill_files().items():
@@ -164,6 +189,7 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
     if 'opencode' in platforms:
         oc=home/'.config/opencode'
         skills_at(oc/'skills/auto-orchestrator')
+        web_research_at(oc/'skills/web-research')
         for path,content in grill_skill_files().items():
             files[oc/'skills/grill-me'/path]=content
         for source in (ROOT/'.opencode/agents').glob('*.md'):
@@ -190,6 +216,8 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
     if 'antigravity' in platforms:
         gemini=home/'.gemini'
         skills_at(gemini/'config/skills/auto-orchestrator')
+        web_research_at(gemini/'config/skills/web-research')
+        web_research_at(gemini/'antigravity-cli/skills/web-research')
         # Native /grill-me and /teamwork-preview stay authoritative. Our
         # non-native interview is installed under a distinct name so it cannot
         # shadow the native command.
@@ -225,6 +253,7 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
         # does not attest the workspace. Never enable global telemetry hooks.
         cursor=home/'.cursor'
         skills_at(cursor/'skills/auto-orchestrator')
+        web_research_at(cursor/'skills/web-research')
         for path,content in grill_skill_files().items():
             files[cursor/'skills/grill-me'/path]=content
         for source in (ROOT/'.cursor/agents').glob('*.md'):
@@ -284,6 +313,15 @@ def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:s
     guard_path(home,manifest_path)
     old=json.loads(manifest_path.read_text(encoding='utf-8')) if manifest_path.exists() else {'files':{},'guidance':[]}
     old_files=old.get('files',{})
+    raw_created=old.get('created')
+    if raw_created is None:
+        # Older manifests had no ownership field; retain their existing cleanup
+        # behavior while new manifests preserve identical pre-existing files.
+        old_created=set(old_files)
+    elif isinstance(raw_created,list) and all(isinstance(item,str) for item in raw_created):
+        old_created=set(raw_created)
+    else:
+        raise InstallError('Invalid global file ownership manifest')
     notes=[]
     old_hook_injections=old.get('hook_injections',{})
     if not isinstance(old_hook_injections,dict):
@@ -309,6 +347,9 @@ def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:s
         remove_files=[]
         for name,checksum in old_files.items():
             path=Path(name)
+            if name not in old_created:
+                if path.exists(): notes.append('preserved pre-existing file: '+str(path))
+                continue
             if path.is_file() and sha(path.read_bytes())==checksum:
                 remove_files.append(path)
             elif path.exists():
@@ -325,6 +366,10 @@ def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:s
         return notes+['removed '+str(len(remove_files))+' managed files (dry-run='+str(dry_run)+')']
     if not platforms: raise InstallError('Choose a platform')
     files=installed_map(home,platforms,opencode_version,codex_model)
+    skill_modes=web_research_skill_modes()
+    executable_modes={base/relative:mode
+                      for base in web_research_global_roots(home,platforms)
+                      for relative,mode in skill_modes.items()}
     # Existing Codex configuration is never silently overwritten; detect
     # settings that could prevent native hooks or desired subagent behavior.
     if 'codex' in platforms:
@@ -381,7 +426,7 @@ def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:s
     obsolete=[]
     for name,checksum in old_files.items():
         path=Path(name)
-        if path in files or not path.is_file():
+        if name not in old_created or path in files or not path.is_file():
             continue
         if not _prunable_global(path,roots):
             continue
@@ -392,15 +437,29 @@ def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:s
         before=path.read_text(encoding='utf-8') if path.exists() else ''
         edits.append((path,with_guidance(before)))
     new_files=dict(old_files)
-    for path,content in files.items():new_files[str(path)]=sha(content)
-    for path in obsolete:new_files.pop(str(path),None)
+    new_created=set(old_created)
+    for path,content in files.items():
+        name=str(path)
+        new_files[name]=sha(content)
+        if path.is_file():
+            if name not in old_created: new_created.discard(name)
+        else:
+            new_created.add(name)
+    for path in obsolete:
+        new_files.pop(str(path),None)
+        new_created.discard(str(path))
     new_guidance=sorted(set(old.get('guidance',[]))|{str(path) for path in guides})
     if not dry_run:
         for path,content in files.items():
             path.parent.mkdir(parents=True,exist_ok=True)
-            if path.is_file() and path.read_bytes()!=content:
+            existed=path.is_file()
+            managed_before=existed and old_files.get(str(path))==sha(path.read_bytes())
+            if existed and path.read_bytes()!=content:
                 shutil.copy2(path,path.with_name(path.name+'.bak'))
             path.write_bytes(content)
+            mode=executable_modes.get(path)
+            if mode is not None and (not existed or managed_before):
+                path.chmod(mode)
         for path in obsolete:
             path.unlink()
             notes.append('pruned obsolete managed integration: '+str(path))
@@ -410,7 +469,8 @@ def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:s
         for path,content in hook_edits:
             path.write_text(content,encoding='utf-8')
         manifest_path.parent.mkdir(parents=True,exist_ok=True)
-        manifest_path.write_text(json.dumps({'files':new_files,'guidance':new_guidance,'hook_injections':hook_injections},indent=2),encoding='utf-8')
+        manifest_path.write_text(json.dumps({'files':new_files,'created':sorted(new_created),
+                                             'guidance':new_guidance,'hook_injections':hook_injections},indent=2),encoding='utf-8')
     return notes+[('would install' if dry_run else 'installed')+' '+str(len(files))+' files',
             'Restart IDE and trust hooks; native subagent/model execution still requires manual testing.']
 

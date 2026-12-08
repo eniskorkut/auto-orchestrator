@@ -57,6 +57,10 @@ def _managed_relative(relative: str) -> bool:
 
 def _prunable_for_selection(relative: str, selected: set[str]) -> bool:
     """Do not remove another platform's integration on a scoped install."""
+    # The Web Research bundle is shared and always included in the source list,
+    # so obsolete, unchanged files in that bundle can be pruned on any install.
+    if relative.startswith('.agents/skills/web-research/'):
+        return True
     owners = (
         ('.codex/', 'codex'),
         ('.opencode/', 'opencode'),
@@ -101,7 +105,8 @@ def rendered(source:Path, target:Path)->str:
 
 
 def write_file(dest: Path, text: str, dry_run: bool, force: bool = False,
-               managed: bool = False, backup: bool = False) -> str:
+               managed: bool = False, backup: bool = False,
+               mode: int | None = None) -> str:
     existed = dest.is_file()
     if existed:
         old_bytes = dest.read_bytes()
@@ -117,11 +122,15 @@ def write_file(dest: Path, text: str, dry_run: bool, force: bool = False,
             if force or backup:
                 shutil.copy2(dest, dest.with_name(dest.name + '.bak'))
             dest.write_bytes(text.encode('utf-8'))
+            if mode is not None:
+                dest.chmod(mode)
     elif dest.exists():
         raise Conflict(f'Not a normal file: {dest}')
     elif not dry_run:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(text.encode('utf-8'))
+        if mode is not None:
+            dest.chmod(mode)
     return 'updated' if existed else 'created'
 
 
@@ -294,6 +303,10 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
         return target/source.relative_to(ROOT)
     sources = [ROOT/'.agents/skills/auto-orchestrator/SKILL.md']
     sources.extend(sorted((ROOT/'.agents/skills/auto-orchestrator/references').glob('*.md')))
+    web_research = ROOT/'.agents/skills/web-research'
+    sources.extend(sorted(
+        p for p in web_research.rglob('*')
+        if p.is_file() and not p.is_symlink() and not p.parent.is_symlink()))
     if selected & {'codex', 'opencode', 'cursor'}:
         sources.append(ROOT/'.agents/skills/grill-me/SKILL.md')
     if 'antigravity' in selected:
@@ -322,6 +335,13 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
 
     outputs: list[tuple[Path, str]] = [
         (destination(source), rendered(source, target)) for source in sources]
+    web_research_root = ROOT/'.agents/skills/web-research'
+    executable_modes = {
+        destination(source): source.stat().st_mode & 0o777
+        for source in sources
+        if source.is_relative_to(web_research_root)
+        and source.stat().st_mode & 0o111
+    }
     if 'antigravity' in selected:
         grill = ROOT/'.agents/skills/ao-grill-me/SKILL.md'
         if grill.is_file():
@@ -392,14 +412,15 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
             continue
         dest = target / relative
         guard_dest(target, dest)
-        if dest.is_file() and _sha256_file(dest) == checksum:
+        if relative in old_created and dest.is_file() and _sha256_file(dest) == checksum:
             obsolete.append(relative)
     for dest, text in outputs:
         relative = dest.relative_to(target).as_posix()
         existed = dest.is_file()
         managed_update = _managed_relative(relative) and managed(relative, dest)
         state = write_file(dest, text, dry_run, force_generated,
-                           managed_update, backup=managed_update)
+                           managed_update, backup=managed_update,
+                           mode=executable_modes.get(dest))
         results.append((relative, state))
         records[relative] = {
             'sha256': _sha256_bytes(text.encode('utf-8')),

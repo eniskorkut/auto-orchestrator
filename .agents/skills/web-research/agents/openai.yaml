@@ -1,0 +1,8 @@
+interface:
+  display_name: "Web Research"
+  short_description: "Search current web sources, platform-native content, and recent discussion with citations."
+  default_prompt: "Research this question using primary web sources and public platform evidence. Cite direct sources and state coverage limits."
+  brand_color: "#3266CC"
+
+policy:
+  allow_implicit_invocation: true

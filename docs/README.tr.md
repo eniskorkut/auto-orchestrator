@@ -67,7 +67,7 @@ python3.11 tools/install.py \
 
 Kurulum şunları oluşturur:
 
-- `.agents/skills/` altında ortak skill'ler;
+- `.agents/skills/` altında ortak skill'ler (Web Research dâhil);
 - `.opencode/agents/`, `.opencode/commands/` ve `.opencode/skills/`;
 - `.opencode/plugins/auto_orchestrator.js` (OpenCode V2 plugin'i);
 - `tools/` altında CLI, dashboard ve V8.0 runtime modülleri;
