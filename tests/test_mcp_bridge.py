@@ -88,7 +88,8 @@ class FakeClock:
         time.sleep(0.01)
 
 
-def wait_until(predicate, timeout: float = 5.0) -> bool:
+# Generous deadline for CI: Windows runners are slow at file I/O and subprocess start-up.
+def wait_until(predicate, timeout: float = 20.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -290,11 +291,14 @@ class GatewayBackedTests(unittest.TestCase):
         self.gw.stop()
         self._tmp.cleanup()
 
-    def make_bridge(self, depth: str | None = None) -> mb.Bridge:
+    def make_bridge(self, depth: str | None = None, *, real_time: bool = False) -> mb.Bridge:
+        """``real_time`` uses the wall clock: a fake clock expires a wait_seconds budget after a
+        dozen instant polls, so a slow gateway (Windows CI) would be reported unfinished."""
         env = {"AO_PLATFORM": "claude"}
         if depth is not None:
             env["AO_A2A_DEPTH"] = depth
-        return mb.Bridge(self.root, self.home, env=env, now=self.clock.now, sleep=self.clock.sleep)
+        clock = {} if real_time else {"now": self.clock.now, "sleep": self.clock.sleep}
+        return mb.Bridge(self.root, self.home, env=env, **clock)
 
     def wait_done(self, task_id: str, agent: str = "codex.subagent") -> dict:
         found: dict = {}
@@ -324,16 +328,18 @@ class GatewayBackedTests(unittest.TestCase):
         self.assertEqual(task["metadata"]["platform"], "codex")
 
     def test_delegate_wait_returns_final_text_and_state(self):
-        result = self.bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "say hi",
-                                                    "wait": True, "wait_seconds": 60})
+        bridge = self.make_bridge(depth="1", real_time=True)
+        result = bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "say hi",
+                                               "wait": True, "wait_seconds": 60})
         self.assertFalse(result["isError"])
         self.assertEqual(result["structuredContent"]["state"], "TASK_STATE_COMPLETED")
         self.assertTrue(result["structuredContent"]["finished"])
         self.assertIn("fake result for codex.subagent", text_of(result))
 
     def test_delegate_passes_model_and_effort_to_executor(self):
-        result = self.bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "x",
-                                                    "wait": True, "model": "codex-x", "effort": "high"})
+        bridge = self.make_bridge(depth="1", real_time=True)
+        result = bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "x",
+                                               "wait": True, "model": "codex-x", "effort": "high"})
         self.assertFalse(result["isError"])
         self.assertEqual(self.executor.calls[-1]["model"], "codex-x")
         self.assertEqual(self.executor.calls[-1]["effort"], "high")

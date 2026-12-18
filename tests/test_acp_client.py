@@ -880,14 +880,118 @@ def _wait_for_pidfile(path: str, timeout: float = 10.0) -> int:
     raise AssertionError("child never wrote its pid")
 
 
-def _pid_gone(pid: int) -> bool:
+ERROR_ACCESS_DENIED = 5
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+STILL_ACTIVE = 259  # GetExitCodeProcess value of a process that has not exited
+
+
+def _windows_kernel32():
+    """kernel32 with the argtypes/restypes needed for 64-bit handles (Windows only)."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def _windows_pid_alive(pid: int, kernel32) -> bool:
+    """Ask the process handle, never signal. Exited processes are reported by GetExitCodeProcess."""
+    import ctypes
+
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        # ERROR_INVALID_PARAMETER means no such pid (gone). ERROR_ACCESS_DENIED means it exists.
+        return getattr(ctypes, "get_last_error", lambda: 0)() == ERROR_ACCESS_DENIED
+    try:
+        code = ctypes.c_ulong(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.pointer(code)):
+            return True  # cannot tell: report alive so the caller fails instead of passing silently
+        return code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _pid_alive(pid: int, *, os_name: str | None = None, kernel32=None) -> bool:
+    """Whether ``pid`` names a running process on POSIX and on Windows.
+
+    ``os.kill(pid, 0)`` is not a liveness probe on Windows: signal 0 is CTRL_C_EVENT, and for an
+    exited pid it raises OSError (WinError 87), not ProcessLookupError.
+    """
+    if (os.name if os_name is None else os_name) == "nt":
+        return _windows_pid_alive(pid, kernel32 if kernel32 is not None else _windows_kernel32())
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return True
-    except PermissionError:
         return False
-    return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _pid_gone(pid: int) -> bool:
+    return not _pid_alive(pid)
+
+
+class _FakeKernel32:
+    """Stands in for kernel32 so the Windows liveness branch runs on any OS. ``exit_codes`` maps
+    live pids to the value GetExitCodeProcess reports for them."""
+
+    def __init__(self, exit_codes: dict[int, int], *, get_exit_ok: bool = True):
+        self.exit_codes = exit_codes
+        self.get_exit_ok = get_exit_ok
+        self.closed: list[int] = []
+
+    def OpenProcess(self, access, inherit, pid):
+        return 1000 + pid if pid in self.exit_codes else 0
+
+    def GetExitCodeProcess(self, handle, pointer):
+        pointer.contents.value = self.exit_codes[handle - 1000]
+        return 1 if self.get_exit_ok else 0
+
+    def CloseHandle(self, handle):
+        self.closed.append(handle)
+        return 1
+
+
+class PidLivenessTests(unittest.TestCase):
+    def test_windows_running_process_is_alive_and_handle_closed(self):
+        fake = _FakeKernel32({42: STILL_ACTIVE})
+        self.assertTrue(_pid_alive(42, os_name="nt", kernel32=fake))
+        self.assertEqual(fake.closed, [1042])
+
+    def test_windows_exited_process_is_gone(self):
+        fake = _FakeKernel32({42: 1})  # TerminateProcess exit code
+        self.assertFalse(_pid_alive(42, os_name="nt", kernel32=fake))
+        self.assertEqual(fake.closed, [1042])
+
+    def test_windows_unknown_pid_is_gone(self):
+        fake = _FakeKernel32({})
+        with mock.patch("ctypes.get_last_error", return_value=87, create=True):  # ERROR_INVALID_PARAMETER
+            self.assertFalse(_pid_alive(42, os_name="nt", kernel32=fake))
+
+    def test_windows_access_denied_means_alive(self):
+        fake = _FakeKernel32({})
+        with mock.patch("ctypes.get_last_error", return_value=ERROR_ACCESS_DENIED, create=True):
+            self.assertTrue(_pid_alive(42, os_name="nt", kernel32=fake))
+
+    def test_windows_query_failure_reports_alive(self):
+        fake = _FakeKernel32({42: 0}, get_exit_ok=False)
+        self.assertTrue(_pid_alive(42, os_name="nt", kernel32=fake))
+
+    def test_real_child_is_alive_then_gone(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            self.assertTrue(_pid_alive(child.pid))
+        finally:
+            child.kill()
+            child.wait(timeout=10)
+        self.assertTrue(_pid_gone(child.pid))
 
 
 class CancelRunTests(IsolatedRunCase):
@@ -947,7 +1051,9 @@ class CancelRunTests(IsolatedRunCase):
             elapsed = time.monotonic() - started
         self.assertEqual(result["stop_reason"], "cancelled")
         self.assertIsNone(result["error"])
-        self.assertLess(elapsed, 5)
+        # Elapsed time includes starting the child Python, which is slow on Windows runners;
+        # the bound only has to show the cancel did not wait for the 30 s timeout.
+        self.assertLess(elapsed, 15 if os.name == "nt" else 5)
         self.assertTrue(_pid_gone(_wait_for_pidfile(pidfile)), "child is still running after cancel")
 
     @unittest.skipIf(os.name == "nt", "SIGTERM is not ignorable-by-script on Windows")

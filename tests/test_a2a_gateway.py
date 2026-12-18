@@ -151,7 +151,9 @@ class CancellableExecutor:
                 "warnings": []}
 
 
-def wait_for(predicate, timeout: float = 5.0) -> bool:
+# Positive waits use generous deadlines: Windows CI runners are slow at file I/O and thread start-up.
+# A passing wait returns as soon as the predicate holds, so the deadline only matters on failure.
+def wait_for(predicate, timeout: float = 20.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -207,7 +209,7 @@ class GatewayTestCase(unittest.TestCase):
     def task_state(self, task_id: str, agent: str = "codex.subagent") -> str:
         return self.client.get_task(agent, task_id)["status"]["state"]
 
-    def wait_state(self, task_id: str, state: str, agent: str = "codex.subagent", timeout: float = 5.0) -> dict:
+    def wait_state(self, task_id: str, state: str, agent: str = "codex.subagent", timeout: float = 20.0) -> dict:
         self.assertTrue(wait_for(lambda: self.task_state(task_id, agent) == state, timeout),
                         f"task {task_id} never reached {state}")
         return self.client.get_task(agent, task_id)
@@ -426,7 +428,9 @@ class GatewayTaskTests(GatewayTestCase):
             states = [self.task_state(t) for t in ids]
             return states.count(proto.TASK_STATE_WORKING) == 3 and states.count(proto.TASK_STATE_SUBMITTED) == 1
 
-        self.assertTrue(wait_for(settled), "expected 3 working and 1 queued")
+        self.assertTrue(wait_for(settled, timeout=30),
+                        "expected 3 working and 1 queued, got "
+                        f"{[self.task_state(t) for t in ids]}")
         self.assertTrue(wait_for(lambda: self.executor.active == 3), "three executors never overlapped")
         time.sleep(0.2)  # the queued task must not reach the executor while all slots are busy
         self.assertEqual(self.executor.active, 3)
