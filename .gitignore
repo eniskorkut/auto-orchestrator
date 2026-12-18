@@ -9,3 +9,8 @@ node_modules/
 test-results/
 playwright-report/
 blob-report/
+
+# Machine-specific MCP registrations written by tools/mcp_bridge.py register --apply
+/opencode.json
+/.mcp.json
+/.cursor/mcp.json
