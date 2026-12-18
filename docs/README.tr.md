@@ -15,6 +15,16 @@ kanıtlarını toplamak ve IDE değişse bile proje hafızasını sürdürmektir
 > Görseldeki tüm veriler sentetiktir ve arayüzde **DEMO DATA** olarak
 > etiketlenmiştir. Gerçek bir test sonucu veya performans ölçümü değildir.
 
+## Hızlı kurulum
+
+- Windows: `setup.cmd` dosyasına çift tıklayın ya da
+  `powershell -ExecutionPolicy Bypass -File setup.ps1` çalıştırın.
+- macOS / Linux: `./setup.sh`.
+
+Sihirbaz Python 3.11+, git ve IDE CLI'lerinizi kontrol eder, projeye kurar ve
+her değişiklikten önce sorar. `--dry-run` yalnızca planı yazdırır. Ayrıntılı
+kılavuz: [KURULUM.md](KURULUM.md) (Türkçe) ve [SETUP.md](SETUP.md) (İngilizce).
+
 ## 1. Ne işe yarar?
 
 - **Gereksinim netleştirme:** Riskli veya belirsiz işlerde tek seferde tek soru

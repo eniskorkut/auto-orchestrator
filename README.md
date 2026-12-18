@@ -15,6 +15,13 @@
 
 <p align="center"><em>Evidence console in demo mode. All data is synthetic and labelled <code>DEMO DATA</code>.</em></p>
 
+## Quick setup
+
+- Windows: double-click `setup.cmd`, or run `powershell -ExecutionPolicy Bypass -File setup.ps1`.
+- macOS / Linux: `./setup.sh`.
+
+The wizard checks Python 3.11+, git and your IDE CLIs, installs into a project, and asks before every change. `--dry-run` only prints the plan. Full guide: [docs/KURULUM.md](docs/KURULUM.md) (Turkish) and [docs/SETUP.md](docs/SETUP.md) (English).
+
 ## What it is
 
 Auto-Orchestrator is a local coordination layer for IDE-native coding agents. It
