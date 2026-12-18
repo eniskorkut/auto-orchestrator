@@ -5,17 +5,36 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
-from tools.install import (Conflict, END, MANIFEST_RELATIVE, START,
-                           V78_MODULES, V80_MODULES, install, uninstall)
+from unittest import mock
+from tools import doctor, install as install_module, model_registry
+from tools.install import (Conflict, END, IGNORE_LINES, MANIFEST_RELATIVE,
+                           START, V78_MODULES, V80_MODULES, V82_MODULES,
+                           install, uninstall)
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _fake_list_models(platform, *, runner=None, which=None, timeout=20.0):
+    """Hermetic stand-in for the real CLI listing: codex offers two models, others are missing."""
+    if platform != 'codex':
+        return {'platform': platform, 'status': 'missing', 'models': [], 'source': 'fake',
+                'cli_version': None, 'detail': 'not listed in tests'}
+    efforts = ['low', 'medium', 'high', 'xhigh', 'max']
+    return {'platform': 'codex', 'status': 'ok', 'source': 'fake', 'cli_version': '0', 'detail': 'fake', 'models': [
+        {'id': 'gpt-6-sol', 'display': 'GPT-6-Sol', 'efforts': efforts + ['ultra'], 'default_effort': 'medium', 'fixed_effort': False},
+        {'id': 'gpt-6-luna', 'display': 'GPT-6-Luna', 'efforts': efforts, 'default_effort': 'medium', 'fixed_effort': False},
+    ]}
 
 
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.dest=Path(self.temp.name)
+        patcher=mock.patch.object(model_registry,'list_models',_fake_list_models)
+        patcher.start(); self.addCleanup(patcher.stop)
 
     def tearDown(self):self.temp.cleanup()
 
@@ -426,4 +445,293 @@ class OpenCodeVersionTests(unittest.TestCase):
             self.assertIn('AutoOrchestratorPlugin',plugin.read_text())
             self.assertTrue(plugin.with_name('auto_orchestrator.js.bak').exists())
 
+
+REGISTRY_CODEX = ('[agents]\nenabled = true\n'
+                  'max_concurrent_threads_per_session = 3\n'
+                  'default_subagent_model = "gpt-6-luna"\n'
+                  'default_subagent_reasoning_effort = "max"\n')
+INHERIT_CODEX = '[agents]\nenabled = true\nmax_concurrent_threads_per_session = 3\n'
+
+
+class ModelVaultInstallTests(unittest.TestCase):
+    """Registry-rendered Codex models, gitignore upgrades and the vault flags.
+
+    Every test uses temporary target and home directories so the real home
+    (and its models.toml / vaults.json) is never read or written.
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.dest = Path(self.temp.name) / 'project'
+        self.dest.mkdir()
+        self.home_temp = tempfile.TemporaryDirectory()
+        self.home = Path(self.home_temp.name)
+        patcher = mock.patch.object(model_registry, 'list_models', _fake_list_models)
+        patcher.start(); self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.temp.cleanup()
+        self.home_temp.cleanup()
+
+    def write_project_models(self, data):
+        model_registry.write_scope(
+            self.dest / '.auto-orchestrator' / 'models.toml', data)
+
+    def call(self, platform='codex', mode='inherit', dry=False, **kwargs):
+        return install(self.dest, platform, mode, dry, False,
+                       home=self.home, **kwargs)
+
+    def test_registry_renders_codex_subagent_from_models_toml(self):
+        self.write_project_models(
+            {'codex': {'subagent': {'model': 'gpt-6-luna', 'effort': 'max'}}})
+        self.call(mode='registry')
+        self.assertEqual((self.dest / '.codex/config.toml').read_text(),
+                         REGISTRY_CODEX)
+
+    def test_registry_without_codex_subagent_behaves_like_inherit(self):
+        self.call(mode='registry')
+        self.assertEqual((self.dest / '.codex/config.toml').read_text(),
+                         INHERIT_CODEX)
+
+    def test_registry_reads_global_config_from_home(self):
+        model_registry.write_scope(
+            self.home / '.auto-orchestrator' / 'models.toml',
+            {'codex': {'subagent': {'model': 'gpt-6-luna', 'effort': 'max'}}})
+        self.call(mode='registry')
+        self.assertEqual((self.dest / '.codex/config.toml').read_text(),
+                         REGISTRY_CODEX)
+
+    def test_registry_invalid_models_toml_is_refused_before_writes(self):
+        path = self.dest / '.auto-orchestrator' / 'models.toml'
+        path.parent.mkdir(parents=True)
+        path.write_text('[codex\nsubagent = ', encoding='utf-8')
+        with self.assertRaises(Conflict):
+            self.call(mode='registry')
+        self.assertFalse((self.dest / 'AGENTS.md').exists())
+
+    def test_registry_reinstall_is_idempotent_and_not_a_conflict(self):
+        self.write_project_models(
+            {'codex': {'subagent': {'model': 'gpt-6-luna', 'effort': 'max'}}})
+        self.call(mode='registry')
+        results = dict(self.call(mode='registry'))
+        self.assertEqual(results['.codex/config.toml'], 'unchanged')
+        # A changed registry choice re-renders the managed file in place.
+        self.write_project_models(
+            {'codex': {'subagent': {'model': 'gpt-6-luna'}}})
+        results = dict(self.call(mode='registry'))
+        self.assertEqual(results['.codex/config.toml'], 'updated')
+        self.assertIn('default_subagent_model = "gpt-6-luna"',
+                      (self.dest / '.codex/config.toml').read_text())
+        self.assertNotIn('reasoning_effort',
+                         (self.dest / '.codex/config.toml').read_text())
+        # Switching back to the fixed modes also stays managed.
+        self.call(mode='inherit')
+        self.assertEqual((self.dest / '.codex/config.toml').read_text(),
+                         INHERIT_CODEX)
+        self.call(mode='luna-max')
+        self.call(mode='registry')
+
+    def test_user_codex_config_still_conflicts_with_registry(self):
+        path = self.dest / '.codex/config.toml'
+        path.parent.mkdir(parents=True)
+        path.write_text('[myconfig]\nimportant=true\n', encoding='utf-8')
+        with self.assertRaises(Conflict):
+            self.call(mode='registry')
+        self.assertEqual(path.read_text(), '[myconfig]\nimportant=true\n')
+
+    def test_v82_runtime_modules_are_copied(self):
+        self.call(platform='opencode')
+        for name in V82_MODULES:
+            source = ROOT / 'tools' / name
+            copied = self.dest / 'tools' / name
+            self.assertTrue(source.is_file(), name)
+            self.assertEqual(copied.read_bytes(), source.read_bytes(), name)
+
+    def test_gitignore_gets_models_toml_exception_and_uninstall_removes_it(self):
+        self.call(platform='opencode')
+        text = (self.dest / '.gitignore').read_text()
+        self.assertIn('!.auto-orchestrator/models.toml', text.splitlines())
+        self.assertIn('.auto-orchestrator/*', text.splitlines())
+        uninstall(self.dest)
+        self.assertFalse((self.dest / '.gitignore').exists())
+
+    def test_gitignore_upgrade_from_old_two_lines_is_idempotent(self):
+        gitignore = self.dest / '.gitignore'
+        gitignore.write_text('.env\n.auto-orchestrator/\n'
+                             '.auto-orchestrator/*\n'
+                             '!.auto-orchestrator/project.json\n',
+                             encoding='utf-8')
+        self.call(platform='opencode')
+        lines = gitignore.read_text().splitlines()
+        self.assertEqual(lines.count('!.auto-orchestrator/models.toml'), 1)
+        self.assertNotIn('.auto-orchestrator/', lines)
+        self.assertIn('.env', lines)
+        for line in IGNORE_LINES:
+            self.assertEqual(lines.count(line), 1, line)
+        results = dict(self.call(platform='opencode'))
+        self.assertEqual(results['.gitignore'], 'unchanged')
+
+    def test_gitignore_uninstall_keeps_user_lines_after_upgrade(self):
+        gitignore = self.dest / '.gitignore'
+        gitignore.write_text('.env\n', encoding='utf-8')
+        self.call(platform='opencode')
+        uninstall(self.dest)
+        self.assertEqual(gitignore.read_text(), '.env\n')
+
+    def test_vault_flag_creates_memory_index(self):
+        results = dict(self.call(platform='opencode', vault=True))
+        self.assertTrue((self.dest / '.vault/MEMORY.md').is_file())
+        self.assertEqual(results['.vault/MEMORY.md'], 'written')
+        ignore = (self.dest / '.gitignore').read_text()
+        self.assertNotIn('.vault', ignore)
+
+    def test_vault_central_creates_link_and_records_it_in_home(self):
+        central = Path(self.temp.name) / 'central'
+        try:
+            results = dict(self.call(platform='opencode',
+                                     vault_central=central))
+        except OSError as exc:
+            self.skipTest(f'symlink or junction not permitted: {exc}')
+        link = central.resolve() / self.dest.name
+        self.assertTrue(os.path.islink(link) or link.is_dir())
+        self.assertTrue((link / 'MEMORY.md').is_file())
+        self.assertIn(str(link), results)
+        self.assertIn(results[str(link)], ('symlink', 'junction', 'existing'))
+        recorded = json.loads((self.home / '.auto-orchestrator/vaults.json')
+                              .read_text(encoding='utf-8'))
+        self.assertEqual(recorded['vaults'][0]['link'], str(link))
+
+    def test_dry_run_vault_and_central_write_nothing(self):
+        central = Path(self.temp.name) / 'central'
+        results = dict(self.call(platform='opencode', dry=True, vault=True,
+                                 vault_central=central))
+        self.assertEqual(results['.vault/'], 'would-initialize')
+        self.assertEqual(results['.vault/MEMORY.md'], 'would-write')
+        self.assertEqual(results[str(central / self.dest.name)], 'would-link')
+        self.assertFalse((self.dest / '.vault').exists())
+        self.assertFalse((self.dest / '.gitignore').exists())
+        self.assertFalse(central.exists())
+        self.assertFalse((self.home / '.auto-orchestrator').exists())
+
+    def test_doctor_models_without_config_is_read_only_and_strict_fails(self):
+        import contextlib
+        import io
+        base = [ '--home', str(self.home), '--root', str(self.dest),
+                 '--platform', 'codex']
+        with contextlib.redirect_stdout(io.StringIO()):
+            without_models = doctor.main(base)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = doctor.main(base + ['--models'])
+        # Without --strict the exit code is the default readiness result.
+        self.assertEqual(code, without_models)
+        self.assertIn('no models configured', out.getvalue())
+        self.assertFalse((self.home / '.auto-orchestrator').exists())
+        self.assertFalse((self.dest / '.auto-orchestrator').exists())
+        with contextlib.redirect_stdout(io.StringIO()):
+            strict = doctor.main(['--home', str(self.home), '--root',
+                                  str(self.dest), '--platform', 'codex',
+                                  '--models', '--strict'])
+        self.assertNotEqual(strict, 0)
+
 if __name__=='__main__':unittest.main()
+
+
+class ModelsInstallTests(unittest.TestCase):
+    """--models-set, the deprecated luna alias, dry runs and the wizard gate.
+
+    Home is a temp directory (HOME/USERPROFILE patched) and the CLI listing is faked.
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.base = Path(self.temp.name)
+        self.dest = self.base / 'project'
+        self.dest.mkdir()
+        self.home = self.base / 'home'
+        self.home.mkdir()
+        patchers = [
+            mock.patch.object(model_registry, 'list_models', _fake_list_models),
+            mock.patch.dict(os.environ, {'HOME': str(self.home), 'USERPROFILE': str(self.home)}),
+        ]
+        for patcher in patchers:
+            patcher.start(); self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def project_models(self):
+        return self.dest / '.auto-orchestrator' / 'models.toml'
+
+    def test_registry_is_the_default_codex_model(self):
+        with mock.patch.object(install_module, 'install', return_value=[]) as fake:
+            with redirect_stdout(StringIO()):
+                install_module.main(['--target', str(self.dest), '--platform', 'codex', '--skip-models'])
+        self.assertEqual(fake.call_args.args[2], 'registry')
+
+    def test_models_set_writes_project_config_and_renders_it(self):
+        install_module.install(self.dest, 'codex', 'registry', False, False, home=self.home,
+                               models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertIn('codex', model_registry.read_scope(self.project_models()))
+        text = (self.dest / '.codex/config.toml').read_text()
+        self.assertIn('default_subagent_model = "gpt-6-luna"', text)
+        self.assertIn('default_subagent_reasoning_effort = "max"', text)
+
+    def test_invalid_models_set_refuses_before_any_write(self):
+        with self.assertRaises(Conflict):
+            install_module.install(self.dest, 'codex', 'registry', False, False, home=self.home,
+                                   models_set=['codex.subagent=gpt-6-nope'])
+        self.assertFalse(self.project_models().exists())
+        self.assertFalse((self.dest / 'AGENTS.md').exists())
+
+    def test_models_set_dry_run_writes_nothing_but_renders_the_choice(self):
+        install_module.install(self.dest, 'codex', 'registry', True, False, home=self.home,
+                               models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertFalse(self.project_models().exists())
+        self.assertFalse((self.dest / '.codex/config.toml').exists())
+
+    def test_luna_max_alias_writes_project_models_and_notes_deprecation(self):
+        err = StringIO()
+        with mock.patch.object(install_module, '_stdin_is_tty', return_value=False), \
+                redirect_stderr(err), redirect_stdout(StringIO()):
+            code = install_module.main(['--target', str(self.dest), '--platform', 'codex',
+                                        '--codex-model', 'luna-max'])
+        self.assertEqual(code, 0)
+        config = model_registry.read_scope(self.project_models())
+        self.assertEqual(config['codex']['subagent'], {'model': 'gpt-6-luna', 'effort': 'max'})
+        self.assertIn('deprecated', err.getvalue())
+        self.assertIn('default_subagent_model = "gpt-6-luna"',
+                      (self.dest / '.codex/config.toml').read_text())
+
+    def test_models_skill_is_installed(self):
+        install_module.install(self.dest, 'codex', 'registry', False, False, home=self.home)
+        self.assertTrue((self.dest / '.agents/skills/models/SKILL.md').is_file())
+        self.assertTrue((self.dest / '.agents/skills/auto-orchestrator/SKILL.md').is_file())
+
+    def test_wizard_runs_on_terminal_only_and_not_on_dry_run_or_skip(self):
+        def run(argv, tty):
+            with mock.patch.object(install_module, '_stdin_is_tty', return_value=tty), \
+                    mock.patch('tools.model_setup.interactive_setup', return_value=False) as wizard, \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                install_module.main(argv)
+            return wizard
+
+        base = ['--target', str(self.dest), '--platform', 'codex']
+        self.assertTrue(run(base, tty=True).called)
+        self.assertFalse(run(base, tty=False).called)
+        self.assertFalse(run(base + ['--dry-run'], tty=True).called)
+        self.assertFalse(run(base + ['--skip-models'], tty=True).called)
+
+    def test_wizard_change_rerenders_codex_config(self):
+        def wizard_sets_luna(**kwargs):
+            model_registry.write_scope(model_registry.project_config_path(self.dest),
+                                       {'codex': {'subagent': {'model': 'gpt-6-luna', 'effort': 'max'}}})
+            return True
+
+        with mock.patch.object(install_module, '_stdin_is_tty', return_value=True), \
+                mock.patch('tools.model_setup.interactive_setup', side_effect=wizard_sets_luna), \
+                redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            code = install_module.main(['--target', str(self.dest), '--platform', 'codex'])
+        self.assertEqual(code, 0)
+        self.assertIn('default_subagent_model = "gpt-6-luna"',
+                      (self.dest / '.codex/config.toml').read_text())

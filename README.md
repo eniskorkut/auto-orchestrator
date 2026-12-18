@@ -324,9 +324,27 @@ non-guarantees.
   interview instruction and wrote demo code; the underlying CLI interview was
   verified separately. Check command behavior in the actual TUI.
 
+## Models, memory and vault
+
+Per-platform orchestrator and subagent models live in `models.toml` (global
+and per project) and are verified against each CLI's own model list before
+dispatch. `install.py --vault` adds an Obsidian-compatible `.vault/` with
+decisions, tasks, an agent inbox and a capped `MEMORY.md`; `--vault-central DIR`
+links it into a central folder. Task cards stay under 2 KB, and the runner is
+ACP-first with a CLI fallback.
+
+```sh
+python3.11 tools/model_setup.py --root . --scope project
+python3.11 tools/install.py --target ../my-project --codex-model registry --vault
+python3.11 tools/doctor.py --models --root ../my-project
+```
+
+See [Memory, models and transport](docs/MEMORY_AND_MODELS.md).
+
 ## Documentation
 
 - [Getting started](docs/GETTING_STARTED.md)
+- [Memory, models and transport](docs/MEMORY_AND_MODELS.md)
 - [OpenCode V2 integration](docs/OPENCODE_V2.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Security and verification](docs/SECURITY.md)

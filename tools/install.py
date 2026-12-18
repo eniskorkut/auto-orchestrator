@@ -12,6 +12,16 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+import re
+
+try:
+    from tools import model_registry
+    from tools import model_setup
+    from tools import vault as vault_module
+except ImportError:  # run as ``python tools/install.py``: tools/ is sys.path[0]
+    import model_registry  # type: ignore
+    import model_setup  # type: ignore
+    import vault as vault_module  # type: ignore
 
 ROOT = Path(__file__).resolve().parents[1]
 START = '<!-- auto-orchestrator:begin -->'
@@ -22,8 +32,24 @@ For non-trivial development tasks, consult `.agents/skills/auto-orchestrator/SKI
 <!-- auto-orchestrator:end -->'''
 MODEL_SETTING = {
     'inherit': '[agents]\nenabled = true\nmax_concurrent_threads_per_session = 3\n',
-    'luna-max': '[agents]\nenabled = true\nmax_concurrent_threads_per_session = 3\ndefault_subagent_model = "gpt-6-luna"\ndefault_subagent_reasoning_effort = "max"\n',
 }
+# --codex-model registry (default) renders [agents] from .auto-orchestrator/models.toml.
+# No model id is hard-coded: with no codex.subagent configured it equals inherit.
+# luna-max is a deprecated alias that writes codex.subagent=gpt-6-luna:max into the
+# project models.toml and then renders via the registry.
+CODEX_MODEL_CHOICES = ('registry', 'inherit', 'luna-max')
+LUNA_ALIAS_SET = 'codex.subagent=gpt-6-luna:max'
+_CODEX_MANAGED_RE = re.compile(
+    r'\[agents\]\n'
+    r'enabled = true\n'
+    r'max_concurrent_threads_per_session = 3\n'
+    r'(?:default_subagent_model = "[^"\n]*"\n'
+    r'(?:default_subagent_reasoning_effort = "[^"\n]*"\n)?)?')
+# Project .gitignore lines. models.toml is committable; lock and vault index
+# stay ignored by the blanket `.auto-orchestrator/*` rule.
+IGNORE_LINES = ('.auto-orchestrator/*',
+                '!.auto-orchestrator/project.json',
+                '!.auto-orchestrator/models.toml')
 MANIFEST_RELATIVE = Path('.auto-orchestrator/install-manifest.json')
 MANIFEST_VERSION = 1
 V761_MODULES = ('requirements_contract.py', 'assumption_guard.py',
@@ -33,6 +59,9 @@ V77_MODULES = ('completion_engine.py', 'context_selector.py',
 V78_MODULES = ('ide_handoff.py',)
 V80_MODULES = ('native_dispatch.py', 'verification_receipt.py',
                'test_evidence.py', 'question_quality.py')
+# V8.2 model registry, setup wizard, vault and ACP-first runner.
+V82_MODULES = ('model_registry.py', 'model_setup.py', 'vault.py',
+               'acp_client.py', 'agent_runner.py', 'task_card.py')
 # Installer-generated runtime and integration files may be upgraded in place
 # only while the manifest still proves the file is ours. Everything else keeps
 # the conservative opt-in rule.
@@ -91,6 +120,38 @@ def guard_dest(target:Path, dest:Path)->None:
             raise Conflict('Symlink in destination path: '+str(current))
     if not dest.resolve(strict=False).is_relative_to(target.resolve()):
         raise Conflict('Install path resolves outside target: '+str(dest))
+
+def codex_model_setting(codex_model: str, root: Path, home: Path | None, pending: dict | None = None) -> str:
+    """Return the [agents] text for --codex-model; registry falls back to inherit.
+
+    ``pending`` is a not-yet-written project config (dry run or same-run
+    --models-set); it takes precedence over the files on disk.
+    """
+    if codex_model != 'registry':
+        return MODEL_SETTING[codex_model]
+    try:
+        entry = ((pending or {}).get('codex') or {}).get('subagent')
+        if entry is None:
+            config = model_registry.load_config(root=root, home=home)
+            entry = config.get('codex', {}).get('subagent')
+    except model_registry.ModelConfigError as exc:
+        raise Conflict(str(exc)) from exc
+    if entry is None:
+        return MODEL_SETTING['inherit']
+    lines = ['[agents]', 'enabled = true',
+             'max_concurrent_threads_per_session = 3',
+             f'default_subagent_model = {json.dumps(entry["model"], ensure_ascii=False)}']
+    if entry.get('effort'):
+        lines.append('default_subagent_reasoning_effort = '
+                     + json.dumps(entry['effort'], ensure_ascii=False))
+    return '\n'.join(lines) + '\n'
+
+
+def is_managed_codex_config(text: str) -> bool:
+    normalized = text.replace('\r\n', '\n')
+    return (normalized in MODEL_SETTING.values()
+            or _CODEX_MANAGED_RE.fullmatch(normalized) is not None)
+
 
 def shell_arg(value:Path)->str:
     value=str(value)
@@ -159,14 +220,16 @@ def patch_guidance(dest: Path, dry_run: bool) -> str:
 def patch_ignore(dest: Path, dry_run: bool) -> str:
     old = dest.read_text(encoding='utf-8') if dest.exists() else ''
     lines = old.splitlines()
-    if ('.auto-orchestrator/*' in lines
-            and '!.auto-orchestrator/project.json' in lines):
+    if all(line in lines for line in IGNORE_LINES):
         return 'unchanged'
-    # Migrate the old blanket ignore. The small portable manifest must be
-    # committable; the rest of the local state stays ignored.
-    kept = [line for line in lines if line.strip() != '.auto-orchestrator/']
-    new = ('\n'.join(kept).rstrip()
-           + '\n.auto-orchestrator/*\n!.auto-orchestrator/project.json\n')
+    # Migrate the old blanket ignore. The small portable manifest and the
+    # model choices must be committable; the rest of the local state (lock,
+    # vault index, runs) stays ignored. Upgrades are idempotent: managed lines
+    # are rewritten once, at the end, in their required order.
+    kept = [line for line in lines
+            if line.strip() != '.auto-orchestrator/' and line not in IGNORE_LINES]
+    body = '\n'.join(kept).rstrip()
+    new = (body + '\n' if body else '') + '\n'.join(IGNORE_LINES) + '\n'
     if not dry_run:
         dest.write_text(new, encoding='utf-8')
     return 'updated'
@@ -284,24 +347,87 @@ def _runtime_sources() -> list[Path]:
     # V7.6.1 modules ship when present. A partial source tree must not make a
     # previously working installer unusable. V7.8 adds the read-only IDE
     # handoff module on the same optional basis.
-    sources.extend(ROOT/'tools'/name for name in V761_MODULES + V77_MODULES + V78_MODULES + V80_MODULES
+    sources.extend(ROOT/'tools'/name for name in V761_MODULES + V77_MODULES + V78_MODULES + V80_MODULES + V82_MODULES
                    if (ROOT/'tools'/name).is_file())
     return sources
 
 
-def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_generated: bool, opencode_version: str = 'v2') -> list[tuple[str,str]]:
+def vault_plan(target: Path, dry_run: bool, central: Path | None,
+               home: Path | None) -> list[tuple[str, str]]:
+    """Init the Obsidian-compatible vault, sync the ledger, write MEMORY.md.
+
+    Vault content is user-owned and versioned, so it is not recorded in the
+    install manifest and uninstall never removes it.
+    """
+    results: list[tuple[str, str]] = []
+    if dry_run:
+        results.append(('.vault/', 'would-initialize'))
+        results.append(('.vault/MEMORY.md', 'would-write'))
+        results.append(('.vault (ledger sync)', 'would-sync'))
+        if central is not None:
+            link = central.expanduser() / target.name
+            results.append((str(link), 'would-link'))
+        return results
+    vault_dir = target / '.vault'
+    guard_dest(target, vault_dir)
+    if vault_dir.exists() and not vault_dir.is_dir():
+        raise Conflict(f'Not a directory: {vault_dir}')
+    vault_module.init_vault(target)
+    counts = vault_module.sync_from_ledger(target)
+    vault_module.write_memory_index(target)
+    results.append(('.vault/', 'initialized'))
+    results.append(('.vault/MEMORY.md', 'written'))
+    results.append(('.vault (ledger sync)',
+                    f"synced: {counts['created']} created, "
+                    f"{counts['updated']} updated, {counts['unchanged']} unchanged"))
+    if central is not None:
+        info = vault_module.link_central(target, central, home=home)
+        results.append((info['link'], info['method']))
+    return results
+
+
+def _project_models_update(target: Path, sets, *, runner=None, which=None):
+    """Validate --models-set / luna alias into the project models.toml (no write yet).
+
+    Returns ``(path, data)`` or ``None`` when there is nothing to set.
+    """
+    if not sets:
+        return None
+    path = model_registry.project_config_path(target)
+    try:
+        data, warnings = model_setup.plan_noninteractive(path, sets, [], runner=runner, which=which)
+    except model_registry.ModelConfigError as exc:
+        raise Conflict(f'models: {exc}; nothing changed.') from exc
+    for warning in warnings:
+        print(f'warning: {warning}', file=sys.stderr)
+    return path, data
+
+
+def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_generated: bool, opencode_version: str = 'v2', *,
+            home: Path | None = None, vault: bool = False,
+            vault_central: Path | None = None, models_set=(), runner=None, which=None) -> list[tuple[str,str]]:
     if not target.is_dir():
         raise Conflict(f'Target project directory does not exist: {target}')
     if (target / 'tools' / 'install.py').resolve() == Path(__file__).resolve():
         raise Conflict('Install into a separate target project (do not self-install).')
     target = target.resolve()
+    if vault_central is not None:
+        vault = True
     selected = {'codex','opencode','antigravity','cursor'} if platform == 'all' else {platform}
+    sets = list(models_set or [])
+    if codex_model == 'luna-max':
+        sets.append(LUNA_ALIAS_SET)
+        codex_model = 'registry'
+    pending_models = _project_models_update(target, sets, runner=runner, which=which)
+    codex_text = codex_model_setting(
+        codex_model, target, home, pending=pending_models[1] if pending_models else None
+    ) if 'codex' in selected else ''
     def destination(source: Path) -> Path:
         if source in (ROOT/'adapters/opencode-v2/auto_orchestrator.js',
                       ROOT/'adapters/opencode-v1/auto_orchestrator.js'):
             return target/'.opencode/plugins/auto_orchestrator.js'
         return target/source.relative_to(ROOT)
-    sources = [ROOT/'.agents/skills/auto-orchestrator/SKILL.md']
+    sources = [ROOT/'.agents/skills/auto-orchestrator/SKILL.md', ROOT/'.agents/skills/models/SKILL.md']
     sources.extend(sorted((ROOT/'.agents/skills/auto-orchestrator/references').glob('*.md')))
     web_research = ROOT/'.agents/skills/web-research'
     sources.extend(sorted(
@@ -385,9 +511,11 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
     guard_dest(target,target/'AGENTS.md')
     guard_dest(target,target/'.gitignore')
     guard_dest(target, manifest_path)
+    if vault:
+        guard_dest(target, target / '.vault')
     if 'codex' in selected and conf.exists():
         current = conf.read_text(encoding='utf-8')
-        if current not in MODEL_SETTING.values():
+        if not is_managed_codex_config(current):
             raise Conflict(f'Existing Codex config: {conf}. Edit [agents] manually, preserving your settings; nothing changed.')
     # Check AGENTS marker structure before mutations.
     g = target/'AGENTS.md'
@@ -396,6 +524,8 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
         if s.count(START)!=s.count(END) or s.count(START)>1:
             raise Conflict(f'Invalid markers in {g}; nothing changed.')
 
+    if pending_models and not dry_run:
+        model_registry.write_scope(pending_models[0], pending_models[1])
     results=[]
     records: dict[str, dict] = {}
     new_relatives = {dest.relative_to(target).as_posix() for dest, _ in outputs}
@@ -428,11 +558,11 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
         }
     if 'codex' in selected:
         existed = conf.is_file()
-        state = write_file(conf, MODEL_SETTING[codex_model], dry_run, True,
+        state = write_file(conf, codex_text, dry_run, True,
                            managed('.codex/config.toml', conf))
         results.append(('.codex/config.toml', state))
         records['.codex/config.toml'] = {
-            'sha256': _sha256_bytes(MODEL_SETTING[codex_model].encode('utf-8')),
+            'sha256': _sha256_bytes(codex_text.encode('utf-8')),
             'created': bool(not existed or '.codex/config.toml' in old_created),
         }
     for relative in obsolete:
@@ -445,8 +575,7 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
     ignore_existed = ignore_path.is_file()
     ignore_lines = (ignore_path.read_text(encoding='utf-8').splitlines()
                     if ignore_existed else [])
-    ignore_had_lines = ('.auto-orchestrator/*' in ignore_lines
-                        and '!.auto-orchestrator/project.json' in ignore_lines)
+    ignore_had_lines = all(line in ignore_lines for line in IGNORE_LINES)
     guidance_state = patch_guidance(g, dry_run)
     results.append(('AGENTS.md', guidance_state))
     results.append(('.gitignore', patch_ignore(ignore_path, dry_run)))
@@ -486,6 +615,8 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
         'updated_at': time.time(),
     }
     _write_manifest(target, manifest_value, dry_run)
+    if vault:
+        results.extend(vault_plan(target, dry_run, vault_central, home))
     return results
 
 
@@ -548,8 +679,7 @@ def uninstall(target: Path, dry_run: bool = False) -> list[tuple[str, str]]:
         guard_dest(target, dest)
         if dest.is_file():
             lines = dest.read_text(encoding='utf-8').splitlines()
-            kept = [line for line in lines if line.strip() not in (
-                '.auto-orchestrator/*', '!.auto-orchestrator/project.json')]
+            kept = [line for line in lines if line.strip() not in IGNORE_LINES]
             if any(line.strip() for line in kept):
                 if not dry_run:
                     dest.write_text('\n'.join(kept).rstrip() + '\n',
@@ -574,11 +704,15 @@ def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--target',required=True,type=Path)
     p.add_argument('--platform',choices=['all','codex','opencode','antigravity','cursor'],default='all')
-    p.add_argument('--codex-model',choices=['inherit','luna-max'],default='inherit')
+    p.add_argument('--codex-model',choices=list(CODEX_MODEL_CHOICES),default='registry',help='registry (default): render [agents] subagent model from .auto-orchestrator/models.toml (inherit when no codex subagent is configured); luna-max is deprecated (writes codex.subagent=gpt-6-luna:max to the project models.toml)')
+    p.add_argument('--models-set',action='append',default=[],metavar='PLATFORM.ROLE=MODEL[:EFFORT]',help='set a model in the project .auto-orchestrator/models.toml before rendering (repeatable; validated against the CLI model list)')
+    p.add_argument('--skip-models',action='store_true',help='do not run the model setup wizard after install')
     p.add_argument('--opencode-version',choices=['v1','v2'],default='v2')
     p.add_argument('--dry-run',action='store_true')
     p.add_argument('--force-generated',action='store_true',help='Back up and replace generated profiles/skill files; not existing Codex config')
     p.add_argument('--uninstall',action='store_true',help='Remove files recorded by this project installer')
+    p.add_argument('--vault',action='store_true',help='Create .vault/ (Obsidian-compatible memory), sync the ledger and write .vault/MEMORY.md')
+    p.add_argument('--vault-central',type=Path,default=None,metavar='DIR',help='Also link the vault into DIR (implies --vault); symlink, junction fallback on Windows')
     args=p.parse_args(argv)
     try:
         if args.uninstall:
@@ -590,13 +724,35 @@ def main(argv=None):
                 print(f'{state:13s} {path}')
             print('DRY RUN — no files written' if args.dry_run else 'Uninstalled project-local files recorded in the install manifest.')
             return 0
-        for path,state in install(args.target.resolve(),args.platform,args.codex_model,args.dry_run,args.force_generated,args.opencode_version):
+        target=args.target.resolve()
+        if args.codex_model=='luna-max':
+            print('note: --codex-model luna-max is deprecated; it writes codex.subagent=gpt-6-luna:max to '
+                  f'{model_registry.project_config_path(target)} and renders via the registry',file=sys.stderr)
+        install_args=dict(vault=args.vault,vault_central=args.vault_central,models_set=args.models_set)
+        for path,state in install(target,args.platform,args.codex_model,args.dry_run,args.force_generated,args.opencode_version,
+                                  **install_args):
             print(f'{state:9s} {path}')
-    except (Conflict,OSError) as e:
+        if not args.dry_run and not args.skip_models and _stdin_is_tty():
+            changed=model_setup.interactive_setup(root=target)
+            effective_codex='registry' if args.codex_model=='luna-max' else args.codex_model
+            if changed and 'codex' in _selected_platforms(args.platform):
+                # Re-render the Codex [agents] block from the models the wizard just saved.
+                for path,state in install(target,args.platform,effective_codex,False,args.force_generated,args.opencode_version,
+                                          vault=args.vault,vault_central=args.vault_central):
+                    if path=='.codex/config.toml':
+                        print(f'{state:9s} {path}')
+    except (Conflict,OSError,model_registry.ModelConfigError,vault_module.VaultError) as e:
         print(f'INSTALL ERROR: {e}',file=sys.stderr)
         return 1
     print('DRY RUN — no files written' if args.dry_run else 'Installed. Restart your client/session if it does not discover the skill.')
     return 0
+
+def _selected_platforms(platform):
+    return {'codex','opencode','antigravity','cursor'} if platform=='all' else {platform}
+
+def _stdin_is_tty():
+    stream=sys.stdin
+    return stream is not None and bool(getattr(stream,'isatty',lambda:False)())
 
 if __name__=='__main__':
     raise SystemExit(main())

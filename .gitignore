@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .auto-orchestrator/*
 !.auto-orchestrator/project.json
+!.auto-orchestrator/models.toml
 *.bak
 node_modules/
 test-results/

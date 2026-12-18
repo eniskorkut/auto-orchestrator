@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import os
 import shlex
@@ -13,8 +14,18 @@ import tomllib
 from pathlib import Path
 try:
     from tools.hook_integration import HookIntegrationError, merge as merge_hooks, remove as remove_hooks, parse_hooks, pretty
+    from tools import model_registry, model_setup
 except ModuleNotFoundError:
     from hook_integration import HookIntegrationError, merge as merge_hooks, remove as remove_hooks, parse_hooks, pretty
+    import model_registry, model_setup  # type: ignore
+
+# Codex [agents] block this installer renders. Any model id (optional effort)
+# matches, so a changed registry choice re-renders our own block in place.
+_CODEX_MANAGED_RE=re.compile(
+    r'\[agents\]\nenabled = true\nmax_concurrent_threads_per_session = 3\n'
+    r'(?:default_subagent_model = "[^"\n]*"\n'
+    r'(?:default_subagent_reasoning_effort = "[^"\n]*"\n)?)?')
+LUNA_ALIAS_SET='codex.subagent=gpt-6-luna:max'
 
 ROOT = Path(__file__).resolve().parents[1]
 BEGIN = '<!-- auto-orchestrator:begin -->'
@@ -84,6 +95,21 @@ def _prunable_global(path:Path,roots:tuple[Path,...])->bool:
         '/auto-orchestrator/', '/skills/', '/commands/', '/agents/', '/plugins/'))
 
 
+def _codex_agents_text(entry)->str:
+    lines=['[agents]','enabled = true','max_concurrent_threads_per_session = 3']
+    if entry is not None:
+        lines.append('default_subagent_model = '+json.dumps(entry['model'],ensure_ascii=False))
+        if entry.get('effort'):
+            lines.append('default_subagent_reasoning_effort = '+json.dumps(entry['effort'],ensure_ascii=False))
+    return '\n'.join(lines)+'\n'
+
+def _subagent_lines_present(text:str,entry)->bool:
+    if 'default_subagent_model = '+json.dumps(entry['model'],ensure_ascii=False) not in text:
+        return False
+    if entry.get('effort'):
+        return 'default_subagent_reasoning_effort = '+json.dumps(entry['effort'],ensure_ascii=False) in text
+    return True
+
 def skill_files()->dict[str,bytes]:
     root=ROOT/'.agents/skills/auto-orchestrator'
     return {p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink() and not p.parent.is_symlink()}
@@ -136,7 +162,11 @@ def dashboard_files()->dict[str,bytes]:
             result['dashboard_assets/'+source.relative_to(assets).as_posix()]=source.read_bytes()
     return result
 
-def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:str)->dict[Path,bytes]:
+def models_skill_files()->dict[str,bytes]:
+    root=ROOT/'.agents/skills/models'
+    return {p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
+
+def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:str,subagent=None)->dict[Path,bytes]:
     files={}
     skills=skill_files()
     def skills_at(base):
@@ -155,6 +185,8 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
             files[codex/'skills/grill-me'/path]=content
         for path,content in codex_skill_files().items():
             files[codex/'skills/teamwork'/path]=content
+        for path,content in models_skill_files().items():
+            files[codex/'skills/models'/path]=content
         for source in (ROOT/'.codex/agents').glob('*.toml'):
             files[codex/'agents'/source.name]=source.read_bytes()
         # Global runtime adapters. Existing hook files belong to the user and are left untouched.
@@ -177,15 +209,15 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
                         h['command']=h['command'].replace('python tools/hook_bridge.py',shell_arg(Path(sys.executable))+' '+shell_arg(bridge))
             files[hooks_path]=(json.dumps(hooks,indent=2)+'\n').encode('utf-8')
         config=codex/'config.toml'
+        rendered=codex_model=='registry'
+        desired=_codex_agents_text(subagent if rendered else None).encode()
         if not config.exists():
-            lines=['[agents]','enabled = true','max_concurrent_threads_per_session = 3']
-            if codex_model=='luna-max':
-                lines.extend(['default_subagent_model = "gpt-6-luna"','default_subagent_reasoning_effort = "max"'])
-            files[config]=('\n'.join(lines)+'\n').encode()
-        elif codex_model=='luna-max':
-            old=config.read_text(encoding='utf-8')
-            if 'default_subagent_model = "gpt-6-luna"' not in old or 'default_subagent_reasoning_effort = "max"' not in old:
-                raise InstallError('Existing Codex config requires manual Luna Max settings; refusing overwrite.')
+            files[config]=desired
+        elif rendered and _CODEX_MANAGED_RE.fullmatch(config.read_text(encoding='utf-8')):
+            files[config]=desired
+        elif rendered and subagent is not None:
+            if not _subagent_lines_present(config.read_text(encoding='utf-8'),subagent):
+                raise InstallError('Existing Codex config requires manual subagent settings for '+subagent['model']+'; refusing overwrite.')
     if 'opencode' in platforms:
         oc=home/'.config/opencode'
         skills_at(oc/'skills/auto-orchestrator')
@@ -203,6 +235,8 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
                 files[oc/'commands'/source.name]=source.read_bytes()
         for path,content in opencode_skill_files().items():
             files[oc/'skills/teamwork'/path]=content
+        for path,content in models_skill_files().items():
+            files[oc/'skills/models'/path]=content
         plugin=ROOT/('adapters/opencode-v2/auto_orchestrator.js' if opencode_version=='v2' else 'adapters/opencode-v1/auto_orchestrator.js')
         files[oc/'plugins/auto_orchestrator.js']=plugin.read_bytes()
         files[oc/'auto-orchestrator/tools/perf.py']=(ROOT/'tools/perf.py').read_bytes()
@@ -306,8 +340,8 @@ def with_guidance(content:str,remove:bool=False)->str:
         return content[:a]+('' if remove else GUIDANCE)+content[b:]
     return content if remove else content.rstrip()+'\n\n'+GUIDANCE+'\n'
 
-def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:str='inherit',
-            dry_run:bool=False,uninstall:bool=False)->list[str]:
+def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:str='registry',
+            dry_run:bool=False,uninstall:bool=False,models_set=())->list[str]:
     home=home.resolve()
     manifest_path=home/'.auto-orchestrator'/MANIFEST
     guard_path(home,manifest_path)
@@ -365,7 +399,27 @@ def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:s
             if manifest_path.exists():manifest_path.unlink()
         return notes+['removed '+str(len(remove_files))+' managed files (dry-run='+str(dry_run)+')']
     if not platforms: raise InstallError('Choose a platform')
-    files=installed_map(home,platforms,opencode_version,codex_model)
+    # Global model choices: validated before any write. The deprecated luna-max
+    # alias maps to codex.subagent=gpt-6-luna:max in the global models.toml.
+    sets=list(models_set or [])
+    if codex_model=='luna-max':
+        sets.append(LUNA_ALIAS_SET)
+        codex_model='registry'
+    models_path=model_registry.global_config_path(home)
+    pending=None
+    if sets:
+        try:
+            pending,warnings=model_setup.plan_noninteractive(models_path,sets,[])
+        except model_registry.ModelConfigError as exc:
+            raise InstallError(f'models: {exc}; nothing changed.') from exc
+        notes.extend('warning: '+w for w in warnings)
+    try:
+        subagent=(pending or {}).get('codex',{}).get('subagent') if pending is not None else None
+        if subagent is None and codex_model=='registry':
+            subagent=model_registry.load_config(home=home).get('codex',{}).get('subagent')
+    except model_registry.ModelConfigError as exc:
+        raise InstallError(str(exc)) from exc
+    files=installed_map(home,platforms,opencode_version,codex_model,subagent)
     skill_modes=web_research_skill_modes()
     executable_modes={base/relative:mode
                       for base in web_research_global_roots(home,platforms)
@@ -449,6 +503,8 @@ def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:s
         new_files.pop(str(path),None)
         new_created.discard(str(path))
     new_guidance=sorted(set(old.get('guidance',[]))|{str(path) for path in guides})
+    if pending is not None and not dry_run:
+        model_registry.write_scope(models_path,pending)
     if not dry_run:
         for path,content in files.items():
             path.parent.mkdir(parents=True,exist_ok=True)
@@ -479,15 +535,28 @@ def main(argv=None):
     parser.add_argument('--home',type=Path,default=Path.home())
     parser.add_argument('--platform',choices=['all','codex','opencode','antigravity','cursor'],default='all')
     parser.add_argument('--opencode-version',choices=['v1','v2'],default='v2')
-    parser.add_argument('--codex-model',choices=['inherit','luna-max'],default='inherit')
+    parser.add_argument('--codex-model',choices=['registry','inherit','luna-max'],default='registry',help='registry (default): subagent model from the global models.toml; inherit: no subagent model; luna-max: deprecated alias for codex.subagent=gpt-6-luna:max')
+    parser.add_argument('--models-set',action='append',default=[],metavar='PLATFORM.ROLE=MODEL[:EFFORT]',help='set a model in the global models.toml before rendering (repeatable; validated against the CLI model list)')
+    parser.add_argument('--skip-models',action='store_true',help='do not run the model setup wizard after install')
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--uninstall',action='store_true')
     args=parser.parse_args(argv)
     platforms={'codex','opencode','antigravity','cursor'} if args.platform=='all' else {args.platform}
-    try:print('\n'.join(execute(args.home,platforms,args.opencode_version,args.codex_model,args.dry_run,args.uninstall)))
-    except (InstallError,HookIntegrationError,OSError,ValueError) as exc:
+    home=args.home.resolve()
+    try:
+        print('\n'.join(execute(home,platforms,args.opencode_version,args.codex_model,args.dry_run,args.uninstall,args.models_set)))
+        if not args.dry_run and not args.uninstall and not args.skip_models and _stdin_is_tty():
+            changed=model_setup.interactive_setup(home=home,scope='global',platforms=None)
+            if changed and 'codex' in platforms:
+                effective='registry' if args.codex_model=='luna-max' else args.codex_model
+                print('\n'.join(execute(home,platforms,args.opencode_version,effective)))
+    except (InstallError,HookIntegrationError,OSError,ValueError,model_registry.ModelConfigError) as exc:
         print('INSTALL ERROR: '+str(exc),file=sys.stderr)
         return 1
     return 0
+
+def _stdin_is_tty()->bool:
+    stream=sys.stdin
+    return stream is not None and bool(getattr(stream,'isatty',lambda:False)())
 
 if __name__=='__main__':raise SystemExit(main())

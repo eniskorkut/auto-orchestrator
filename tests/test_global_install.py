@@ -6,12 +6,29 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+from tools import model_registry
 from tools.install_global import execute, InstallError, BEGIN, END
+
+
+def _fake_list_models(platform, *, runner=None, which=None, timeout=20.0):
+    """Hermetic stand-in for the real CLI listing: codex offers two models, others are missing."""
+    if platform != 'codex':
+        return {'platform': platform, 'status': 'missing', 'models': [], 'source': 'fake',
+                'cli_version': None, 'detail': 'not listed in tests'}
+    efforts = ['low', 'medium', 'high', 'xhigh', 'max']
+    return {'platform': 'codex', 'status': 'ok', 'source': 'fake', 'cli_version': '0', 'detail': 'fake', 'models': [
+        {'id': 'gpt-6-sol', 'display': 'GPT-6-Sol', 'efforts': efforts + ['ultra'], 'default_effort': 'medium', 'fixed_effort': False},
+        {'id': 'gpt-6-luna', 'display': 'GPT-6-Luna', 'efforts': efforts, 'default_effort': 'medium', 'fixed_effort': False},
+    ]}
+
 
 class GlobalInstallTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.home=Path(self.tmp.name)
+        patcher=mock.patch.object(model_registry,'list_models',_fake_list_models)
+        patcher.start(); self.addCleanup(patcher.stop)
     def tearDown(self): self.tmp.cleanup()
     def run_install(self, **kwargs):
         return execute(self.home, {'codex','opencode','antigravity'}, **kwargs)
@@ -132,6 +149,44 @@ class GlobalInstallTests(unittest.TestCase):
     def test_codex_luna_max(self):
         self.run_install(codex_model='luna-max')
         self.assertIn('gpt-6-luna',(self.home/'.codex/config.toml').read_text())
+        config=model_registry.read_scope(model_registry.global_config_path(self.home))
+        self.assertEqual(config['codex']['subagent'],{'model':'gpt-6-luna','effort':'max'})
+
+    def test_registry_without_subagent_writes_no_default_lines(self):
+        self.run_install()
+        text=(self.home/'.codex/config.toml').read_text()
+        self.assertEqual(text,'[agents]\nenabled = true\nmax_concurrent_threads_per_session = 3\n')
+        self.assertNotIn('default_subagent',text)
+
+    def test_registry_renders_global_models_and_follows_later_changes(self):
+        self.run_install(models_set=['codex.subagent=gpt-6-luna:max'])
+        text=(self.home/'.codex/config.toml').read_text()
+        self.assertIn('default_subagent_model = "gpt-6-luna"',text)
+        self.assertIn('default_subagent_reasoning_effort = "max"',text)
+        # A later change re-renders our own managed block in place.
+        self.run_install(models_set=['codex.subagent=gpt-6-sol'])
+        text=(self.home/'.codex/config.toml').read_text()
+        self.assertIn('default_subagent_model = "gpt-6-sol"',text)
+        self.assertNotIn('reasoning_effort',text)
+        # Removing the choice returns to the plain inherit block.
+        model_registry.write_scope(model_registry.global_config_path(self.home),{})
+        self.run_install()
+        self.assertNotIn('default_subagent',(self.home/'.codex/config.toml').read_text())
+
+    def test_invalid_models_set_refuses_before_writes(self):
+        with self.assertRaises(InstallError):self.run_install(models_set=['codex.subagent=gpt-6-nope'])
+        self.assertFalse((self.home/'.auto-orchestrator/models.toml').exists())
+        self.assertFalse((self.home/'.codex/config.toml').exists())
+
+    def test_models_set_dry_run_writes_nothing(self):
+        self.run_install(dry_run=True,models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertFalse((self.home/'.auto-orchestrator').exists())
+
+    def test_models_skill_is_installed_for_codex_and_opencode(self):
+        self.run_install()
+        self.assertTrue((self.home/'.codex/skills/models/SKILL.md').is_file())
+        self.assertTrue((self.home/'.config/opencode/skills/models/SKILL.md').is_file())
+        self.assertTrue((self.home/'.config/opencode/commands/models.md').is_file())
     def test_classic_plugin_option(self):
         self.run_install(opencode_version='v1')
         txt=(self.home/'.config/opencode/plugins/auto_orchestrator.js').read_text()
