@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <meta name="description" content="Read-only evidence console for Auto-Orchestrator native agent runs.">
+  <meta name="description" content="Evidence console for Auto-Orchestrator native agent runs. Read-only, except agent permission decisions.">
   <title>Auto-Orchestrator — Evidence Console</title>
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="stylesheet" href="/assets/app.css">
@@ -55,6 +55,10 @@
         <span class="pulse" aria-hidden="true"></span>
         <span id="live-text" data-i18n="live.connecting">connecting</span>
       </span>
+      <button id="approvals-toggle" class="icon-btn approvals-toggle" type="button" aria-expanded="false" aria-controls="approvals-panel" aria-label="Permission requests, none pending" title="Permission requests">
+        <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
+        <span id="approvals-count" class="approvals-count hidden" aria-hidden="true">0</span>
+      </button>
       <button id="lang-toggle" class="text-btn" type="button" aria-label="Switch to Turkish" data-i18n-aria-label="top.languageSwitch" title="Language">EN</button>
       <button id="refresh" class="icon-btn" type="button" title="Refresh now" aria-label="Refresh now" data-i18n-title="top.refresh" data-i18n-aria-label="top.refresh">
         <svg class="icon"><use href="#i-refresh"/></svg>
@@ -68,6 +72,25 @@
       </button>
     </div>
   </header>
+
+  <section id="approvals-panel" class="approvals-panel" hidden aria-labelledby="approvals-title" tabindex="-1">
+    <div class="approvals-head">
+      <div>
+        <div class="eyebrow" data-i18n="approvals.eyebrow">Agent permissions</div>
+        <h2 id="approvals-title" tabindex="-1" data-i18n="approvals.title">Permission requests</h2>
+      </div>
+      <button id="approvals-close" class="icon-btn" type="button" aria-label="Close permission requests" data-i18n-aria-label="approvals.close">
+        <span class="close-glyph" aria-hidden="true">×</span>
+      </button>
+    </div>
+    <p class="approvals-lead" data-i18n="approvals.lead">An agent asks here before it runs a command, deletes a file or writes outside its project. Each decision covers one request only. Read the command and the paths before you allow.</p>
+    <p id="approvals-timeout" class="approvals-note hidden"></p>
+    <p id="approvals-notice" class="approvals-notice hidden" role="status"></p>
+    <ul id="approvals-list" class="approvals-list hidden" aria-label="Pending permission requests" data-i18n-aria-label="approvals.list"></ul>
+    <div id="approvals-empty" class="approvals-empty hidden"></div>
+    <p class="approvals-note" data-i18n="approvals.invisibleNote">Invisible control characters are shown as escapes such as \u202E.</p>
+  </section>
+  <div id="approvals-live" class="sr-only" role="status" aria-live="polite"></div>
 
   <nav id="project-tabs" class="tabs hidden" aria-label="Project sections" data-i18n-aria-label="nav.sections">
     <a id="all-projects-link" class="back-link" href="#/overview" aria-label="All projects" data-i18n-aria-label="nav.back">
@@ -102,7 +125,7 @@
         <div>
           <div class="eyebrow" data-i18n="overview.eyebrow">Global / agent workspace</div>
           <h1 data-i18n="overview.title">All projects</h1>
-          <p class="page-lead" data-i18n="overview.lead">One read-only view of every registered project. Counts come from recorded run evidence and supervisor state; unknown stays unknown.</p>
+          <p class="page-lead" data-i18n="overview.lead">One read-only view of every registered project. Counts come from recorded run evidence and supervisor state; unknown stays unknown. The only write is an agent permission decision.</p>
         </div>
         <div id="registry-path" class="registry-path mono" hidden></div>
       </div>
@@ -209,7 +232,7 @@
             <li data-i18n="method.inputs.supervisor">Supervisor SQLite in .auto-orchestrator/supervisor.sqlite3 — durable task states, dependencies, scopes, attempts and review attestations.</li>
             <li data-i18n="method.inputs.worktree">Worktree manifests in .git/auto-orchestrator/worktrees/ — branch, base commit and workspace path.</li>
           </ul>
-          <p class="method-note" data-i18n="method.inputs.note">No external font, script, analytics or network call is used. The server binds to 127.0.0.1 and rejects writes.</p>
+          <p class="method-note" data-i18n="method.inputs.note">No external font, script, analytics or network call is used. The server binds to 127.0.0.1 and accepts one write: an allow or deny decision for a pending agent permission request.</p>
         </article>
 
         <article class="method-card">
@@ -254,9 +277,9 @@
 
         <article class="method-card">
           <div class="eyebrow" data-i18n="method.security.eyebrow">Security</div>
-          <h2 data-i18n="method.security.title">Read-only by construction</h2>
+          <h2 data-i18n="method.security.title">Read-only except permission decisions</h2>
           <ul class="method-list">
-            <li data-i18n="method.security.onlyGet">Only GET is accepted; writes return 405.</li>
+            <li data-i18n="method.security.onlyGet">Only GET is accepted, plus POST /api/approvals/&lt;id&gt; for allow or deny. That write needs the dashboard Origin, a CSRF token and a strict JSON body. Every other write returns 405.</li>
             <li data-i18n="method.security.ids">Run IDs are validated; symlinked logs and assets are rejected.</li>
             <li data-i18n="method.security.leases">Supervisor leases and raw native IDs are never serialized to the browser.</li>
             <li data-i18n="method.security.local">Content is local-only; the UI has no external dependencies or telemetry.</li>

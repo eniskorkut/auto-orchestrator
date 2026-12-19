@@ -1,6 +1,6 @@
 # Multi-project evidence console (V7.1)
 
-V7.1 lets one local dashboard read evidence from several project roots without mixing their runs. The **registry is metadata**; each project's evidence stays in that project's own `.auto-orchestrator/` directory. The dashboard remains a loopback-only, read-only viewer. It does not upload evidence, start agents or write project evidence.
+V7.1 lets one local dashboard read evidence from several project roots without mixing their runs. The **registry is metadata**; each project's evidence stays in that project's own `.auto-orchestrator/` directory. The dashboard remains a loopback-only viewer of evidence. Its only write is an allow or deny decision on a pending agent permission request. It does not upload evidence, start agents or write project evidence.
 
 ![Global overview of three registered projects](assets/global-overview-demo.png)
 
@@ -167,7 +167,7 @@ python tools/dashboard.py --root /work/research --no-register
 python tools/dashboard.py --demo --open
 ```
 
-`--root` is auto-registered unless `--no-register` is set. Without `--root`, the first registered project is the default. With no projects and no `--root`, the dashboard registers the current working directory. Demo mode does not read the real registry. The server binds `127.0.0.1` only and accepts only `GET` for API routes (`POST` returns 405).
+`--root` is auto-registered unless `--no-register` is set. Without `--root`, the first registered project is the default. With no projects and no `--root`, the dashboard registers the current working directory. Demo mode does not read the real registry. The server binds `127.0.0.1` only and accepts only `GET` for evidence routes. The one POST route is `/api/approvals/<id>` for permission decisions; every other write returns 405.
 
 ## Migration
 
@@ -209,7 +209,7 @@ Canonical comparison uses `os.path.normpath(os.path.abspath(...))` plus `normcas
 
 ## HTTP API
 
-All routes are read-only `GET` unless noted. The legacy routes remain compatible for the single-project console.
+All evidence routes are read-only `GET` unless noted. The approval routes are the exception: `GET /api/approvals` lists pending agent permission requests and `POST /api/approvals/<id>` records an allow or deny decision. The legacy routes remain compatible for the single-project console.
 
 ### Legacy routes
 
@@ -286,7 +286,7 @@ SSE is observation, not control. It does not spawn, stop, cancel or resume an ag
 ## Security and limits
 
 - Loopback only; no external assets, analytics, fonts or telemetry upload. CSP remains strict.
-- The dashboard is read-only; registry/binding writes happen through the explicit CLI, not through HTTP.
+- Registry and binding writes happen through the explicit CLI, not through HTTP. The only HTTP write is an allow or deny decision on a pending agent permission request.
 - Raw provider-native IDs, leases, prompts, source code, command text and tool output are not persisted in the registry/bindings. Run logs and API payloads contain only opaque agent IDs and SHA-256 correlation hashes.
 - Request `Host` and `Origin`/`Sec-Fetch-Site` are validated to reject DNS-rebinding and cross-site browser reads. This is not authentication; do not expose the port.
 - The registry/bindings are local trust state, not a multi-user authorization boundary. A process running as the same OS user can edit them.

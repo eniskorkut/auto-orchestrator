@@ -11,6 +11,9 @@ newline-delimited JSON on its stdin/stdout. Public surface:
   through it; the prompt always travels over JSON-RPC).
 * :func:`default_permission_policy` - read-only kinds are allowed once, every
   other kind is rejected once; anything unresolved is cancelled.
+* :func:`make_permission_policy` - ``read`` / ``edit`` / ``full`` gates (see below), with an
+  optional ``approver`` that a human can answer for requests the gate cannot decide alone.
+  Always picks ``allow_once`` or ``reject_once``, never ``allow_always``.
 
 Agent->client requests are served on a small worker pool so the reader thread
 keeps draining stdout even while a large ``fs/read_text_file`` reply is written.
@@ -37,6 +40,27 @@ CLOSE_GRACE_SECONDS = 5.0
 DIAGNOSTIC_LINES = 200
 MAX_READ_BYTES = 10 * 1024 * 1024
 READ_KINDS = frozenset({"read", "search", "fetch", "think"})
+EDIT_KINDS = frozenset({"edit", "move"})
+PATH_KINDS = frozenset({"edit", "move", "delete"})
+PERMISSION_MODES = ("read", "edit", "full")
+DEFAULT_PERMISSION_MODE = "edit"
+# Directories inside the session cwd that an agent may never edit (matched case-insensitively,
+# at any depth below the cwd, on path components).
+PROTECTED_PREFIXES: tuple[tuple[str, ...], ...] = (
+    (".git",),
+    (".vault", "decisions"),
+    (".vault", "tasks"),
+    (".auto-orchestrator",),
+)
+RAW_INPUT_PATH_KEYS = ("path", "Path", "file_path", "filePath")
+# Approval requests handed to a human approver are capped so a huge diff or command cannot
+# balloon the approval record.
+APPROVAL_TEXT_LIMIT = 4000
+APPROVAL_DIFF_TEXT_LIMIT = 20000
+APPROVAL_DIFF_LIMIT = 20
+ALLOW = "allow"
+DENY = "deny"
+ASK = "ask"
 
 # platform -> ACP launch argv. codex/claude need npx on PATH (never executed here).
 AGENT_COMMANDS: dict[str, list[str]] = {
@@ -151,6 +175,207 @@ def _is_within(path: str, root: str) -> bool:
         return os.path.commonpath([path, root]) == root
     except ValueError:
         return False
+
+
+def make_permission_policy(mode: str, cwd: str, approver: Callable[[dict], bool] | None = None) -> PermissionPolicy:
+    """Build the permission policy for one session rooted at ``cwd``.
+
+    Each request is classified as allow, deny or ask (see :func:`_classify`):
+
+    * Read kinds (:data:`READ_KINDS`) are allowed in every mode. ``read`` denies the rest.
+    * Any other request naming a path inside a protected directory is denied in every mode
+      and is never offered to the approver.
+    * ``edit``: ``edit``/``move`` with all paths inside ``cwd`` are allowed. ``execute``,
+      ``delete``, ``edit``/``move`` outside ``cwd`` or without a usable path, and unknown or
+      missing kinds ask.
+    * ``full``: allows ``execute`` and other kinds, and ``edit``/``move``/``delete`` inside
+      ``cwd``. Outside or pathless ``edit``/``move``/``delete`` ask. A missing kind is denied.
+
+    ``ask`` with no ``approver`` is a denial. Otherwise ``approver(request)`` is called with
+    the dict from :func:`_approval_request`; only a literal ``True`` allows, and an exception
+    or any other value denies.
+
+    The policy returns ``allow_once`` when allowed and ``reject_once`` otherwise, and never
+    ``allow_always``/``reject_always``. A denial with no ``reject_once`` offered returns
+    None, which the client reports as cancelled.
+    """
+    if mode not in PERMISSION_MODES:
+        raise ValueError(f"permission mode must be one of {', '.join(PERMISSION_MODES)}; got {mode!r}")
+    root = _absolute_dir(cwd)
+
+    def policy(params: dict) -> "str | None":
+        tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+        options = [o for o in (params.get("options") or []) if isinstance(o, dict)]
+        verdict = _classify(mode, tool_call, root)
+        if verdict == ASK and approver is not None and _approved(approver, tool_call, root):
+            verdict = ALLOW
+        return _option_id(options, "allow_once" if verdict == ALLOW else "reject_once")
+
+    return policy
+
+
+def _option_id(options: list[dict], wanted: str) -> "str | None":
+    for option in options:
+        if option.get("kind") == wanted and isinstance(option.get("optionId"), str):
+            return option["optionId"]
+    return None
+
+
+def _classify(mode: str, tool_call: dict, root: str) -> str:
+    """Return :data:`ALLOW`, :data:`DENY` or :data:`ASK` for one permission request."""
+    kind = tool_call.get("kind")
+    kind = kind if isinstance(kind, str) and kind else None
+    if kind in READ_KINDS:
+        return ALLOW  # reading protected directories is fine: agents need the vault's decisions
+    if any(_is_protected_request_path(raw, root) for raw in _request_paths(tool_call)):
+        return DENY  # protected targets are never offered for approval, in any mode
+    if mode == "read":
+        return DENY
+    if mode == "edit":
+        if kind in EDIT_KINDS:
+            return ALLOW if _paths_inside(tool_call, root) else ASK
+        return ASK  # execute, delete, unknown and missing kinds
+    # full mode
+    if kind is None:
+        return DENY
+    if kind in PATH_KINDS:
+        return ALLOW if _paths_inside(tool_call, root) else ASK
+    return ALLOW  # execute and other kinds
+
+
+def _approved(approver: Callable[[dict], bool], tool_call: dict, root: str) -> bool:
+    try:
+        return approver(_approval_request(tool_call, root)) is True
+    except Exception:
+        return False
+
+
+def _cap(text: str, limit: int) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    return text[:limit], True
+
+
+def _approval_request(tool_call: dict, root: str) -> dict:
+    """The fields a human approver sees for one ``ask`` request. Every key is always present."""
+    kind = tool_call.get("kind")
+    kind = kind if isinstance(kind, str) and kind else None
+    title_full = tool_call.get("title") if isinstance(tool_call.get("title"), str) else ""
+    raw_input = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    if isinstance(raw_input.get("command"), str):
+        command_full: str | None = raw_input["command"]
+    elif kind == "execute":
+        command_full = title_full
+    else:
+        command_full = None
+    command, command_truncated = (None, False) if command_full is None else _cap(command_full, APPROVAL_TEXT_LIMIT)
+    title, _ = _cap(title_full, APPROVAL_TEXT_LIMIT)
+    paths: list[str] = []
+    outside = False
+    for raw in _request_paths(tool_call):
+        if not isinstance(raw, str) or not raw or "\x00" in raw:
+            continue
+        real = _resolve_path(raw, root)
+        shown = real if real is not None else raw
+        if shown not in paths:
+            paths.append(shown)
+        if real is None or not _is_within(real, root):
+            outside = True
+    diffs: list[dict] = []
+    content = tool_call.get("content")
+    for item in content if isinstance(content, list) else []:
+        if len(diffs) >= APPROVAL_DIFF_LIMIT:
+            break
+        if not isinstance(item, dict) or item.get("type") != "diff":
+            continue
+        old_text, old_cut = _cap(item["oldText"] if isinstance(item.get("oldText"), str) else "",
+                                 APPROVAL_DIFF_TEXT_LIMIT)
+        new_text, new_cut = _cap(item["newText"] if isinstance(item.get("newText"), str) else "",
+                                 APPROVAL_DIFF_TEXT_LIMIT)
+        raw_path = item.get("path")
+        path = ""
+        if isinstance(raw_path, str) and raw_path and "\x00" not in raw_path:
+            real = _resolve_path(raw_path, root)
+            path = real if real is not None else raw_path
+        diffs.append({"path": path, "old_text": old_text, "new_text": new_text,
+                      "truncated": old_cut or new_cut})
+    if kind == "execute":
+        reason = "command"
+    elif kind == "delete":
+        reason = "delete"
+    elif outside:
+        reason = "outside_project"
+    else:
+        reason = "other"
+    return {
+        "kind": kind,
+        "title": title,
+        "command": command,
+        "command_truncated": command_truncated,
+        "paths": paths,
+        "reason": reason,
+        "outside_project": outside,
+        "diff": diffs,
+    }
+
+
+def _request_paths(tool_call: dict) -> list:
+    """Every path the request names. A location or diff without a usable path yields None (fail closed)."""
+    found: list = []
+    locations = tool_call.get("locations")
+    if isinstance(locations, list):
+        for location in locations:
+            found.append(location.get("path") if isinstance(location, dict) else None)
+    content = tool_call.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "diff":
+                found.append(item.get("path"))
+    raw = tool_call.get("rawInput")
+    if isinstance(raw, dict):
+        found.extend(raw[key] for key in RAW_INPUT_PATH_KEYS if key in raw)
+    return found
+
+
+def _paths_inside(tool_call: dict, root: str) -> bool:
+    paths = _request_paths(tool_call)
+    return bool(paths) and all(_path_allowed(raw, root) for raw in paths)
+
+
+def _resolve_path(raw: Any, root: str) -> "str | None":
+    """Real (symlink-free) absolute path for ``raw``, relative paths taken from ``root``; None if unusable."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        return None
+    candidate = raw if os.path.isabs(raw) else os.path.join(root, raw)
+    try:
+        return os.path.realpath(candidate)
+    except (OSError, ValueError):
+        return None
+
+
+def _path_allowed(raw: Any, root: str) -> bool:
+    """True when ``raw`` resolves inside ``root`` and is not a protected target."""
+    real = _resolve_path(raw, root)
+    return real is not None and _is_within(real, root) and not is_protected_path(real, root)
+
+
+def _is_protected_request_path(raw: Any, root: str) -> bool:
+    """True when ``raw`` resolves to a protected target inside ``root``."""
+    real = _resolve_path(raw, root)
+    return real is not None and _is_within(real, root) and is_protected_path(real, root)
+
+
+def is_protected_path(real: str, root: str) -> bool:
+    """True when the resolved path ``real`` lies under a protected directory of ``root``.
+
+    ``real`` must already be inside ``root``; components are compared case-insensitively.
+    """
+    parts = [part.lower() for part in re.split(r"[\\/]+", os.path.relpath(real, root)) if part not in ("", ".")]
+    for prefix in PROTECTED_PREFIXES:
+        size = len(prefix)
+        if any(tuple(parts[i:i + size]) == prefix for i in range(len(parts) - size + 1)):
+            return True
+    return False
 
 
 def _absolute_dir(cwd: str) -> str:
@@ -655,6 +880,7 @@ class ACPClient:
             "title": str(tool_call.get("title", ""))[:200],
             "offered": sorted(offered),
             "optionId": None,
+            "optionKind": None,
             "outcome": "cancelled",
         }
         try:
@@ -665,6 +891,7 @@ class ACPClient:
         if chosen is not None and chosen in offered:
             entry["optionId"] = chosen
             entry["outcome"] = "selected"
+            entry["optionKind"] = next((o.get("kind") for o in options if o["optionId"] == chosen), None)
         elif chosen is not None:
             entry["error"] = "policy chose an option the agent did not offer"
         self.permission_log.append(entry)
@@ -672,7 +899,7 @@ class ACPClient:
             return {"outcome": {"outcome": "cancelled"}}
         return {"outcome": {"outcome": "selected", "optionId": entry["optionId"]}}
 
-    def _resolve_fs_path(self, params: dict) -> str:
+    def _resolve_fs_path(self, params: dict, *, for_write: bool = False) -> str:
         session_id = params.get("sessionId")
         with self._pending_lock:
             root = self._session_roots.get(session_id) if isinstance(session_id, str) else None
@@ -685,6 +912,8 @@ class ACPClient:
         real = os.path.realpath(candidate)
         if not _is_within(real, root):
             raise _RpcError(-32602, "path is outside the session cwd")
+        if for_write and is_protected_path(real, root):
+            raise _RpcError(-32602, "path is a protected target")
         return real
 
     @staticmethod
@@ -715,7 +944,7 @@ class ACPClient:
     def _on_write(self, params: dict) -> None:
         if not self.allow_writes:
             raise _RpcError(-32001, "file writes are disabled for this client")
-        path = self._resolve_fs_path(params)
+        path = self._resolve_fs_path(params, for_write=True)
         content = params.get("content")
         if not isinstance(content, str):
             raise _RpcError(-32602, "content must be a string")

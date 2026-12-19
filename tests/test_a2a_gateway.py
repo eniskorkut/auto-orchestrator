@@ -9,6 +9,7 @@ import io
 import json
 import os
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -18,9 +19,12 @@ from unittest import mock
 
 from tools import a2a_gateway as gw_mod
 from tools import a2a_protocol as proto
+from tools import acp_client
 from tools import vault
 from tools.a2a_gateway import Gateway
 from tools.a2a_protocol import A2AClient, A2AError
+
+ROOT = Path(__file__).resolve().parents[1]
 
 ROWS = [
     {"platform": "codex", "role": "subagent", "model": "codex-m1", "effort": "low", "status": "verified"},
@@ -728,6 +732,472 @@ class RecheckTests(GatewayTestCase):
         with mock.patch.object(gw_mod.model_registry, "status_rows", return_value=rows):
             self.assertEqual(gw_mod.main(["status", "--json", "--home", str(self.home)], out=out), 1)
         self.assertEqual(len(json.loads(out.getvalue())["agents"]), 4)
+
+
+class GatewayPermissionTests(GatewayTestCase):
+    """Permission mode is fixed at startup, passed to the executor, and never raised by a request."""
+
+    def test_default_mode_is_edit(self):
+        self.start()
+        self.client.send("codex.subagent", "job", blocking=True)
+        self.assertEqual(self.executor.calls[-1]["permission_mode"], "edit")
+
+    def test_constructor_mode_reaches_executor(self):
+        self.start(permission_mode="read")
+        self.client.send("codex.subagent", "job", blocking=True)
+        self.assertEqual(self.executor.calls[-1]["permission_mode"], "read")
+
+    def test_metadata_cannot_raise_the_mode(self):
+        self.start(permission_mode="read")
+        for key in ("permission_mode", "permissionMode"):
+            self.client.send("codex.subagent", "job", metadata={key: "full"}, blocking=True)
+            self.assertEqual(self.executor.calls[-1]["permission_mode"], "read", key)
+
+    def test_invalid_constructor_mode_is_refused(self):
+        with self.assertRaises(ValueError):
+            Gateway(self.root, self.home, registry=self.registry, executor=self.executor,
+                    permission_mode="admin")
+
+    def test_denial_without_text_fails_the_task_with_the_message(self):
+        self.start()
+        self.executor.next_result = {
+            "error": "agent was denied permission for: edit (File calc.py)", "text": "",
+            "stop_reason": "end_turn", "exit_code": 1, "warnings": ["permission denied for: edit (File calc.py)"],
+            "permission_denials": [{"kind": "edit", "title": "File calc.py"}],
+        }
+        task = self.client.send("codex.subagent", "fix calc", blocking=True)
+        self.assertEqual(task["status"]["state"], proto.TASK_STATE_FAILED)
+        self.assertIn("agent was denied permission for: edit (File calc.py)",
+                      task["status"]["message"]["parts"][0]["text"])
+
+    def test_denial_with_text_completes_and_shows_the_warning_in_status(self):
+        self.start()
+        self.executor.next_result = {
+            "error": None, "text": "I could not edit the file.", "stop_reason": "end_turn", "exit_code": 0,
+            "warnings": ["permission denied for: edit (File calc.py)"],
+            "permission_denials": [{"kind": "edit", "title": "File calc.py"}],
+        }
+        task = self.client.send("codex.subagent", "fix calc", blocking=True)
+        self.assertEqual(task["status"]["state"], proto.TASK_STATE_COMPLETED)
+        self.assertEqual(task["artifacts"][0]["parts"][0]["text"], "I could not edit the file.")
+        self.assertIn("permission denied for: edit (File calc.py)", task["status"]["message"]["parts"][0]["text"])
+
+    def test_completed_without_warnings_has_no_status_message(self):
+        self.start()
+        task = self.client.send("codex.subagent", "clean job", blocking=True)
+        self.assertEqual(task["status"]["state"], proto.TASK_STATE_COMPLETED)
+        self.assertNotIn("message", task["status"])
+
+    def test_serve_parser_accepts_known_modes_only(self):
+        for mode in ("read", "edit", "full"):
+            args = gw_mod.build_parser().parse_args(["serve", "--permissions", mode])
+            self.assertEqual(args.permissions, mode)
+        self.assertEqual(gw_mod.build_parser().parse_args(["serve"]).permissions, "edit")
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit):
+                gw_mod.build_parser().parse_args(["serve", "--permissions", "admin"])
+
+
+class ApprovalExecutor:
+    """Asks the approver for each request (one thread each, so several can be pending at once).
+
+    With no approver (approvals disabled) every request is denied. ``gate``, when set, holds the
+    run after all answers arrive. The text of the result is ``answers <list of bools>``.
+    """
+
+    def __init__(self, requests: list[dict]):
+        self.requests = requests
+        self.answers: list | None = None
+        self.approver_seen: list = []
+        self.finished = threading.Event()
+        self.gate: threading.Event | None = None
+
+    def __call__(self, platform, role, prompt, root, *, approver=None, **kwargs):
+        self.approver_seen.append(approver)
+        answers: list = [False] * len(self.requests)
+        if approver is not None:
+            def ask(index: int, request: dict) -> None:
+                answers[index] = approver(dict(request))
+
+            threads = [threading.Thread(target=ask, args=(i, r), daemon=True) for i, r in enumerate(self.requests)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+        self.answers = answers
+        if self.gate is not None:
+            self.gate.wait(10)
+        self.finished.set()
+        return {"platform": platform, "role": role, "model": "codex-m1", "effort": None, "transport": "fake",
+                "session_id": None, "stop_reason": "end_turn", "text": f"answers {answers}", "usage": None,
+                "exit_code": 0, "error": None, "warnings": []}
+
+
+EXECUTE_REQUEST = {"kind": "execute", "title": "run tests", "command": "python3 -m unittest",
+                   "command_truncated": False, "paths": [], "reason": "command",
+                   "outside_project": False, "diff": []}
+
+
+class GatewayApprovalTests(GatewayTestCase):
+    def admin(self, method: str, path: str, body=None, *, token: bool = True, headers=None):
+        all_headers = dict(headers or {})
+        if token:
+            all_headers["Authorization"] = f"Bearer {self.gw.token}"
+        raw = None
+        if body is not None:
+            raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+            all_headers.setdefault("Content-Type", "application/json")
+        status, _, data = raw_request(self.gw.port, method, path, headers=all_headers, body=raw)
+        return status, (json.loads(data.decode("utf-8")) if data else None)
+
+    def pending(self) -> list[dict]:
+        status, payload = self.admin("GET", "/admin/approvals")
+        self.assertEqual(status, 200)
+        return payload["approvals"]
+
+    def wait_pending(self, count: int) -> list[dict]:
+        self.assertTrue(wait_for(lambda: len(self.pending()) == count), f"never {count} pending approvals")
+        return self.pending()
+
+    def decide(self, approval_id: str, decision: str):
+        return self.admin("POST", f"/admin/approvals/{approval_id}", {"decision": decision})
+
+    def status_text(self, task_id: str, agent: str = "codex.subagent") -> str:
+        message = self.client.get_task(agent, task_id)["status"].get("message") or {}
+        return "".join(part.get("text", "") for part in message.get("parts", []))
+
+    def start_approval_gateway(self, requests, **options):
+        executor = ApprovalExecutor(requests)
+        options.setdefault("approval_timeout", 20.0)
+        self.start(executor=executor, **options)
+        return executor
+
+    def test_approve_completes_the_task_and_state_goes_back_to_working(self):
+        executor = self.start_approval_gateway([EXECUTE_REQUEST])
+        executor.gate = threading.Event()
+        self.addCleanup(executor.gate.set)
+        task = self.client.send("codex.subagent", "job")
+        (item,) = self.wait_pending(1)
+        self.assertEqual(item["kind"], "execute")
+        self.assertEqual(item["command"], "python3 -m unittest")
+        self.assertEqual(item["agent"], "codex.subagent")
+        self.assertEqual(item["task_id"], task["id"])
+        self.assertIn("vault_task_id", item)
+        self.assertIn("platform", item)
+        self.assertIn("role", item)
+        self.assertIn("created_at", item)
+        self.assertIn("expires_at", item)
+        self.wait_state(task["id"], proto.TASK_STATE_INPUT_REQUIRED)
+        self.assertEqual(self.status_text(task["id"]), "waiting for approval: execute (python3 -m unittest)")
+        status, payload = self.decide(item["id"], "allow")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"id": item["id"], "decision": "allow", "status": "resolved"})
+        self.wait_state(task["id"], proto.TASK_STATE_WORKING)  # the run is still going: gate holds it
+        executor.gate.set()
+        final = self.wait_state(task["id"], proto.TASK_STATE_COMPLETED)
+        self.assertIn("answers [True]", final["artifacts"][0]["parts"][0]["text"])
+        self.assertEqual(self.pending(), [])
+
+    def test_deny_is_refused_to_the_agent(self):
+        executor = self.start_approval_gateway([EXECUTE_REQUEST])
+        task = self.client.send("codex.subagent", "job")
+        (item,) = self.wait_pending(1)
+        self.assertEqual(self.decide(item["id"], "deny")[0], 200)
+        final = self.wait_state(task["id"], proto.TASK_STATE_COMPLETED)
+        self.assertIn("answers [False]", final["artifacts"][0]["parts"][0]["text"])
+        self.assertEqual(executor.answers, [False])
+
+    def test_timeout_denies_and_the_final_status_says_so(self):
+        self.start_approval_gateway([EXECUTE_REQUEST], approval_timeout=0.4)
+        task = self.client.send("codex.subagent", "job")
+        final = self.wait_state(task["id"], proto.TASK_STATE_COMPLETED)
+        self.assertIn("answers [False]", final["artifacts"][0]["parts"][0]["text"])
+        self.assertIn("approval timed out for execute: python3 -m unittest", self.status_text(task["id"]))
+        self.assertIn("approval timed out", " ".join(final["metadata"]["warnings"]))
+        self.assertEqual(self.pending(), [])
+
+    def test_cancel_while_pending_releases_the_executor_and_stays_canceled(self):
+        executor = self.start_approval_gateway([EXECUTE_REQUEST], approval_timeout=30.0)
+        task = self.client.send("codex.subagent", "job")
+        self.wait_pending(1)
+        self.assertIn(task["id"], self.gw._running)  # waiting for a human still counts as running
+        canceled = self.client.cancel("codex.subagent", task["id"])
+        self.assertEqual(canceled["status"]["state"], proto.TASK_STATE_CANCELED)
+        self.assertTrue(executor.finished.wait(10), "the executor stayed blocked on the approval")
+        self.assertEqual(executor.answers, [False])
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.task_state(task["id"]), proto.TASK_STATE_CANCELED)
+        self.assertTrue(wait_for(lambda: task["id"] not in self.gw._running))
+
+    def test_shutdown_while_pending_releases_the_executor(self):
+        executor = self.start_approval_gateway([EXECUTE_REQUEST], approval_timeout=30.0)
+        self.client.send("codex.subagent", "job")
+        self.wait_pending(1)
+        self.gw.shutdown()
+        self.assertTrue(executor.finished.wait(10), "the executor stayed blocked after shutdown")
+        self.assertEqual(executor.answers, [False])
+
+    def test_two_pending_approvals_resolve_one_by_one(self):
+        second = dict(EXECUTE_REQUEST, title="second request", command="echo second")
+        executor = self.start_approval_gateway([EXECUTE_REQUEST, second])
+        executor.gate = threading.Event()
+        self.addCleanup(executor.gate.set)
+        task = self.client.send("codex.subagent", "job")
+        first_item, second_item = self.wait_pending(2)
+        self.assertEqual(second_item["command"], "echo second")  # oldest first
+        self.wait_state(task["id"], proto.TASK_STATE_INPUT_REQUIRED)
+        self.assertEqual(self.decide(first_item["id"], "allow")[0], 200)
+        self.assertEqual(self.task_state(task["id"]), proto.TASK_STATE_INPUT_REQUIRED)  # one still pending
+        self.assertEqual([p["id"] for p in self.pending()], [second_item["id"]])
+        self.assertEqual(self.decide(second_item["id"], "deny")[0], 200)
+        self.wait_state(task["id"], proto.TASK_STATE_WORKING)
+        executor.gate.set()
+        final = self.wait_state(task["id"], proto.TASK_STATE_COMPLETED)
+        self.assertIn("answers [True, False]", final["artifacts"][0]["parts"][0]["text"])
+
+    def test_concurrent_decisions_exactly_one_wins(self):
+        self.start_approval_gateway([EXECUTE_REQUEST])
+        self.client.send("codex.subagent", "job")
+        (item,) = self.wait_pending(1)
+        barrier = threading.Barrier(2)
+        results: list[int] = []
+        lock = threading.Lock()
+
+        def post(decision: str) -> None:
+            barrier.wait(10)
+            status, _ = self.decide(item["id"], decision)
+            with lock:
+                results.append(status)
+
+        threads = [threading.Thread(target=post, args=(d,)) for d in ("allow", "deny")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+        self.assertEqual(sorted(results), [200, 409])
+
+    def test_decision_errors_are_400_401_404_409_with_error_bodies(self):
+        self.start_approval_gateway([EXECUTE_REQUEST])
+        self.client.send("codex.subagent", "job")
+        (item,) = self.wait_pending(1)
+        path = f"/admin/approvals/{item['id']}"
+        status, body = self.admin("POST", path, {"decision": "allow"}, token=False)
+        self.assertEqual(status, 401)
+        self.assertIn("error", body)
+        status, body = self.admin("GET", "/admin/approvals", token=False)
+        self.assertEqual(status, 401)
+        for raw in (b"not json", b"[1, 2]", b"\xff"):
+            status, body = self.admin("POST", path, raw)
+            self.assertEqual(status, 400, raw)
+            self.assertIn("error", body)
+        for payload in ({}, {"decision": "maybe"}, {"decision": True}):
+            status, body = self.admin("POST", path, payload)
+            self.assertEqual(status, 400, payload)
+            self.assertIn("error", body)
+        status, body = self.admin("POST", path, None, headers={"Content-Length": "abc"})
+        self.assertEqual(status, 400)
+        status, body = self.admin("POST", "/admin/approvals/does-not-exist", {"decision": "allow"})
+        self.assertEqual((status, "error" in body), (404, True))
+        self.assertEqual(self.pending()[0]["id"], item["id"])  # bad requests change nothing
+        self.assertEqual(self.decide(item["id"], "allow")[0], 200)
+        status, body = self.decide(item["id"], "allow")
+        self.assertEqual((status, "error" in body), (409, True))
+
+    def test_oversized_admin_body_is_413(self):
+        self.start_approval_gateway([EXECUTE_REQUEST])
+        status, body = self.admin("POST", "/admin/approvals/x", None,
+                                  headers={"Content-Length": str(gw_mod.MAX_BODY_BYTES + 1)})
+        self.assertEqual(status, 413)
+        self.assertIn("error", body)
+
+    def test_expired_approval_answers_409_and_is_no_longer_listed(self):
+        self.start_approval_gateway([EXECUTE_REQUEST], approval_timeout=0.3)
+        self.client.send("codex.subagent", "job")
+        (item,) = self.wait_pending(1)
+        self.assertTrue(wait_for(lambda: not self.pending(), 10))
+        status, body = self.decide(item["id"], "allow")
+        self.assertEqual((status, "error" in body), (409, True))
+
+    def test_resolved_ids_are_remembered_only_up_to_the_bound(self):
+        self.start_approval_gateway([EXECUTE_REQUEST])
+        for _ in range(3):  # three tasks, one approval each (max_concurrent is 3)
+            self.client.send("codex.subagent", "job")
+        items = self.wait_pending(3)
+        with mock.patch.object(gw_mod, "APPROVAL_MEMORY", 2):
+            for item in items:
+                self.assertEqual(self.decide(item["id"], "deny")[0], 200)
+            self.assertEqual(self.decide(items[-1]["id"], "allow")[0], 409)  # remembered
+            self.assertEqual(self.decide(items[0]["id"], "allow")[0], 404)  # forgotten past the bound
+
+    def test_list_reports_timeout_and_root(self):
+        self.start_approval_gateway([], approval_timeout=12.5)
+        status, payload = self.admin("GET", "/admin/approvals")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["approvals"], [])
+        self.assertEqual(payload["timeout_seconds"], 12.5)
+        self.assertEqual(payload["root"], str(self.root.resolve()))
+
+    def test_metadata_cannot_disable_approvals(self):
+        executor = self.start_approval_gateway([EXECUTE_REQUEST])
+        for key in ("approval_timeout", "approvals", "approval_timeout_seconds"):
+            self.client.send("codex.subagent", "job", metadata={key: 0}, blocking=False)
+        self.wait_pending(3)
+        self.assertTrue(all(approver is not None for approver in executor.approver_seen))
+
+    def test_zero_timeout_turns_approvals_off(self):
+        executor = self.start_approval_gateway([EXECUTE_REQUEST], approval_timeout=0)
+        task = self.client.send("codex.subagent", "job")
+        final = self.wait_state(task["id"], proto.TASK_STATE_COMPLETED)
+        self.assertIsNone(executor.approver_seen[-1])
+        self.assertIn("answers [False]", final["artifacts"][0]["parts"][0]["text"])
+        self.assertEqual(self.pending(), [])
+
+    def test_invalid_approval_timeouts_are_refused(self):
+        for value in (-1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=str(value)):
+                Gateway(self.root, self.home, registry=self.registry, executor=self.executor,
+                        approval_timeout=value)
+
+    def test_serve_flag_sets_the_approval_timeout(self):
+        self.assertEqual(gw_mod.build_parser().parse_args(["serve"]).approval_timeout, 300.0)
+        self.assertEqual(gw_mod.build_parser().parse_args(["serve", "--approval-timeout", "0"]).approval_timeout, 0.0)
+        out = io.StringIO()
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            code = gw_mod.main(["serve", "--root", str(self.root), "--home", str(self.home),
+                                "--approval-timeout", "-5"], out=out)
+        self.assertEqual(code, 2)
+        self.assertIn("approval_timeout", err.getvalue())
+
+    def test_blocking_send_returns_on_input_required(self):
+        self.start_approval_gateway([EXECUTE_REQUEST])
+        task = self.client.send("codex.subagent", "job", blocking=True)
+        self.assertEqual(task["status"]["state"], proto.TASK_STATE_INPUT_REQUIRED)
+        (item,) = self.pending()
+        self.decide(item["id"], "allow")
+        self.assertEqual(self.wait_state(task["id"], proto.TASK_STATE_COMPLETED)["status"]["state"],
+                         proto.TASK_STATE_COMPLETED)
+
+    def test_stream_stays_open_through_input_required_until_terminal(self):
+        self.start_approval_gateway([EXECUTE_REQUEST])
+        task = self.client.send("codex.subagent", "job")
+        self.wait_pending(1)
+        rec = self.gw._tasks[task["id"]]
+        states: list[str] = []
+
+        def collect() -> None:
+            for event in self.gw.iter_events(rec):
+                if "statusUpdate" in event:
+                    states.append(event["statusUpdate"]["status"]["state"])
+
+        reader = threading.Thread(target=collect, daemon=True)
+        reader.start()
+        self.assertTrue(wait_for(lambda: proto.TASK_STATE_INPUT_REQUIRED in states))
+        self.assertTrue(reader.is_alive(), "the stream ended while the task waited for approval")
+        self.decide(self.pending()[0]["id"], "allow")
+        reader.join(20)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(states[-1], proto.TASK_STATE_COMPLETED)
+        self.assertIn(proto.TASK_STATE_WORKING, states[states.index(proto.TASK_STATE_INPUT_REQUIRED):])
+
+    def test_decisions_are_logged_with_agent_kind_title_and_outcome(self):
+        with mock.patch.object(Gateway, "_log", autospec=True) as log:
+            self.start_approval_gateway([EXECUTE_REQUEST])
+            self.client.send("codex.subagent", "job")
+            (item,) = self.wait_pending(1)
+            self.assertEqual(self.decide(item["id"], "deny")[0], 200)
+        texts = [c.args[1] for c in log.call_args_list]
+        matching = [t for t in texts if t.startswith("a2a approval deny")]
+        self.assertTrue(matching, texts)
+        self.assertIn("agent codex.subagent", matching[0])
+        self.assertIn("kind execute", matching[0])
+        self.assertIn("title run tests", matching[0])
+
+
+class FakeAgentRegistry(FakeRegistry):
+    """A verified codex role on model m1, the only model the fake ACP agent offers."""
+
+    def __init__(self):
+        super().__init__()
+        self.rows = [{"platform": "codex", "role": "subagent", "model": "m1", "effort": None,
+                      "status": "verified"}]
+
+
+class GatewayApprovalAgentTests(GatewayTestCase):
+    """End to end: gateway -> agent_runner.run_task -> ACP policy -> the fake ACP agent process."""
+
+    def setUp(self):
+        super().setUp()
+        self.registry = FakeAgentRegistry()
+        patcher = mock.patch.dict(acp_client.AGENT_COMMANDS, {"codex": fake_agent_argv()})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def start_agent_gateway(self, **options):
+        # executor=None: the gateway's default executor, i.e. agent_runner.run_task over the fake ACP agent
+        opts = {"registry": self.registry, "executor": None, "task_timeout": 30.0, "timeout_grace": 5.0}
+        opts.update(options)
+        self.start(**opts)
+
+    def perm_goal(self, **spec) -> str:
+        return "PERMREQ " + json.dumps(spec)
+
+    def wait_pending(self, count: int) -> list[dict]:
+        found: list = []
+
+        def ready() -> bool:
+            found[:] = self.gw.list_approvals()["approvals"]
+            return len(found) == count
+
+        self.assertTrue(wait_for(ready, 30), f"never {count} pending approvals")
+        return found
+
+    def test_approve_lets_the_agent_run_the_command(self):
+        self.start_agent_gateway(approval_timeout=20.0)
+        task = self.client.send("codex.subagent", self.perm_goal(kind="execute", title="python3 -m unittest"))
+        (item,) = self.wait_pending(1)
+        self.assertEqual(item["command"], "python3 -m unittest")
+        self.assertEqual(self.gw.decide_approval(item["id"], "allow")["status"], "resolved")
+        final = self.wait_state(task["id"], proto.TASK_STATE_COMPLETED)
+        self.assertIn('"optionId": "allow-once"', final["artifacts"][0]["parts"][0]["text"])
+
+    def test_deny_fails_the_task_with_the_permission_message(self):
+        self.start_agent_gateway(approval_timeout=20.0)
+        task = self.client.send("codex.subagent", self.perm_goal(kind="execute", title="python3 -m unittest"))
+        (item,) = self.wait_pending(1)
+        self.gw.decide_approval(item["id"], "deny")
+        final = self.wait_state(task["id"], proto.TASK_STATE_FAILED)
+        self.assertIn("agent was denied permission for: execute (python3 -m unittest)",
+                      final["status"]["message"]["parts"][0]["text"])
+
+    def test_timeout_fails_the_task_and_says_the_approval_timed_out(self):
+        self.start_agent_gateway(approval_timeout=0.5)
+        task = self.client.send("codex.subagent", self.perm_goal(kind="execute", title="python3 -m unittest"))
+        final = self.wait_state(task["id"], proto.TASK_STATE_FAILED, timeout=30)
+        text = final["status"]["message"]["parts"][0]["text"]
+        self.assertIn("approval timed out for execute: python3 -m unittest", text)
+        self.assertIn("agent was denied permission", text)
+
+    def test_cancel_while_pending_releases_the_thread_and_the_process(self):
+        before = {t for t in threading.enumerate() if t.name.startswith("acp-handler")}
+        self.start_agent_gateway(approval_timeout=60.0)
+        task = self.client.send("codex.subagent", self.perm_goal(kind="execute", title="sleep 99"))
+        self.wait_pending(1)
+        self.client.cancel("codex.subagent", task["id"])
+        self.assertTrue(wait_for(lambda: not self.gw._running, 30), "run_task did not return after cancel")
+        self.assertEqual(self.task_state(task["id"]), proto.TASK_STATE_CANCELED)
+        busy = []
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            busy = [t for t in threading.enumerate()
+                    if t.name.startswith("acp-handler") and t.is_alive() and t not in before]
+            if not busy:
+                break
+            time.sleep(0.05)
+        self.assertEqual(busy, [], "an ACP worker thread stayed blocked on the approval")
+
+
+def fake_agent_argv() -> list[str]:
+    return [sys.executable, str(ROOT / "tests" / "fake_acp_agent.py")]
 
 
 if __name__ == "__main__":

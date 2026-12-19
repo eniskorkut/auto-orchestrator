@@ -84,9 +84,11 @@ for Auto-Orchestrator and leaves existing files alone.
 
 ### Dashboard
 
-The dashboard binds to loopback and is read-only. It never starts, stops or
-messages an agent, claims a task, merges a worktree or writes evidence. It
-serves local project data to a local browser; it does not upload telemetry.
+The dashboard binds to loopback. It never starts, stops or messages an agent,
+claims a task, merges a worktree or writes evidence. Its only write is an allow
+or deny decision on a pending agent permission request, relayed to the local A2A
+gateway behind an Origin check and a per-start CSRF token. It serves local
+project data to a local browser; it does not upload telemetry.
 Run it on a trusted machine and do not expose the loopback port through a proxy
 or tunnel.
 

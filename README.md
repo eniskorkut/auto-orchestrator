@@ -38,7 +38,7 @@ state transitions and refuses to call unknown evidence "verified".
 
 It is **not** just a collection of agent prompts. Skills and agents do the work;
 the CLI adds durable plans, canonical write scopes, typed dispatch records,
-run-bound test evidence, single-use HMAC receipts and a read-only dashboard.
+run-bound test evidence, single-use HMAC receipts and a dashboard that is read-only except for allow or deny decisions on agent permission requests.
 When evidence is missing, the system says `unknown` instead of inventing success.
 
 ## Features
@@ -61,8 +61,10 @@ When evidence is missing, the system says `unknown` instead of inventing success
   digest-bound handoff snapshots and explicit accept/release steps.
 - **Project memory and continuity.** Durable decisions, requirements,
   interviews, handoffs and Git observations survive an IDE change.
-- **Evidence dashboard.** A read-only, loopback-only console for runs, native
-  spans, checks, milestones, ownership and the Virtual Agent Office.
+- **Evidence dashboard.** A loopback-only console for runs, native spans, checks,
+  milestones, ownership and the Virtual Agent Office. Its evidence views are
+  read-only; the one write is an allow or deny decision on a pending agent
+  permission request.
 - **Conservative telemetry.** Opaque IDs, timestamps, platform and status only.
   No prompts, source code, commands, tool output, API keys or uploads.
 
@@ -274,8 +276,10 @@ All three dashboard images come from the real application running with
 `--demo`; the `DEMO DATA` badge is visible. They are not real user data or a
 benchmark.
 
-The dashboard is read-only: it cannot spawn, stop or message an agent, claim a
-task, merge a worktree or replace the CLI. See [Dashboard](docs/DASHBOARD.md).
+The dashboard is read-only apart from permission decisions: it cannot spawn, stop
+or message an agent, claim a task, merge a worktree or replace the CLI. It can
+allow or deny one pending agent permission request at a time. See
+[Dashboard](docs/DASHBOARD.md).
 
 ## Security and verification
 

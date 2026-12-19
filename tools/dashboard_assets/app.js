@@ -94,6 +94,24 @@
     globalDemo: false,
     demoProbed: false,
     refreshing: false,
+    approvals: {
+      open: false,
+      gateway: 'stopped',
+      root: null,
+      timeoutSeconds: null,
+      csrf: null,
+      items: [],
+      loaded: false,
+      error: null,
+      loading: false,
+      token: 0,
+      lastFetch: 0,
+      cards: new Map(),
+      busy: new Set(),
+      results: new Map(),
+      resolved: new Map(),
+      returnFocus: null,
+    },
   };
 
   const $ = (selector, root = document) => root.querySelector(selector);
@@ -266,9 +284,11 @@
     const timer = setTimeout(() => controller.abort(), options.timeout || 9000);
     try {
       const response = await fetch(url, {
+        method: options.method || 'GET',
         cache: 'no-store',
         credentials: 'same-origin',
         headers: options.headers || {},
+        body: options.body,
         signal: controller.signal,
       });
       const result = {
@@ -510,9 +530,9 @@
     state.runListSignature = '';
     if (I18n) I18n.apply(document);
     document.documentElement.lang = state.language;
-    document.title = t('app.title');
     syncLanguageControls();
     syncSettingsControls();
+    refreshApprovalsLanguage();
     syncProjectSelect();
     updateDemoBadge();
     updateLiveBadge();
@@ -4008,6 +4028,426 @@
   function startTimers() {
     setInterval(tick, 2500);
     setInterval(() => { if (!document.hidden) renderUpdated(); }, 1000);
+    setInterval(pollApprovals, 500);
+    setInterval(() => { if (!document.hidden) renderApprovalClocks(); }, 1000);
+  }
+
+  /* ── Permission requests: agent approvals relayed by the local gateway ─ */
+  // Every value here is agent-influenced text. It is written with textContent only.
+  const APPROVAL_POLL_MS = 2000;
+  const APPROVAL_HIDDEN_POLL_MS = 15000;
+  const APPROVAL_RESOLVED_MS = 60000;
+  const APPROVAL_REASONS = ['command', 'delete', 'outside_project', 'other'];
+  const APPROVAL_GATEWAY_STATES = ['running', 'stopped', 'unreachable'];
+  const APPROVAL_ID = /^[A-Za-z0-9_-]{1,128}$/;
+  const APPROVAL_DIFF_LINES = 1000;
+  const APPROVAL_PATHS_SHOWN = 100;
+
+  /* Control and invisible format characters are shown as escapes, so text cannot be disguised. */
+  function visibleText(value) {
+    return String(value ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (char) => {
+      if (char === '\n' || char === '\t') return char;
+      const code = char.codePointAt(0).toString(16).toUpperCase();
+      return code.length <= 4 ? `\\u${code.padStart(4, '0')}` : `\\u{${code}}`;
+    });
+  }
+
+  function approvalItemValid(item) {
+    return Boolean(item) && typeof item === 'object' && typeof item.id === 'string' && APPROVAL_ID.test(item.id);
+  }
+
+  function approvalReasonKey(reason) {
+    return APPROVAL_REASONS.includes(reason) ? reason : 'other';
+  }
+
+  function approvalExpired(item) {
+    return typeof item.expires_at === 'number' && item.expires_at * 1000 <= Date.now();
+  }
+
+  function approvalSignature(item) {
+    return JSON.stringify([item, state.approvals.root]);
+  }
+
+  function visibleApprovals() {
+    return state.approvals.items;
+  }
+
+  function announceText(message) {
+    const node = $('#approvals-live');
+    if (node) node.textContent = message;
+  }
+
+  function focusApprovalsTitle() {
+    $('#approvals-title')?.focus();
+  }
+
+  /* One-hunk line diff: the common prefix and suffix are dropped, the middle is shown as removed and added. */
+  function diffLines(oldText, newText) {
+    const before = oldText === '' ? [] : oldText.split('\n');
+    const after = newText === '' ? [] : newText.split('\n');
+    let start = 0;
+    while (start < before.length && start < after.length && before[start] === after[start]) start += 1;
+    let endBefore = before.length;
+    let endAfter = after.length;
+    while (endBefore > start && endAfter > start && before[endBefore - 1] === after[endAfter - 1]) {
+      endBefore -= 1;
+      endAfter -= 1;
+    }
+    return { removed: before.slice(start, endBefore), added: after.slice(start, endAfter) };
+  }
+
+  function diffBlock(entry) {
+    const { removed, added } = diffLines(entry.old_text || '', entry.new_text || '');
+    const rows = [
+      ...removed.map((line) => ({ sign: '-', cls: 'del', line })),
+      ...added.map((line) => ({ sign: '+', cls: 'add', line })),
+    ];
+    const shown = rows.slice(0, APPROVAL_DIFF_LINES);
+    return h('div', {},
+      h('p', { class: 'approval-note', text: t('approvals.diffCount', {
+        removed: fmtNumber(removed.length), added: fmtNumber(added.length),
+      }) }),
+      h('pre', { class: 'approval-diff-body mono', tabindex: '0' },
+        shown.map((row) => h('span', { class: `diff-line ${row.cls}`, text: `${row.sign} ${visibleText(row.line)}` }))),
+      rows.length > shown.length ? h('p', { class: 'approval-note', text: t('approvals.diffMore') }) : null,
+      entry.truncated ? h('p', { class: 'approval-warning', text: t('approvals.diffTruncated') }) : null,
+    );
+  }
+
+  function metaRow(label, value) {
+    return h('div', {}, h('dt', { text: label }), h('dd', {}, value));
+  }
+
+  /* Build one card. Its decision buttons take no initial focus, and nothing is approved by a key press. */
+  function approvalCard(item, previous) {
+    const approvals = state.approvals;
+    const id = item.id;
+    const reason = approvalReasonKey(item.reason);
+    const titleId = `approval-title-${id}`;
+    const openDiffs = new Set(previous
+      ? [...previous.querySelectorAll('details[open]')].map((node) => node.dataset.diffIndex)
+      : []);
+    const decide = (decision) => () => decideApproval(id, decision);
+    const countdown = h('span', { class: 'approval-countdown mono', text: '—' });
+    const chips = [];
+    if (item.kind) chips.push(h('span', { class: 'approval-chip mono', text: visibleText(item.kind) }));
+    if (item.outside_project) chips.push(h('span', { class: 'approval-chip warn', text: t('approvals.outside') }));
+    const blocks = [];
+    if (item.command !== null && item.command !== undefined) {
+      blocks.push(h('div', { class: 'approval-block' },
+        h('div', { class: 'approval-label', text: t('approvals.command') }),
+        h('pre', { class: 'approval-command mono', tabindex: '0' },
+          h('code', { text: visibleText(item.command) })),
+        item.command_truncated ? h('p', { class: 'approval-warning', text: t('approvals.commandTruncated') }) : null,
+      ));
+    }
+    const paths = Array.isArray(item.paths) ? item.paths : [];
+    if (paths.length) {
+      const shown = paths.slice(0, APPROVAL_PATHS_SHOWN);
+      const more = paths.length - shown.length;
+      blocks.push(h('div', { class: 'approval-block' },
+        h('div', { class: 'approval-label', text: t('approvals.paths') }),
+        h('ul', { class: 'approval-paths mono' }, shown.map((path) => h('li', { text: visibleText(path) }))),
+        more > 0 ? h('p', { class: 'approval-note', text: t('approvals.pathsMore', { count: fmtNumber(more) }) }) : null,
+      ));
+    }
+    const diffs = Array.isArray(item.diff) ? item.diff : [];
+    diffs.forEach((entry, index) => {
+      const details = h('details', { class: 'approval-diff', 'data-diff-index': String(index) },
+        h('summary', { text: t('approvals.diffToggle', { path: visibleText(entry.path || t('approvals.diff')) }) }),
+        diffBlock(entry));
+      if (openDiffs.has(String(index))) details.open = true;
+      blocks.push(details);
+    });
+    const deny = h('button', { class: 'btn approval-deny', type: 'button', 'data-decision': 'deny', onclick: decide('deny') }, t('approvals.deny'));
+    const allow = h('button', { class: 'btn btn-primary approval-allow', type: 'button', 'data-decision': 'allow', onclick: decide('allow') }, t('approvals.allow'));
+    const card = h('li', { class: 'approval-card', 'data-approval-id': id, 'data-reason': reason, 'aria-labelledby': titleId },
+      h('div', { class: 'approval-head' },
+        h('div', { class: 'approval-id-block' },
+          h('div', { class: 'approval-agent mono', text: visibleText(item.agent || '—') }),
+          h('h3', { id: titleId, class: 'approval-title', text: visibleText(item.title || t('approvals.untitled')) }),
+          chips.length ? h('div', { class: 'approval-chips' }, chips) : null,
+        ),
+        h('span', { class: 'approval-reason', 'data-reason': reason, text: t(`approvals.reason.${reason}`) }),
+      ),
+      h('dl', { class: 'approval-meta' },
+        metaRow(t('approvals.field.project'), visibleText(approvals.root || '—')),
+        metaRow(t('approvals.field.task'), visibleText([item.task_id, item.vault_task_id].filter(Boolean).join(' · ') || '—')),
+        metaRow(t('approvals.field.requested'), typeof item.created_at === 'number' ? fmtDateTime(item.created_at) : '—'),
+        h('div', {}, h('dt', { text: t('approvals.field.expires') }), h('dd', {}, countdown)),
+      ),
+      blocks,
+      h('p', { class: 'approval-scope', text: t('approvals.scope') }),
+      h('div', { class: 'approval-actions' }, deny, allow),
+      h('p', { class: 'approval-result', tabindex: '-1' }),
+    );
+    return card;
+  }
+
+  /* Update buttons, busy state, expiry and result text without rebuilding the card. */
+  function syncApprovalCard(id) {
+    const approvals = state.approvals;
+    const entry = approvals.cards.get(id);
+    if (!entry) return;
+    const el = entry.el;
+    const busy = approvals.busy.has(id);
+    const result = approvals.results.get(id) || null;
+    const expired = approvalExpired(entry.item);
+    const disabled = busy || expired || Boolean(result && result.ended);
+    const hadFocus = el.contains(document.activeElement);
+    for (const button of el.querySelectorAll('button[data-decision]')) {
+      if (button.disabled !== disabled) button.disabled = disabled;
+    }
+    const resultNode = el.querySelector('.approval-result');
+    if (hadFocus && disabled && !el.contains(document.activeElement) && resultNode) resultNode.focus();
+    el.setAttribute('aria-busy', String(busy));
+    el.dataset.expired = String(expired);
+    if (resultNode) {
+      const text = busy ? t('approvals.sending') : (result ? result.text : '');
+      if (resultNode.textContent !== text) resultNode.textContent = text;
+      resultNode.dataset.tone = result ? result.tone : '';
+    }
+  }
+
+  function renderApprovalClocks() {
+    const nowSeconds = Date.now() / 1000;
+    for (const [id, entry] of state.approvals.cards) {
+      const countdown = entry.el.querySelector('.approval-countdown');
+      if (countdown) {
+        const expires = entry.item.expires_at;
+        let text = '—';
+        if (typeof expires === 'number') {
+          const remaining = expires - nowSeconds;
+          text = remaining <= 0
+            ? t('approvals.expired')
+            : t('approvals.expiresIn', { time: fmtDuration(Math.ceil(remaining)) });
+        }
+        if (countdown.textContent !== text) countdown.textContent = text;
+      }
+      syncApprovalCard(id);
+    }
+  }
+
+  /* Keep existing cards in place: unchanged cards are not rebuilt, so open diffs, focus and buttons stay put. */
+  function renderApprovals() {
+    const approvals = state.approvals;
+    const list = $('#approvals-list');
+    if (!list) return;
+    const items = visibleApprovals();
+    const ids = new Set(items.map((item) => item.id));
+    for (const [id, entry] of approvals.cards) {
+      if (ids.has(id) || approvals.busy.has(id)) continue;
+      const focused = entry.el.contains(document.activeElement);
+      entry.el.remove();
+      approvals.cards.delete(id);
+      if (focused) focusApprovalsTitle();
+    }
+    for (const item of items) {
+      const signature = approvalSignature(item);
+      const entry = approvals.cards.get(item.id);
+      if (!entry) {
+        const el = approvalCard(item, null);
+        list.append(el);
+        approvals.cards.set(item.id, { el, item, signature });
+      } else if (entry.signature !== signature) {
+        const el = approvalCard(item, entry.el);
+        entry.el.replaceWith(el);
+        approvals.cards.set(item.id, { el, item, signature });
+      } else {
+        entry.item = item;
+      }
+      syncApprovalCard(item.id);
+    }
+    list.classList.toggle('hidden', approvals.cards.size === 0);
+    renderApprovalEmpty(approvals.cards.size === 0);
+    renderApprovalTimeout();
+    syncApprovalsIndicator();
+    renderApprovalClocks();
+  }
+
+  function renderApprovalEmpty(show) {
+    const node = $('#approvals-empty');
+    if (!node) return;
+    node.classList.toggle('hidden', !show);
+    clear(node);
+    if (!show) return;
+    const gateway = state.approvals.gateway;
+    const copy = gateway === 'stopped'
+      ? ['approvals.stoppedTitle', 'approvals.stoppedBody']
+      : gateway === 'unreachable'
+        ? ['approvals.unreachableTitle', 'approvals.unreachableBody']
+        : ['approvals.emptyTitle', 'approvals.emptyBody'];
+    node.append(h('h3', { text: t(copy[0]) }), h('p', { text: t(copy[1]) }));
+  }
+
+  function renderApprovalTimeout() {
+    const node = $('#approvals-timeout');
+    if (!node) return;
+    const seconds = state.approvals.timeoutSeconds;
+    node.classList.toggle('hidden', !seconds);
+    node.textContent = seconds ? t('approvals.timeoutNote', { seconds: fmtNumber(seconds) }) : '';
+  }
+
+  function renderApprovalNotice() {
+    const node = $('#approvals-notice');
+    if (!node) return;
+    const show = Boolean(state.approvals.error);
+    node.classList.toggle('hidden', !show);
+    node.textContent = show ? t('approvals.error.refresh') : '';
+  }
+
+  function syncDocumentTitle() {
+    const count = visibleApprovals().length;
+    const base = t('app.title');
+    document.title = count ? `(${count}) ${base}` : base;
+  }
+
+  function syncApprovalsIndicator() {
+    const approvals = state.approvals;
+    const count = visibleApprovals().length;
+    const badge = $('#approvals-count');
+    if (badge) {
+      badge.textContent = fmtNumber(count);
+      badge.classList.toggle('hidden', count === 0);
+    }
+    const toggle = $('#approvals-toggle');
+    if (toggle) {
+      toggle.setAttribute('aria-label', count
+        ? t('approvals.toggleCount', { count: fmtNumber(count) })
+        : t('approvals.toggleNone'));
+      toggle.title = t('approvals.toggle');
+      toggle.setAttribute('aria-expanded', String(approvals.open));
+      toggle.classList.toggle('has-pending', count > 0);
+    }
+    syncDocumentTitle();
+  }
+
+  function openApprovals(open) {
+    const approvals = state.approvals;
+    const panel = $('#approvals-panel');
+    const toggle = $('#approvals-toggle');
+    if (!panel || Boolean(open) === approvals.open) return;
+    approvals.open = Boolean(open);
+    panel.hidden = !approvals.open;
+    if (approvals.open) {
+      const active = document.activeElement;
+      approvals.returnFocus = active instanceof HTMLElement && active !== document.body ? active : toggle;
+      loadApprovals({ force: true });
+      focusApprovalsTitle();
+    } else {
+      const target = approvals.returnFocus;
+      approvals.returnFocus = null;
+      if (target instanceof HTMLElement && target.isConnected) target.focus();
+    }
+    syncApprovalsIndicator();
+  }
+
+  function applyApprovalsPayload(payload) {
+    const approvals = state.approvals;
+    if (!payload || typeof payload !== 'object') throw new Error(t('errors.invalidResponse'));
+    const wasLoaded = approvals.loaded;
+    const previous = new Set(approvals.items.map((item) => item.id));
+    const now = Date.now();
+    for (const [id, until] of approvals.resolved) {
+      if (until <= now) approvals.resolved.delete(id);
+    }
+    approvals.gateway = APPROVAL_GATEWAY_STATES.includes(payload.gateway) ? payload.gateway : 'unreachable';
+    approvals.root = typeof payload.root === 'string' ? payload.root : null;
+    approvals.timeoutSeconds = Number.isFinite(payload.timeout_seconds) && payload.timeout_seconds > 0
+      ? payload.timeout_seconds
+      : null;
+    if (typeof payload.csrf === 'string' && payload.csrf) approvals.csrf = payload.csrf;
+    const incoming = Array.isArray(payload.approvals) ? payload.approvals : [];
+    approvals.items = incoming.filter((item) => approvalItemValid(item) && !approvals.resolved.has(item.id));
+    approvals.loaded = true;
+    if (wasLoaded) {
+      const fresh = approvals.items.filter((item) => !previous.has(item.id));
+      if (fresh.length) {
+        announceText(fresh.length === 1
+          ? t('approvals.announceOne')
+          : t('approvals.announceMany', { count: fmtNumber(fresh.length) }));
+      }
+    }
+  }
+
+  async function loadApprovals(options = {}) {
+    const approvals = state.approvals;
+    if (approvals.loading && !options.force) return;
+    const token = approvals.token + 1;
+    approvals.token = token;
+    approvals.loading = true;
+    try {
+      const result = await requestJSON('/api/approvals', { timeout: 6000 });
+      if (token !== approvals.token) return;
+      applyApprovalsPayload(result.data);
+      approvals.error = null;
+    } catch (error) {
+      if (token !== approvals.token) return;
+      approvals.error = error;
+    }
+    approvals.loading = false;
+    approvals.lastFetch = Date.now();
+    renderApprovals();
+    renderApprovalNotice();
+  }
+
+  function pollApprovals() {
+    const approvals = state.approvals;
+    const interval = document.hidden ? APPROVAL_HIDDEN_POLL_MS : APPROVAL_POLL_MS;
+    if (approvals.loading || Date.now() - approvals.lastFetch < interval) return;
+    loadApprovals();
+  }
+
+  /* Allow once or deny one request. Nothing is retried automatically after a failure. */
+  async function decideApproval(id, decision) {
+    const approvals = state.approvals;
+    if (approvals.busy.has(id) || !approvals.cards.has(id)) return;
+    approvals.busy.add(id);
+    approvals.results.delete(id);
+    syncApprovalCard(id);
+    try {
+      await requestJSON(`/api/approvals/${encodeURIComponent(id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-AO-CSRF': approvals.csrf || '' },
+        body: JSON.stringify({ decision }),
+        timeout: 6000,
+      });
+      approvals.busy.delete(id);
+      approvals.items = approvals.items.filter((item) => item.id !== id);
+      approvals.resolved.set(id, Date.now() + APPROVAL_RESOLVED_MS);
+      announceText(decision === 'allow' ? t('approvals.allowed') : t('approvals.denied'));
+      renderApprovals();
+      loadApprovals({ force: true });
+    } catch (error) {
+      approvals.busy.delete(id);
+      const status = Number(error?.status) || 0;
+      let outcome;
+      if (status === 404 || status === 409) {
+        outcome = { tone: 'warn', text: t('approvals.error.gone'), ended: true };
+      } else if (status === 403) {
+        outcome = { tone: 'warn', text: t('approvals.error.forbidden') };
+      } else if (status === 503) {
+        outcome = { tone: 'bad', text: t('approvals.error.unavailable') };
+      } else if (status === 0) {
+        outcome = { tone: 'bad', text: t('approvals.error.network') };
+      } else {
+        outcome = { tone: 'bad', text: t('approvals.error.generic') };
+      }
+      approvals.results.set(id, outcome);
+      syncApprovalCard(id);
+      if (status === 403 || status === 404 || status === 409) loadApprovals({ force: true });
+    }
+  }
+
+  function refreshApprovalsLanguage() {
+    for (const [id, entry] of state.approvals.cards) {
+      const el = approvalCard(entry.item, entry.el);
+      entry.el.replaceWith(el);
+      entry.el = el;
+      syncApprovalCard(id);
+    }
+    renderApprovals();
+    renderApprovalNotice();
   }
 
   /* ── Event wiring and boot ─────────────────────────────────────────────── */
@@ -4077,7 +4517,12 @@
       });
     }
 
-    $('#refresh')?.addEventListener('click', () => refresh(true));
+    $('#refresh')?.addEventListener('click', () => {
+      refresh(true);
+      loadApprovals({ force: true });
+    });
+    $('#approvals-toggle')?.addEventListener('click', () => openApprovals(!state.approvals.open));
+    $('#approvals-close')?.addEventListener('click', () => openApprovals(false));
     $('#project-select')?.addEventListener('change', (event) => {
       const projectId = event.target.value;
       if (!projectId) {
@@ -4145,6 +4590,11 @@
         openSettings(false);
         return;
       }
+      if (event.key === 'Escape' && state.approvals.open) {
+        event.preventDefault();
+        openApprovals(false);
+        return;
+      }
       if (event.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName || '')) {
         if (state.projectId) {
           event.preventDefault();
@@ -4167,6 +4617,7 @@
     window.addEventListener('popstate', () => applyRoute(parseHash()));
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
+      loadApprovals({ force: true });
       if (state.mode === 'overview') {
         loadGlobal({ force: true });
       } else if (state.projectId) {
@@ -4185,7 +4636,7 @@
       state.language = stored === 'tr' ? 'tr' : 'en';
     }
     document.documentElement.lang = state.language;
-    document.title = t('app.title');
+    syncDocumentTitle();
     initAppearance();
     initMotion();
     syncLanguageControls();
@@ -4216,6 +4667,7 @@
       if (stored && findProject(stored)) await openProject(stored, 'office');
       else await openOverview();
     }
+    loadApprovals({ force: true });
     startTimers();
   }
 

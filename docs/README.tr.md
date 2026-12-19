@@ -39,8 +39,9 @@ kılavuz: [KURULUM.md](KURULUM.md) (Türkçe) ve [SETUP.md](SETUP.md) (İngilizc
   görevle ilişkilendirir; HMAC imzalı ve tek kullanımlık bir makbuz üretir.
 - **Süreklilik:** Codex, OpenCode, Cursor ve Antigravity arasında proje
   hafızasını, kararları, açık soruları ve devir durumunu taşır.
-- **Görünürlük:** Salt-okunur dashboard'da run, görev, doğrulama, sahiplik ve
-  bilinmeyen durumları gösterir.
+- **Görünürlük:** Dashboard'da run, görev, doğrulama, sahiplik ve bilinmeyen
+  durumları gösterir. Kanıt görünümleri salt-okunurdur; tek yazma işlemi bekleyen
+  bir ajan izin isteği için izin ver veya reddet kararıdır.
 
 ## 2. Hangi IDE'lerde çalışır?
 
@@ -207,7 +208,7 @@ uydurulmaz.
 
 ## 7. Dashboard nasıl açılır?
 
-Salt-okunur yerel dashboard:
+Yerel dashboard (kanıt görünümleri salt-okunur; tek yazma işlemi ajan izin kararıdır):
 
 ```bash
 python3.11 tools/dashboard.py --root . --open

@@ -540,5 +540,88 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(mb.main(["register", "--platform", "all", "--root", str(missing)], out=self.out), 2)
 
 
+class ApprovalWaitExecutor:
+    """Asks the approver for one command, then holds the run until ``proceed`` is set."""
+
+    def __init__(self):
+        self.proceed = threading.Event()
+
+    def __call__(self, platform, role, prompt, root, *, approver=None, **kwargs):
+        allowed = False
+        if approver is not None:
+            allowed = approver({"kind": "execute", "title": "run tests", "command": "python3 -m unittest",
+                                "command_truncated": False, "paths": [], "reason": "command",
+                                "outside_project": False, "diff": []}) is True
+        self.proceed.wait(20)
+        return {"platform": platform, "role": role, "model": "codex-m1", "effort": None, "transport": "fake",
+                "session_id": None, "stop_reason": "end_turn", "text": f"approved={allowed}", "usage": None,
+                "exit_code": 0, "error": None, "warnings": []}
+
+
+class BridgeApprovalTests(unittest.TestCase):
+    """delegate(wait) and task_status around a task that waits for a human approval (real clock)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name).resolve()
+        self.root = base / "project"
+        self.root.mkdir()
+        self.home = base / "home"
+        self.home.mkdir()
+        self.executor = ApprovalWaitExecutor()
+        self.gw = Gateway(self.root, self.home, executor=self.executor, registry=FakeRegistry(),
+                          task_timeout=30.0, timeout_grace=5.0, approval_timeout=30.0)
+        self.gw.start()
+        self.bridge = mb.Bridge(self.root, self.home, env={"AO_PLATFORM": "claude", "AO_A2A_DEPTH": "1"})
+
+    def tearDown(self):
+        self.executor.proceed.set()
+        self.gw.stop()
+        self._tmp.cleanup()
+
+    def pending(self) -> list[dict]:
+        return self.gw.list_approvals()["approvals"]
+
+    def test_wait_keeps_going_through_input_required_until_approved(self):
+        outcome: dict = {}
+        worker = threading.Thread(target=lambda: outcome.update(self.bridge.call_tool(
+            "delegate", {"to": "codex.subagent", "goal": "run the suite", "wait": True, "wait_seconds": 20})),
+            daemon=True)
+        worker.start()
+        self.assertTrue(wait_until(lambda: len(self.pending()) == 1), "no approval was requested")
+        time.sleep(0.4)  # the INPUT_REQUIRED state must not end the wait
+        self.assertTrue(worker.is_alive(), "delegate returned while the task waited for approval")
+        self.gw.decide_approval(self.pending()[0]["id"], "allow")
+        self.executor.proceed.set()
+        worker.join(20)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(outcome["isError"])
+        self.assertEqual(outcome["structuredContent"]["state"], proto.TASK_STATE_COMPLETED)
+        self.assertTrue(outcome["structuredContent"]["finished"])
+        self.assertIn("approved=True", text_of(outcome))
+
+    def test_wait_deadline_while_waiting_says_a_human_must_approve(self):
+        result = self.bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "run the suite",
+                                                    "wait": True, "wait_seconds": 1})
+        self.assertFalse(result["isError"])
+        data = result["structuredContent"]
+        self.assertEqual(data["state"], proto.TASK_STATE_INPUT_REQUIRED)
+        self.assertFalse(data["finished"])
+        text = text_of(result)
+        self.assertIn("waiting for approval: execute (python3 -m unittest)", text)
+        self.assertIn("dashboard", text)
+        self.assertIn("cannot approve its own request", text)
+        status = self.bridge.call_tool("task_status", {"to": "codex.subagent", "task_id": data["taskId"]})
+        self.assertEqual(status["structuredContent"]["state"], proto.TASK_STATE_INPUT_REQUIRED)
+        self.assertIn("dashboard", text_of(status))
+        self.gw.decide_approval(self.pending()[0]["id"], "deny")
+        self.executor.proceed.set()
+        self.assertTrue(wait_until(lambda: proto.is_terminal(
+            self.gw._tasks[data["taskId"]]["state"])), "task did not finish after the decision")
+        final = self.bridge.call_tool("task_status", {"to": "codex.subagent", "task_id": data["taskId"]})
+        self.assertEqual(final["structuredContent"]["state"], proto.TASK_STATE_COMPLETED)
+        self.assertIn("approved=False", text_of(final))
+
+
 if __name__ == "__main__":
     unittest.main()

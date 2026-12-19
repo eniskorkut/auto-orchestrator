@@ -19,8 +19,23 @@ Cancel: ``CancelTask`` reports the task CANCELED at once and sets the task's ``t
 which the executor receives as ``cancel_event``. The agent run stops (see ``agent_runner.run_task``)
 and the concurrency slot is released when the executor returns. Every run gets ``env`` with
 ``AO_A2A_DEPTH`` (the child's depth), ``AO_PLATFORM``, ``AO_AGENT`` and ``AO_TASK_ID``. Executors
-written without ``cancel_event`` or ``env`` keyword arguments still work (they receive fewer).
+written without ``cancel_event``, ``env`` or ``permission_mode`` keyword arguments still work
+(they receive fewer).
 The depth is also written into the task card constraints.
+
+Permissions: the gateway runs every task with the ``permission_mode`` it was started with
+(``serve --permissions read|edit|full``, default ``edit``; see ``agent_runner.run_task``). Message
+metadata cannot change it. A result with ``error`` fails the task. A completed result carrying
+warnings (for example a denied permission) completes with those warnings in the status message.
+
+Approvals: when the permission mode would ask a human (see ``acp_client.make_permission_policy``),
+the task moves to INPUT_REQUIRED and a pending approval is listed by ``GET /admin/approvals``.
+A human answers with ``POST /admin/approvals/<id>`` ``{"decision": "allow"|"deny"}``. Only ``allow``
+lets the action run. An approval with no answer within ``approval_timeout`` seconds is denied, and the
+task's final status says so. ``approval_timeout=0`` turns approvals off: every ask is denied at once.
+An agent cannot approve its own request: no MCP or A2A method answers approvals. Cancelling a task,
+finishing it, or shutting the gateway down denies its pending approvals. A blocking send returns on
+INPUT_REQUIRED; a stream stays open until the task is terminal.
 
 Model re-checks: publication follows the model_registry lock. An agent that is stale (config changed
 or never checked in this project), unverified (CLI missing or not signed in) is re-checked by calling
@@ -35,6 +50,7 @@ CLI::
 
     python tools/a2a_gateway.py serve [--root .] [--home H] [--port 0] [--max-concurrent 3]
                                       [--max-depth 2] [--task-timeout 1800] [--recheck-interval 30]
+                                      [--permissions edit] [--approval-timeout 300]
                                       [--host 127.0.0.1 --allow-remote]
     python tools/a2a_gateway.py status [--json] [--home H] [--root R]
     python tools/a2a_gateway.py stop [--home H]
@@ -46,6 +62,7 @@ import argparse
 import hmac
 import inspect
 import json
+import math
 import os
 import re
 import secrets
@@ -53,7 +70,8 @@ import signal
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -66,6 +84,7 @@ if __package__ in (None, ""):  # run as `python tools/a2a_gateway.py`: make the 
 
 from tools import a2a_protocol as proto  # noqa: E402
 from tools import agent_runner, model_registry, run_owner, task_card, vault  # noqa: E402
+from tools.acp_client import DEFAULT_PERMISSION_MODE, PERMISSION_MODES  # noqa: E402
 
 GATEWAY_VERSION = "1.0.0"
 CHILD_ENV_PREFIX = "AO_"
@@ -74,6 +93,11 @@ DEFAULT_TASK_TIMEOUT = 1800.0
 DEFAULT_MAX_DEPTH = 2
 DEFAULT_TIMEOUT_GRACE = 30.0
 DEFAULT_RECHECK_INTERVAL = 30.0
+DEFAULT_APPROVAL_TIMEOUT = 300.0
+APPROVAL_MEMORY = 512  # resolved approval ids kept so a repeat decision gets 409, not 404
+APPROVAL_STATUS_LIMIT = 120
+APPROVAL_PATH = re.compile(r"/admin/approvals/(?P<id>[A-Za-z0-9_-]{1,128})")
+APPROVAL_DECISIONS = ("allow", "deny")
 RECHECK_WAIT_SECONDS = 25.0  # how long an agent card or JSON-RPC call waits for a re-check
 MAX_BODY_BYTES = 1 << 20
 SUMMARY_LIMIT = 500
@@ -185,6 +209,33 @@ def _supported_kwargs(func: Callable[..., Any], kwargs: dict[str, Any]) -> dict[
     return {name: value for name, value in kwargs.items() if name in params}
 
 
+def _iso_after(seconds: float) -> str:
+    moment = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _one_line(text: Any, limit: int) -> str:
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= limit else flat[:limit - 3] + "..."
+
+
+def _approval_subject(request: dict) -> str:
+    return _one_line(request.get("command") or request.get("title") or "", APPROVAL_STATUS_LIMIT)
+
+
+def _approval_status(request: dict) -> str:
+    return f"waiting for approval: {request.get('kind') or 'unknown'} ({_approval_subject(request)})"
+
+
+class ApprovalError(Exception):
+    """An approval decision refused with an HTTP status (400, 404 or 409)."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
 class Gateway:
     """The gateway state, scheduler and JSON-RPC dispatch. HTTP is handled by ``_Handler``."""
 
@@ -193,7 +244,9 @@ class Gateway:
                  allow_remote: bool = False, max_concurrent: int = DEFAULT_MAX_CONCURRENT,
                  max_depth: int = DEFAULT_MAX_DEPTH, task_timeout: float = DEFAULT_TASK_TIMEOUT,
                  timeout_grace: float = DEFAULT_TIMEOUT_GRACE,
-                 recheck_interval: float = DEFAULT_RECHECK_INTERVAL):
+                 recheck_interval: float = DEFAULT_RECHECK_INTERVAL,
+                 permission_mode: str = DEFAULT_PERMISSION_MODE,
+                 approval_timeout: float = DEFAULT_APPROVAL_TIMEOUT):
         if host not in LOOPBACK_HOSTS and not allow_remote:
             raise ValueError(f"host {host!r} is not loopback; pass allow_remote (token still required)")
         if max_concurrent < 1:
@@ -204,6 +257,10 @@ class Gateway:
             raise ValueError("task_timeout must be positive")
         if recheck_interval < 0:
             raise ValueError("recheck_interval must be zero or more")
+        if permission_mode not in PERMISSION_MODES:
+            raise ValueError(f"permission_mode must be one of {', '.join(PERMISSION_MODES)}")
+        if not math.isfinite(float(approval_timeout)) or float(approval_timeout) < 0:
+            raise ValueError("approval_timeout must be a finite number of seconds, zero or more")
         self.root = Path(root).resolve()
         self.home = Path(home) if home is not None else Path.home()
         self.host = host
@@ -216,12 +273,16 @@ class Gateway:
         self.task_timeout = float(task_timeout)
         self.timeout_grace = float(timeout_grace)
         self.recheck_interval = float(recheck_interval)
+        self.permission_mode = permission_mode
+        self.approval_timeout = float(approval_timeout)  # 0 disables approvals (every ask is denied)
         self.token = secrets.token_urlsafe(32)
         self.started_at: str | None = None
         self._registry = registry if registry is not None else _HomedRegistry(model_registry, self.root, self.home)
         self._executor = executor if executor is not None else self._default_executor
         self._cond = threading.Condition()
         self._tasks: dict[str, dict] = {}
+        self._approvals: dict[str, dict] = {}  # pending only, oldest first (insertion order)
+        self._resolved_approvals: OrderedDict[str, str] = OrderedDict()  # id -> decision, bounded
         self._queue: deque[str] = deque()
         self._running: set[str] = set()
         self._stopping = False
@@ -273,6 +334,7 @@ class Gateway:
             if self._stopping:
                 return
             self._stopping = True
+            self._release_approvals_locked(reason="gateway shutdown")
             self._cond.notify_all()
         server = self._server
         if server is not None and self._thread is not None and self._thread.is_alive():
@@ -588,6 +650,8 @@ class Gateway:
             "events": [],
             "vault_id": None,
             "warnings": [],
+            "pending_approvals": set(),
+            "approval_notes": [],
             "blocking": not return_immediately,
         }
         with self._cond:
@@ -605,7 +669,7 @@ class Gateway:
         if method == proto.METHOD_SEND_MESSAGE:
             rec = self.submit(agent_id, params)
             if rec["blocking"]:
-                self._wait_terminal(rec, self.task_timeout + self.timeout_grace + 5.0)
+                self._wait_until_settled(rec, self.task_timeout + self.timeout_grace + 5.0)
             with self._cond:
                 return {"task": self._task_json(rec)}
         if method == proto.METHOD_GET_TASK:
@@ -651,10 +715,11 @@ class Gateway:
             if ended:
                 return
 
-    def _wait_terminal(self, rec: dict, timeout: float) -> None:
+    def _wait_until_settled(self, rec: dict, timeout: float) -> None:
+        """Wait until the task is terminal or waiting for a human (INPUT_REQUIRED), or the gateway stops."""
         deadline = time.monotonic() + timeout
         with self._cond:
-            while not proto.is_terminal(rec["state"]) and not self._stopping:
+            while not self._is_settled(rec["state"]) and not self._stopping:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return
@@ -670,6 +735,7 @@ class Gateway:
                 self._queue.remove(rec["id"])
             self._set_state_locked(rec, proto.TASK_STATE_CANCELED, status_text="canceled by request")
             rec["cancel_event"].set()  # stops the agent run; the slot is freed when the executor returns
+            self._release_approvals_locked(rec["id"], reason="task canceled")
             # The vault card is finished inside the same critical section, so a reader that sees
             # CANCELED also sees the card as blocked.
             if rec["vault_id"]:
@@ -723,10 +789,13 @@ class Gateway:
                 return
 
         box: dict[str, Any] = {}
+        approver = (lambda request: self._request_approval(task_id, request)) if self.approval_timeout > 0 else None
         kwargs = _supported_kwargs(self._executor, {
             "timeout": self.task_timeout, "model": rec["override_model"], "effort": rec["override_effort"],
             "env": _child_env(rec["platform"], rec["role"], rec["depth"], task_id),
             "cancel_event": rec["cancel_event"],
+            "permission_mode": self.permission_mode,  # fixed at startup; never read from the request
+            "approver": approver,  # None when approvals are disabled: every ask is denied
         })
 
         def call() -> None:
@@ -756,22 +825,27 @@ class Gateway:
         if str(result.get("stop_reason") or "").lower() in CANCEL_REASONS:
             self._finish(task_id, proto.TASK_STATE_CANCELED, error="agent reported the run was cancelled")
             return
-        self._finish(task_id, proto.TASK_STATE_COMPLETED, text=str(result.get("text") or ""))
+        warnings = [str(w) for w in (result.get("warnings") or []) if w]
+        self._finish(task_id, proto.TASK_STATE_COMPLETED, text=str(result.get("text") or ""),
+                     status_text="; ".join(warnings) or None)
 
-    def _finish(self, task_id: str, state: str, *, text: str | None = None, error: str | None = None) -> bool:
+    def _finish(self, task_id: str, state: str, *, text: str | None = None, error: str | None = None,
+                status_text: str | None = None) -> bool:
         with self._cond:
             rec = self._tasks[task_id]
             if proto.is_terminal(rec["state"]):
                 return False
+            notes = list(rec["approval_notes"])  # approval timeouts stay visible in the final status
             if state == proto.TASK_STATE_COMPLETED:
                 self._add_artifact_locked(rec, text or "")
-                self._set_state_locked(rec, state)
+                self._set_state_locked(rec, state, status_text="; ".join(m for m in [status_text, *notes] if m) or None)
                 summary = (text or "")[:SUMMARY_LIMIT]
                 vault_status = "done"
             else:
-                self._set_state_locked(rec, state, status_text=error or state)
+                self._set_state_locked(rec, state, status_text="; ".join(m for m in [error or state, *notes] if m))
                 summary = (error or "")[:SUMMARY_LIMIT]
                 vault_status = "blocked"
+            self._release_approvals_locked(task_id, reason="task ended")
             if rec["vault_id"]:
                 self._vault_finish(rec, rec["vault_id"], vault_status, summary)
         return True
@@ -789,6 +863,109 @@ class Gateway:
             vault.append_log(self.root, text, agent=VAULT_AGENT)
         except Exception:
             pass  # the log is advisory; a vault failure must not fail the request
+
+    # ----- approvals ------------------------------------------------------------------------
+
+    @staticmethod
+    def _is_settled(state: str) -> bool:
+        """States that end a blocking send: terminal, or waiting for a human approval."""
+        return proto.is_terminal(state) or state == proto.TASK_STATE_INPUT_REQUIRED
+
+    def _request_approval(self, task_id: str, request: dict) -> bool:
+        """The task's approver, called on the agent's worker thread. Blocks until decided.
+
+        Only an ``allow`` decision returns True. Timeout, deny, cancel, task end and shutdown all
+        return False. Several approvals may be pending for one task at once.
+        """
+        with self._cond:
+            rec = self._tasks.get(task_id)
+            if rec is None or self._stopping or proto.is_terminal(rec["state"]) or rec["cancel_event"].is_set():
+                return False
+            approval = {
+                "id": secrets.token_urlsafe(16),
+                "task_id": task_id,
+                "request": dict(request),
+                "created_at": proto.now_iso(),
+                "expires_at": _iso_after(self.approval_timeout),
+                "deadline": time.monotonic() + self.approval_timeout,
+                "decision": None,
+            }
+            self._approvals[approval["id"]] = approval
+            rec["pending_approvals"].add(approval["id"])
+            if rec["state"] == proto.TASK_STATE_WORKING:
+                self._set_state_locked(rec, proto.TASK_STATE_INPUT_REQUIRED,
+                                       status_text=_approval_status(approval["request"]))
+            self._cond.notify_all()
+            while approval["decision"] is None:
+                remaining = approval["deadline"] - time.monotonic()
+                if remaining <= 0:
+                    self._decide_locked(approval, "timeout")
+                    break
+                self._cond.wait(min(remaining, 1.0))
+            return approval["decision"] == "allow"
+
+    def _decide_locked(self, approval: dict, decision: str, *, reason: str | None = None) -> None:
+        """Record one decision (allow, deny or timeout). Callers hold ``self._cond``. A second call is a no-op."""
+        if approval["decision"] is not None:
+            return
+        approval["decision"] = decision
+        self._approvals.pop(approval["id"], None)
+        self._resolved_approvals[approval["id"]] = decision
+        while len(self._resolved_approvals) > APPROVAL_MEMORY:
+            self._resolved_approvals.popitem(last=False)
+        rec = self._tasks[approval["task_id"]]
+        rec["pending_approvals"].discard(approval["id"])
+        request = approval["request"]
+        kind = request.get("kind") or "unknown"
+        if decision == "timeout":
+            note = f"approval timed out for {kind}: {_approval_subject(request)}"
+            rec["approval_notes"].append(note)
+            rec["warnings"].append(note)
+            self._persist_locked(rec)
+        if not rec["pending_approvals"] and rec["state"] == proto.TASK_STATE_INPUT_REQUIRED:
+            self._set_state_locked(rec, proto.TASK_STATE_WORKING)
+        self._cond.notify_all()
+        suffix = f" ({reason})" if reason else ""
+        self._log(f"a2a approval {decision}: agent {rec['agent_id']} kind {kind} "
+                  f"title {_one_line(request.get('title') or '', APPROVAL_STATUS_LIMIT)}{suffix}")
+
+    def _expire_approvals_locked(self) -> None:
+        now = time.monotonic()
+        for approval in list(self._approvals.values()):
+            if approval["deadline"] <= now:
+                self._decide_locked(approval, "timeout")
+
+    def _release_approvals_locked(self, task_id: str | None = None, *, reason: str) -> None:
+        """Deny the pending approvals of one task, or of every task when ``task_id`` is None."""
+        for approval in list(self._approvals.values()):
+            if task_id is None or approval["task_id"] == task_id:
+                self._decide_locked(approval, "deny", reason=reason)
+
+    def _approval_json_locked(self, approval: dict) -> dict:
+        rec = self._tasks[approval["task_id"]]
+        return {**approval["request"], "id": approval["id"], "task_id": approval["task_id"],
+                "vault_task_id": rec["vault_id"], "agent": rec["agent_id"], "platform": rec["platform"],
+                "role": rec["role"], "created_at": approval["created_at"],
+                "expires_at": approval["expires_at"]}
+
+    def list_approvals(self) -> dict:
+        """Pending approvals, oldest first (``GET /admin/approvals``)."""
+        with self._cond:
+            self._expire_approvals_locked()
+            items = [self._approval_json_locked(approval) for approval in self._approvals.values()]
+        return {"approvals": items, "timeout_seconds": self.approval_timeout, "root": str(self.root)}
+
+    def decide_approval(self, approval_id: str, decision: str) -> dict:
+        """Answer one approval once (``POST /admin/approvals/<id>``). Raises ApprovalError."""
+        with self._cond:
+            self._expire_approvals_locked()
+            approval = self._approvals.get(approval_id)
+            if approval is not None:
+                self._decide_locked(approval, decision)
+                return {"id": approval_id, "decision": decision, "status": "resolved"}
+            if approval_id in self._resolved_approvals:
+                raise ApprovalError(409, "approval already decided or expired")
+            raise ApprovalError(404, "unknown approval id")
 
     def _default_executor(self, platform, role, prompt, root, **kwargs) -> dict:
         return agent_runner.run_task(platform, role, prompt, root=root, registry=self._registry, **kwargs)
@@ -838,6 +1015,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"stopping": True})
                 threading.Thread(target=gw.shutdown, name="a2a-shutdown", daemon=True).start()
                 return
+            if verb == "GET" and path == "/admin/approvals":
+                self._send_json(200, gw.list_approvals())
+                return
+            approval_match = APPROVAL_PATH.fullmatch(path)
+            if verb == "POST" and approval_match is not None:
+                self._handle_decision(approval_match.group("id"))
+                return
             match = AGENT_PATH.fullmatch(path)
             if match is None:
                 self._send_json(404, {"error": "not found"})
@@ -859,6 +1043,42 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(200, gw.agent_card(agent_id, row))
         except Exception as exc:  # last resort; the server must keep serving
             self._send_json(500, {"error": f"internal error: {exc}"})
+
+    def _handle_decision(self, approval_id: str) -> None:
+        body = self._read_admin_body()
+        if body is None:
+            return
+        decision = body.get("decision")
+        if decision not in APPROVAL_DECISIONS:
+            self._send_json(400, {"error": 'decision must be "allow" or "deny"'})
+            return
+        try:
+            result = self.gw.decide_approval(approval_id, decision)
+        except ApprovalError as exc:
+            self._send_json(exc.status, {"error": exc.message})
+            return
+        self._send_json(200, result)
+
+    def _read_admin_body(self) -> dict | None:
+        """A JSON object request body within MAX_BODY_BYTES; otherwise an error is sent and None returned."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._send_json(400, {"error": "invalid Content-Length"})
+            return None
+        if length < 0 or length > MAX_BODY_BYTES:
+            self._send_json(413, {"error": "request body too large"})
+            return None
+        raw = self.rfile.read(length) if length else b""
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            self._send_json(400, {"error": "body must be JSON"})
+            return None
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "body must be a JSON object"})
+            return None
+        return body
 
     def _handle_rpc(self, agent_id: str) -> None:
         try:
@@ -1038,6 +1258,10 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--task-timeout", type=float, default=DEFAULT_TASK_TIMEOUT)
     serve.add_argument("--recheck-interval", type=float, default=DEFAULT_RECHECK_INTERVAL,
                        help="seconds between registry re-checks of one platform (0 allows every request)")
+    serve.add_argument("--permissions", choices=PERMISSION_MODES, default=DEFAULT_PERMISSION_MODE,
+                       help="ACP permission gate for every task: read, edit (default) or full")
+    serve.add_argument("--approval-timeout", type=float, default=DEFAULT_APPROVAL_TIMEOUT,
+                       help="seconds a human has to answer an approval before it is denied; 0 turns approvals off")
     status = sub.add_parser("status", help="show whether a gateway is running and each agent's availability")
     status.add_argument("--home", default=None)
     status.add_argument("--root", default=None, help="project root for the agent list (default: the running gateway's root)")
@@ -1058,7 +1282,8 @@ def main(argv=None, *, out=None) -> int:
             gateway = Gateway(Path(args.root), home, host=args.host, port=args.port,
                               allow_remote=args.allow_remote, max_concurrent=args.max_concurrent,
                               max_depth=args.max_depth, task_timeout=args.task_timeout,
-                              recheck_interval=args.recheck_interval)
+                              recheck_interval=args.recheck_interval, permission_mode=args.permissions,
+                              approval_timeout=args.approval_timeout)
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2

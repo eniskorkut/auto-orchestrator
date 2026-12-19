@@ -20,11 +20,18 @@ process, or on POSIX its process group, gets SIGTERM and SIGKILL after
 :data:`CLI_KILL_GRACE_SECONDS`) and an ``env`` mapping merged over the child's
 environment. A cancelled run returns ``stop_reason == "cancelled"``.
 
+``permission_mode`` (``read``, ``edit`` default, ``full``; see
+:func:`tools.acp_client.make_permission_policy`) gates the ACP permission requests. It is
+a request-level gate only: agents that never ask permission are not restricted by it, and
+the CLI transport does not enforce it (a warning says so). Requests the mode cannot decide
+alone go to the optional ``approver`` (ACP only); without one they are denied. Every denial is
+listed in ``result["permission_denials"]``; a denial with no text makes the run an error.
+
 Errors from the agent process (launch failure, timeout, protocol error, nonzero
 exit) are returned in ``result["error"]``. Configuration errors (unknown platform,
 unavailable forced transport, registry refusal) raise.
 
-CLI: ``python tools/agent_runner.py --platform opencode --role subagent --root . [--transport auto] [--dry-run] "prompt"``
+CLI: ``python tools/agent_runner.py --platform opencode --role subagent --root . [--transport auto] [--permissions edit] [--dry-run] "prompt"``
 """
 from __future__ import annotations
 
@@ -45,10 +52,13 @@ if __package__ in (None, ""):  # run as `python tools/agent_runner.py`: make the
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.acp_client import (  # noqa: E402
+    DEFAULT_PERMISSION_MODE,
+    PERMISSION_MODES,
     SESSION_NEW_TIMEOUT,
     ACPClient,
     ACPError,
     acp_command,
+    make_permission_policy,
     resolve_argv,
 )
 
@@ -58,6 +68,10 @@ ERROR_TAIL_CHARS = 2000
 # Only these top-level keys of the user's opencode config reach the isolated ACP child.
 OPENCODE_KEEP_KEYS = ("$schema", "provider", "model", "small_model", "disabled_providers", "enabled_providers")
 OPENCODE_ISOLATED_ROOT = Path(".auto-orchestrator") / "opencode-acp"
+# Written into every isolated opencode config (never copied from the user's config). With "ask",
+# opencode sends session/request_permission for edits, shell commands and external directories,
+# so the ACP permission gate sees them.
+OPENCODE_PERMISSION = {"edit": "ask", "bash": "ask", "external_directory": "ask"}
 CLI_KILL_GRACE_SECONDS = 5.0  # SIGTERM to SIGKILL for a cancelled or timed-out CLI process
 CANCEL_POLL_SECONDS = 0.1
 CANCELLED = "cancelled"
@@ -179,6 +193,9 @@ def isolated_opencode_env(home=None, *, source_config=None) -> dict:
     and the returned env is a copy of ``os.environ`` with ``XDG_CONFIG_HOME`` set to
     ``<home>/.auto-orchestrator/opencode-acp``. Auth stays in XDG_DATA_HOME, unchanged.
     Raises ``ValueError`` if the source does not parse as a JSON object.
+    The written config always carries :data:`OPENCODE_PERMISSION` (edit, bash and external
+    directory set to ``ask``) so the ACP permission gate is consulted; the user's own
+    ``permission`` block is never copied.
     """
     target_home = Path(home) if home is not None else Path.home()
     if source_config is not None:
@@ -194,6 +211,7 @@ def isolated_opencode_env(home=None, *, source_config=None) -> dict:
         if not isinstance(data, dict):
             raise ValueError(f"opencode config {source} is not a JSON object")
         kept = {key: data[key] for key in OPENCODE_KEEP_KEYS if key in data}
+    kept["permission"] = dict(OPENCODE_PERMISSION)
     root = target_home / OPENCODE_ISOLATED_ROOT
     (root / "opencode").mkdir(parents=True, exist_ok=True)
     _atomic_write_json(root / "opencode" / "opencode.json", kept)
@@ -325,6 +343,8 @@ def run_task(
     effort: str | None = None,
     cancel_event: threading.Event | None = None,
     env: Mapping[str, str] | None = None,
+    permission_mode: str = DEFAULT_PERMISSION_MODE,
+    approver: Callable[[dict], bool] | None = None,
 ) -> dict:
     """Run one task and return a result dict.
 
@@ -342,10 +362,21 @@ def run_task(
     the process; the result then has ``stop_reason == "cancelled"`` and no error.
     ``env`` is merged over the child's environment (``os.environ``, or the isolated opencode
     environment) for both transports.
+
+    ``permission_mode`` is ``read``, ``edit`` (default) or ``full``. ACP applies it to every
+    permission request (``read`` also disables fs writes). The CLI transport cannot enforce it:
+    a non-default mode adds a warning and the CLI's own settings apply. Denials are listed in
+    ``permission_denials``; see :func:`_judge_turn` for how they change ``error``.
+
+    ``approver`` (keyword only, ACP transport only; the CLI transport ignores it) is called as
+    ``approver(request)`` for each permission request the mode cannot decide alone. Only a
+    literal ``True`` allows; no approver means denial. When the run ends, a still-pending
+    approver call is released as a denial, so it never blocks the run's threads.
     """
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be a non-empty string")
     _validate_env(env)
+    _validate_permission_mode(permission_mode)
     plan = resolve_plan(platform, role, prompt, root=root, transport=transport, registry=registry,
                         model=model, effort=effort)
     work_dir = os.path.abspath(cwd or str(root))
@@ -363,6 +394,7 @@ def run_task(
         "exit_code": None,
         "error": None,
         "warnings": [],
+        "permission_denials": [],
     }
     if plan["transport"] == "acp":
         base_env = None
@@ -378,17 +410,92 @@ def run_task(
             env=_merge_env(base_env, env),
             session_timeout=session_timeout,
             cancel_event=cancel_event,
+            permission_mode=permission_mode,
+            approver=approver,
+        )
+    if permission_mode != DEFAULT_PERMISSION_MODE:
+        result["warnings"].append(
+            "permission_mode is not enforced on the CLI transport; the CLI's own permission and sandbox settings apply"
         )
     return _run_cli(platform, plan["model"], plan["effort"], prompt, result, work_dir, timeout=timeout,
                     runner=cli_runner, env=_merge_env(None, env), cancel_event=cancel_event)
 
 
+def _validate_permission_mode(mode: str) -> None:
+    if mode not in PERMISSION_MODES:
+        raise ValueError(f"permission_mode must be one of {', '.join(PERMISSION_MODES)}; got {mode!r}")
+
+
+def _permission_denials(log: list[dict]) -> list[dict]:
+    """Requests the policy rejected or could not answer (cancelled), as ``{"kind", "title"}``."""
+    denials = []
+    for entry in list(log):
+        rejected = str(entry.get("optionKind") or "").startswith("reject")
+        if entry.get("outcome") == "cancelled" or rejected:
+            denials.append({"kind": entry.get("toolKind"), "title": entry.get("title", "")})
+    return denials
+
+
+def _judge_turn(result: dict, denials: list[dict]) -> None:
+    """Turn denials and empty output into warnings and errors (no silent success).
+
+    * Any denial: a warning naming it.
+    * Denial and no text (not cancelled, no error yet): ``error`` and ``exit_code`` 1.
+    * ``end_turn`` with no text and no denial: the warning ``agent returned no text``.
+    """
+    if denials:
+        described = ", ".join(f"{d['kind'] or 'unknown kind'} ({d['title'] or 'untitled'})" for d in denials)
+        result["warnings"].append(f"permission denied for: {described}")
+        if not result["text"].strip() and result["error"] is None and result["stop_reason"] != CANCELLED:
+            result["error"] = f"agent was denied permission for: {described}"
+            result["exit_code"] = 1
+    elif result["error"] is None and result["stop_reason"] == "end_turn" and not result["text"].strip():
+        result["warnings"].append("agent returned no text")
+
+
+def _guard_approver(approver: Callable[[dict], bool], done: threading.Event) -> Callable[[dict], bool]:
+    """Wrap ``approver`` so that ``done`` (set when the run ends) releases a pending call as a denial.
+
+    The ACP permission policy runs on a non-daemon pool thread. If the approver blocks, the
+    thread would keep the process alive, so the approver runs on a daemon helper thread and
+    the wrapper returns False as soon as ``done`` is set.
+    """
+    def guarded(request: dict) -> bool:
+        if done.is_set():
+            return False
+        outcome: dict[str, Any] = {}
+
+        def ask() -> None:
+            try:
+                outcome["value"] = approver(request)
+            except Exception:
+                outcome["value"] = False
+
+        helper = threading.Thread(target=ask, name="acp-approver", daemon=True)
+        helper.start()
+        while helper.is_alive():
+            if done.is_set():
+                return False
+            helper.join(CANCEL_POLL_SECONDS)
+        return outcome.get("value") is True
+
+    return guarded
+
+
 def _run_acp(argv, result, prompt, work_dir, *, on_update, timeout, env=None,
-             session_timeout=SESSION_NEW_TIMEOUT, cancel_event=None) -> dict:
+             session_timeout=SESSION_NEW_TIMEOUT, cancel_event=None,
+             permission_mode: str = DEFAULT_PERMISSION_MODE,
+             approver: Callable[[dict], bool] | None = None) -> dict:
+    run_done = threading.Event()
+    policy_approver = _guard_approver(approver, run_done) if approver is not None else None
     try:
-        client = ACPClient(argv, cwd=work_dir, env=env, on_update=on_update)
+        client = ACPClient(argv, cwd=work_dir, env=env, on_update=on_update,
+                           permission_policy=make_permission_policy(permission_mode, work_dir,
+                                                                    approver=policy_approver),
+                           allow_writes=permission_mode != "read")
     except ACPError as exc:
         result["error"] = str(exc)
+        run_done.set()
         return result
     try:
         with client:
@@ -428,6 +535,10 @@ def _run_acp(argv, result, prompt, work_dir, *, on_update, timeout, env=None,
         result["exit_code"] = client.returncode
         if result["error"] is None and result["exit_code"] not in (None, 0):
             result["error"] = f"ACP agent exited with code {result['exit_code']}"
+        denials = _permission_denials(client.permission_log)
+        result["permission_denials"] = denials
+        _judge_turn(result, denials)
+        run_done.set()  # releases an approver still pending on the client's worker thread
     return result
 
 
@@ -660,6 +771,8 @@ def main(argv=None, *, registry=None, stdout=None, cli_runner=None) -> int:
                         help="one-off model override for this run (validated, never saved)")
     parser.add_argument("--effort", default=None,
                         help="one-off effort override for this run (validated, never saved)")
+    parser.add_argument("--permissions", choices=PERMISSION_MODES, default=DEFAULT_PERMISSION_MODE,
+                        help="ACP permission gate: read, edit (default) or full; not enforced on the CLI transport")
     parser.add_argument("--dry-run", action="store_true", help="print resolved model, transport and argv only")
     parser.add_argument("prompt")
     args = parser.parse_args(argv)
@@ -683,6 +796,7 @@ def main(argv=None, *, registry=None, stdout=None, cli_runner=None) -> int:
             isolate=args.isolate,
             model=args.model,
             effort=args.effort,
+            permission_mode=args.permissions,
         )
     except Exception as exc:  # CLI boundary: report and exit nonzero
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)

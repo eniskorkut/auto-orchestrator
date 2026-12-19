@@ -26,12 +26,18 @@ from tools.acp_client import (
     ACPClient,
     ACPError,
     ACPTimeoutError,
+    APPROVAL_DIFF_LIMIT,
+    APPROVAL_DIFF_TEXT_LIMIT,
+    APPROVAL_TEXT_LIMIT,
     acp_command,
     default_permission_policy,
+    is_protected_path,
+    make_permission_policy,
     resolve_argv,
 )
 from tools.agent_runner import (
     _default_cli_runner,
+    _judge_turn,
     _merge_env,
     cli_command,
     find_user_opencode_config,
@@ -656,8 +662,10 @@ class OpencodeIsolationTests(TempDirCase):
             written = json.load(handle)
         self.assertEqual(
             set(written),
-            {"$schema", "provider", "model", "small_model", "disabled_providers", "enabled_providers"},
+            {"$schema", "provider", "model", "small_model", "disabled_providers", "enabled_providers",
+             "permission"},
         )
+        self.assertEqual(written["permission"], {"edit": "ask", "bash": "ask", "external_directory": "ask"})
         self.assertEqual(written["provider"]["opencode-go"]["models"]["gpt-6-luna"]["name"], "a // not a comment")
 
     def test_env_points_xdg_config_home_at_isolated_root(self):
@@ -683,12 +691,20 @@ class OpencodeIsolationTests(TempDirCase):
         with mock.patch("tools.agent_runner.find_user_opencode_config", return_value=None):
             env = isolated_opencode_env(home=self.tmp)
         with open(os.path.join(env["XDG_CONFIG_HOME"], "opencode", "opencode.json"), encoding="utf-8") as handle:
-            self.assertEqual(json.load(handle), {})
+            self.assertEqual(json.load(handle), {"permission": {"edit": "ask", "bash": "ask",
+                                                                "external_directory": "ask"}})
 
     def test_source_that_is_not_an_object_raises(self):
         source = self.write_source("[1, 2]")
         with self.assertRaises(ValueError):
             isolated_opencode_env(home=self.tmp, source_config=source)
+
+    def test_user_permission_block_is_never_copied(self):
+        source = self.write_source('{"permission": {"edit": "allow", "bash": "allow", "*": "allow"}}')
+        env = isolated_opencode_env(home=self.tmp, source_config=source)
+        with open(os.path.join(env["XDG_CONFIG_HOME"], "opencode", "opencode.json"), encoding="utf-8") as handle:
+            written = json.load(handle)
+        self.assertEqual(written["permission"], {"edit": "ask", "bash": "ask", "external_directory": "ask"})
 
     def test_source_config_is_not_modified(self):
         source = self.write_source(SOURCE_OPENCODE_CONFIG)
@@ -1131,6 +1147,554 @@ class CancelRunTests(IsolatedRunCase):
         self.assertEqual(merged["AO_TEST_LAYER"], "x")
         self.assertEqual(merged["PATH"], os.environ["PATH"])
         self.assertEqual(_merge_env({"BASE": "1"}, {"EXTRA": "2"}), {"BASE": "1", "EXTRA": "2"})
+
+PERM_OPTIONS = [
+    {"optionId": "allow-once", "kind": "allow_once"},
+    {"optionId": "allow-always", "kind": "allow_always"},
+    {"optionId": "reject-once", "kind": "reject_once"},
+    {"optionId": "reject-always", "kind": "reject_always"},
+]
+READ_ALL = ("read", "search", "fetch", "think")
+
+
+def perm_request(**spec) -> str:
+    return "PERMREQ " + json.dumps(spec)
+
+
+class PermissionPolicyUnitTests(unittest.TestCase):
+    """Policy decisions on synthetic requests: no agent process is started."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="acp-policy-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        for sub in (".git", os.path.join(".vault", "decisions"), os.path.join(".vault", "tasks"),
+                    ".auto-orchestrator", "src", os.path.join(".vault", "notes")):
+            os.makedirs(os.path.join(self.tmp, sub))
+        self.outside = os.path.realpath(tempfile.mkdtemp(prefix="acp-policy-out-"))
+        self.addCleanup(shutil.rmtree, self.outside, ignore_errors=True)
+
+    def decide(self, mode, kind, paths=None, options=PERM_OPTIONS, **extra):
+        tool_call = {"toolCallId": "tc", "title": "T", "kind": kind}
+        if paths is not None:
+            tool_call["locations"] = [{"path": p} for p in paths]
+            tool_call["content"] = [{"type": "diff", "path": p, "newText": "n", "oldText": "o"} for p in paths]
+        tool_call.update(extra)
+        return make_permission_policy(mode, self.tmp)({"toolCall": tool_call, "options": options})
+
+    def inside(self, rel):
+        return os.path.join(self.tmp, *rel.split("/"))
+
+    def test_factory_rejects_unknown_mode_and_relative_cwd(self):
+        with self.assertRaises(ValueError):
+            make_permission_policy("admin", self.tmp)
+        with self.assertRaises(ACPError):
+            make_permission_policy("edit", "relative/dir")
+
+    def test_read_mode_allows_only_read_kinds(self):
+        for kind in READ_ALL:
+            self.assertEqual(self.decide("read", kind), "allow-once", kind)
+        for kind in ("edit", "move", "delete", "execute", "other-thing", None):
+            self.assertEqual(self.decide("read", kind, [self.inside("src/a.py")]), "reject-once", kind)
+
+    def test_edit_mode_kinds_with_inside_paths(self):
+        for kind in READ_ALL:
+            self.assertEqual(self.decide("edit", kind), "allow-once", kind)
+        for kind in ("edit", "move"):
+            self.assertEqual(self.decide("edit", kind, [self.inside("src/a.py")]), "allow-once", kind)
+        for kind in ("delete", "execute", "other-thing", None):
+            self.assertEqual(self.decide("edit", kind, [self.inside("src/a.py")]), "reject-once", kind)
+
+    def test_edit_mode_denies_path_outside_cwd_and_missing_paths(self):
+        outside_file = os.path.join(self.outside, "x.py")
+        self.assertEqual(self.decide("edit", "edit", [outside_file]), "reject-once")
+        self.assertEqual(self.decide("edit", "move", [self.inside("src/a.py"), outside_file]), "reject-once")
+        self.assertEqual(self.decide("edit", "edit"), "reject-once")  # no path at all
+        self.assertEqual(self.decide("edit", "edit", []), "reject-once")
+        self.assertEqual(self.decide("edit", "edit", [None]), "reject-once")
+        self.assertEqual(self.decide("edit", "edit", [""]), "reject-once")
+        self.assertEqual(self.decide("edit", "edit", ["src/a.py", None]), "reject-once")  # one bad entry fails all
+
+    def test_relative_paths_resolve_against_cwd(self):
+        self.assertEqual(self.decide("edit", "edit", ["src/a.py"]), "allow-once")
+        self.assertEqual(self.decide("edit", "edit", ["../" + os.path.basename(self.outside) + "/x.py"]),
+                         "reject-once")  # traversal
+        self.assertEqual(self.decide("edit", "edit", ["src/../../" + os.path.basename(self.outside) + "/x.py"]),
+                         "reject-once")
+
+    def test_raw_input_path_must_also_be_inside(self):
+        outside_file = os.path.join(self.outside, "x.py")
+        self.assertEqual(self.decide("edit", "edit", [self.inside("src/a.py")], rawInput={"Path": outside_file}),
+                         "reject-once")
+        self.assertEqual(self.decide("edit", "edit", [self.inside("src/a.py")],
+                                     rawInput={"Path": self.inside("src/a.py")}), "allow-once")
+
+    def test_symlink_escape_is_denied(self):
+        link = self.inside("src/link.py")
+        target = os.path.join(self.outside, "secret.py")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        self.assertEqual(self.decide("edit", "edit", [link]), "reject-once")
+
+    def test_protected_targets_are_denied_case_insensitively(self):
+        for rel in (".git/config", ".GIT/config", "src/.git/hooks/pre-commit", ".vault/decisions/d.md",
+                    ".Vault/Decisions/d.md", ".vault/tasks/t.md", ".VAULT/TASKS/t.md",
+                    ".auto-orchestrator/state.json", "Auto/.Auto-Orchestrator/x"):
+            self.assertEqual(self.decide("edit", "edit", [self.inside(rel)]), "reject-once", rel)
+            self.assertEqual(self.decide("full", "move", [self.inside(rel)]), "reject-once", rel)
+
+    def test_protected_targets_reached_through_symlink_are_denied(self):
+        link = self.inside("src/git-link")
+        try:
+            os.symlink(self.inside(".git"), link, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        self.assertEqual(self.decide("edit", "edit", [os.path.join(link, "config")]), "reject-once")
+
+    def test_unprotected_lookalikes_are_allowed(self):
+        for rel in (".vault/notes/n.md", "src/.gitignore", "src/git/config", "src/vault/decisions.md"):
+            self.assertEqual(self.decide("edit", "edit", [self.inside(rel)]), "allow-once", rel)
+
+    def test_full_mode_kinds(self):
+        inside = [self.inside("src/a.py")]
+        self.assertEqual(self.decide("full", "execute"), "allow-once")
+        self.assertEqual(self.decide("full", "execute", [os.path.join(self.outside, "x")]), "allow-once")
+        self.assertEqual(self.decide("full", "other-thing"), "allow-once")
+        self.assertEqual(self.decide("full", "delete", inside), "allow-once")
+        self.assertEqual(self.decide("full", "delete", [os.path.join(self.outside, "x")]), "reject-once")
+        self.assertEqual(self.decide("full", "delete"), "reject-once")  # delete without a path
+        self.assertEqual(self.decide("full", "edit", [os.path.join(self.outside, "x")]), "reject-once")
+        self.assertEqual(self.decide("full", "edit", [self.inside(".git/config")]), "reject-once")
+        self.assertEqual(self.decide("full", "move", inside), "allow-once")
+        self.assertEqual(self.decide("full", None), "reject-once")  # missing kind is never allowed
+
+    def test_allow_always_and_reject_always_are_never_chosen(self):
+        for mode, kind, paths in (("full", "execute", None), ("edit", "read", None),
+                                  ("edit", "edit", [os.path.join(self.outside, "x")]), ("read", "edit", None)):
+            self.assertIn(self.decide(mode, kind, paths), ("allow-once", "reject-once"))
+        only_always = [{"optionId": "allow-always", "kind": "allow_always"},
+                       {"optionId": "reject-always", "kind": "reject_always"}]
+        self.assertIsNone(self.decide("edit", "edit", [os.path.join(self.outside, "x")], options=only_always))
+        self.assertIsNone(self.decide("read", "edit", None, options=only_always))
+
+    def test_is_protected_path_compares_components(self):
+        self.assertTrue(is_protected_path(self.inside(".git"), self.tmp))
+        self.assertFalse(is_protected_path(self.tmp, self.tmp))
+        self.assertFalse(is_protected_path(self.inside("src/a.py"), self.tmp))
+
+
+class PermissionModeAgentTests(TempDirCase):
+    """The policy against the real fake agent subprocess (permission request, client reply, log)."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = os.path.realpath(tempfile.mkdtemp(prefix="acp-perm-out-"))
+        self.addCleanup(shutil.rmtree, self.outside, ignore_errors=True)
+        os.makedirs(os.path.join(self.tmp, "src"))
+        self.inside_file = os.path.join(self.tmp, "src", "calc.py")
+
+    def test_edit_mode_allows_inside_edit_once(self):
+        client, sid = self.ready_session(permission_policy=make_permission_policy("edit", self.tmp))
+        outcome = client.prompt(sid, perm_request(kind="edit", paths=[self.inside_file]))
+        self.assertIn('"optionId": "allow-once"', outcome["text"])
+        entry = client.permission_log[-1]
+        self.assertEqual((entry["outcome"], entry["optionId"], entry["optionKind"]),
+                         ("selected", "allow-once", "allow_once"))
+
+    def test_edit_mode_rejects_outside_edit_and_never_picks_always(self):
+        client, sid = self.ready_session(permission_policy=make_permission_policy("edit", self.tmp))
+        outcome = client.prompt(sid, perm_request(kind="edit", paths=[os.path.join(self.outside, "x.py")]))
+        self.assertEqual(outcome["text"], "")
+        entry = client.permission_log[-1]
+        self.assertEqual((entry["optionId"], entry["optionKind"]), ("reject-once", "reject_once"))
+
+    def test_full_mode_execute_is_allowed_once(self):
+        client, sid = self.ready_session(permission_policy=make_permission_policy("full", self.tmp))
+        outcome = client.prompt(sid, perm_request(kind="execute", title="run tests"))
+        self.assertIn('"optionId": "allow-once"', outcome["text"])
+        self.assertEqual(client.permission_log[-1]["title"], "run tests")
+
+    def test_default_client_policy_still_rejects_edit(self):
+        client, sid = self.ready_session()
+        outcome = client.prompt(sid, perm_request(kind="edit", paths=[self.inside_file]))
+        self.assertEqual(outcome["text"], "")
+        self.assertEqual(client.permission_log[-1]["optionId"], "reject-once")
+
+    def test_protected_write_through_fs_handler_is_refused(self):
+        os.makedirs(os.path.join(self.tmp, ".git", "hooks"))
+        target = os.path.join(self.tmp, ".git", "hooks", "pre-commit")
+        client, sid = self.ready_session()
+        outcome = client.prompt(sid, f"WRITE {target}")
+        self.assertIn("WRITEERR:-32602", outcome["text"])
+        self.assertFalse(os.path.exists(target))
+
+    def test_protected_write_refused_with_writes_enabled(self):
+        target = os.path.join(self.tmp, ".vault", "decisions", "d.md")
+        os.makedirs(os.path.dirname(target))
+        client, sid = self.ready_session(allow_writes=True)
+        outcome = client.prompt(sid, f"WRITE {target}")
+        self.assertIn("WRITEERR:-32602", outcome["text"])
+        self.assertFalse(os.path.exists(target))
+
+
+class PermissionRunTaskTests(IsolatedRunCase):
+    """run_task / main: permission_denials, warnings, errors and exit codes."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = os.path.realpath(tempfile.mkdtemp(prefix="acp-run-out-"))
+        self.addCleanup(shutil.rmtree, self.outside, ignore_errors=True)
+        os.makedirs(os.path.join(self.tmp, "src"))
+        self.inside_file = os.path.join(self.tmp, "src", "calc.py")
+        self.outside_file = os.path.join(self.outside, "calc.py")
+
+    def run_fake(self, prompt, **kwargs):
+        kwargs.setdefault("registry", FakeRegistry())
+        with mock.patch.dict(acp_client.AGENT_COMMANDS, {"opencode": fake_argv()}):
+            return run_task("opencode", "subagent", prompt, root=self.tmp, **kwargs)
+
+    def test_denial_with_empty_text_is_an_error_and_exit_1(self):
+        result = self.run_fake(perm_request(kind="edit", paths=[self.outside_file]))
+        self.assertEqual(result["text"], "")
+        self.assertEqual(result["stop_reason"], "end_turn")
+        self.assertEqual(result["permission_denials"], [{"kind": "edit", "title": "demo tool"}])
+        self.assertTrue(result["error"].startswith("agent was denied permission for: "), result["error"])
+        self.assertIn("edit (demo tool)", result["error"])
+        self.assertEqual(result["exit_code"], 1)
+        self.assertTrue(any(w.startswith("permission denied for:") for w in result["warnings"]))
+
+    def test_denial_with_text_keeps_text_and_only_warns(self):
+        result = self.run_fake(perm_request(kind="edit", paths=[self.outside_file], speak=True))
+        self.assertIn("PERM_RESULT:", result["text"])
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(len(result["permission_denials"]), 1)
+        self.assertTrue(any(w.startswith("permission denied for:") for w in result["warnings"]))
+
+    def test_read_mode_denies_in_cwd_edit(self):
+        result = self.run_fake(perm_request(kind="edit", paths=[self.inside_file]), permission_mode="read")
+        self.assertEqual(result["permission_denials"], [{"kind": "edit", "title": "demo tool"}])
+        self.assertIn("agent was denied permission", result["error"])
+        self.assertEqual(result["exit_code"], 1)
+
+    def test_read_mode_allows_read_kind_without_denials(self):
+        result = self.run_fake(perm_request(kind="read"), permission_mode="read")
+        self.assertIn("PERM_RESULT:", result["text"])
+        self.assertEqual(result["permission_denials"], [])
+        self.assertIsNone(result["error"])
+
+    def test_read_mode_disables_fs_writes(self):
+        target = os.path.join(self.tmp, "written.txt")
+        result = self.run_fake(f"WRITE {target}", permission_mode="read")
+        self.assertIn("WRITEERR:-32001", result["text"])
+        self.assertFalse(os.path.exists(target))
+
+    def test_edit_mode_allows_fs_write_inside_cwd(self):
+        target = os.path.join(self.tmp, "written.txt")
+        result = self.run_fake(f"WRITE {target}")
+        self.assertIn("WRITEOK", result["text"])
+        self.assertTrue(os.path.exists(target))
+
+    def test_permission_denials_always_present_and_empty_without_denial(self):
+        result = self.run_fake("hello")
+        self.assertEqual(result["permission_denials"], [])
+        self.assertEqual(result["warnings"], [])
+        self.assertIsNone(result["error"])
+
+    def test_end_turn_without_text_or_denial_warns(self):
+        result = self.run_fake(perm_request(kind="read", silent=True))
+        self.assertEqual(result["text"], "")
+        self.assertEqual(result["permission_denials"], [])
+        self.assertIsNone(result["error"])
+        self.assertIn("agent returned no text", result["warnings"])
+
+    def test_cancelled_turn_with_denial_warns_but_is_not_an_error(self):
+        result = {"text": "", "error": None, "exit_code": 0, "stop_reason": "cancelled", "warnings": []}
+        _judge_turn(result, [{"kind": "edit", "title": "T"}])
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["exit_code"], 0)
+        self.assertTrue(any("permission denied" in w for w in result["warnings"]))
+
+    def test_invalid_permission_mode_raises_before_spawning(self):
+        with mock.patch("tools.agent_runner._run_acp") as run_acp, mock.patch("tools.agent_runner._run_cli") as run_cli:
+            with self.assertRaises(ValueError):
+                self.run_fake("hi", permission_mode="admin")
+        run_acp.assert_not_called()
+        run_cli.assert_not_called()
+
+    def test_cli_warns_only_for_non_default_mode_and_keeps_argv(self):
+        calls = []
+
+        def runner(argv, *, cwd, timeout):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+        default = run_task("opencode", "subagent", "hi", root=self.tmp, transport="cli",
+                           registry=FakeRegistry(), cli_runner=runner)
+        full = run_task("opencode", "subagent", "hi", root=self.tmp, transport="cli",
+                        registry=FakeRegistry(), cli_runner=runner, permission_mode="full")
+        self.assertEqual(default["warnings"], [])
+        self.assertEqual(default["permission_denials"], [])
+        self.assertEqual(len(full["warnings"]), 1)
+        self.assertIn("not enforced on the CLI transport", full["warnings"][0])
+        self.assertEqual(calls, [cli_command("opencode", "m1", "high", "hi")] * 2)
+
+    def test_main_exit_code_follows_denial_error(self):
+        buffer = io.StringIO()
+        with mock.patch.dict(acp_client.AGENT_COMMANDS, {"opencode": fake_argv()}):
+            code = main(["--platform", "opencode", "--root", self.tmp, "--permissions", "edit",
+                         perm_request(kind="edit", paths=[self.outside_file])],
+                        registry=FakeRegistry(), stdout=buffer)
+        self.assertEqual(code, 1)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(payload["exit_code"], 1)
+        self.assertEqual(payload["permission_denials"], [{"kind": "edit", "title": "demo tool"}])
+
+    def test_main_rejects_unknown_permission_mode(self):
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit):
+                main(["--platform", "opencode", "--permissions", "admin", "hi"], registry=FakeRegistry())
+
+
+class ApprovalPolicyTests(unittest.TestCase):
+    """Approver decisions on synthetic requests: no agent process is started."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="acp-approval-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        for sub in (".git", os.path.join(".vault", "decisions"), "src"):
+            os.makedirs(os.path.join(self.tmp, sub))
+        self.outside = os.path.realpath(tempfile.mkdtemp(prefix="acp-approval-out-"))
+        self.addCleanup(shutil.rmtree, self.outside, ignore_errors=True)
+        self.asked: list[dict] = []
+
+    def approver(self, answer):
+        def ask(request):
+            self.asked.append(request)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        return ask
+
+    def decide(self, mode, kind, paths=None, approver=None, options=PERM_OPTIONS, **extra):
+        tool_call = {"toolCallId": "tc", "title": "T", "kind": kind}
+        if paths is not None:
+            tool_call["locations"] = [{"path": p} for p in paths]
+            tool_call["content"] = [{"type": "diff", "path": p, "newText": "n", "oldText": "o"} for p in paths]
+        tool_call.update(extra)
+        policy = make_permission_policy(mode, self.tmp, approver=approver)
+        return policy({"toolCall": tool_call, "options": options})
+
+    def inside(self, rel):
+        return os.path.join(self.tmp, *rel.split("/"))
+
+    def test_ask_without_approver_is_denied(self):
+        self.assertEqual(self.decide("edit", "execute"), "reject-once")
+        self.assertEqual(self.decide("edit", "edit", [os.path.join(self.outside, "x.py")]), "reject-once")
+        self.assertEqual(self.decide("full", "delete"), "reject-once")
+
+    def test_approver_true_allows_once_and_gets_the_request(self):
+        outside_file = os.path.join(self.outside, "x.py")
+        choice = self.decide("edit", "edit", [outside_file], approver=self.approver(True))
+        self.assertEqual(choice, "allow-once")
+        self.assertEqual(len(self.asked), 1)
+        request = self.asked[0]
+        self.assertEqual(request["kind"], "edit")
+        self.assertEqual(request["reason"], "outside_project")
+        self.assertTrue(request["outside_project"])
+        self.assertEqual(request["paths"], [outside_file])
+
+    def test_only_literal_true_allows(self):
+        for answer in (False, None, 1, "yes", "true", 0):
+            self.assertEqual(self.decide("edit", "execute", approver=self.approver(answer)), "reject-once", repr(answer))
+
+    def test_approver_exception_denies(self):
+        self.assertEqual(self.decide("edit", "execute", approver=self.approver(RuntimeError("boom"))), "reject-once")
+        self.assertEqual(len(self.asked), 1)
+
+    def test_protected_targets_never_ask(self):
+        git_file = self.inside(".git/config")
+        decisions_file = self.inside(".vault/decisions/d.md")
+        for mode, kind, path in (("edit", "edit", git_file), ("full", "move", decisions_file),
+                                 ("full", "delete", git_file), ("read", "edit", git_file),
+                                 ("edit", "execute", git_file)):
+            choice = self.decide(mode, kind, [path], approver=self.approver(True))
+            self.assertEqual(choice, "reject-once", (mode, kind))
+        self.assertEqual(self.asked, [], "a protected target was offered for approval")
+
+    def test_protected_targets_can_be_read_without_asking(self):
+        for mode in ("read", "edit", "full"):
+            choice = self.decide(mode, "read", [self.inside(".vault/decisions/d.md")], approver=self.approver(False))
+            self.assertEqual(choice, "allow-once", mode)
+        self.assertEqual(self.asked, [])
+
+    def test_read_mode_never_asks(self):
+        self.assertEqual(self.decide("read", "edit", [os.path.join(self.outside, "x")], approver=self.approver(True)),
+                         "reject-once")
+        self.assertEqual(self.decide("read", "execute", approver=self.approver(True)), "reject-once")
+        self.assertEqual(self.asked, [])
+
+    def test_edit_mode_asks_for_execute_delete_pathless_unknown_and_missing(self):
+        approver = self.approver(True)
+        self.assertEqual(self.decide("edit", "execute", approver=approver), "allow-once")
+        self.assertEqual(self.decide("edit", "delete", [self.inside("src/a.py")], approver=approver), "allow-once")
+        self.assertEqual(self.decide("edit", "edit", approver=approver), "allow-once")  # pathless
+        self.assertEqual(self.decide("edit", "other-thing", approver=approver), "allow-once")
+        self.assertEqual(self.decide("edit", None, approver=approver), "allow-once")
+        self.assertEqual([r["reason"] for r in self.asked],
+                         ["command", "delete", "other", "other", "other"])
+
+    def test_edit_mode_inside_edit_does_not_ask(self):
+        approver = self.approver(False)
+        self.assertEqual(self.decide("edit", "edit", [self.inside("src/a.py")], approver=approver), "allow-once")
+        self.assertEqual(self.decide("edit", "move", [self.inside("src/a.py")], approver=approver), "allow-once")
+        self.assertEqual(self.asked, [])
+
+    def test_full_mode_asks_only_for_outside_or_pathless_path_changes(self):
+        approver = self.approver(True)
+        self.assertEqual(self.decide("full", "execute", approver=approver), "allow-once")  # as before: no ask
+        self.assertEqual(self.decide("full", "other-thing", approver=approver), "allow-once")
+        self.assertEqual(self.decide("full", "delete", [self.inside("src/a.py")], approver=approver), "allow-once")
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.decide("full", "delete", [os.path.join(self.outside, "x")], approver=approver),
+                         "allow-once")
+        self.assertEqual(self.decide("full", "edit", approver=approver), "allow-once")  # pathless
+        self.assertEqual([r["reason"] for r in self.asked], ["delete", "other"])
+        self.assertEqual(self.decide("full", None, approver=approver), "reject-once")  # missing kind: never asks
+        self.assertEqual(len(self.asked), 2)
+
+    def test_request_dict_has_every_key_and_reasons(self):
+        self.decide("edit", "execute", approver=self.approver(False), title="python3 -m unittest")
+        request = self.asked[-1]
+        self.assertEqual(set(request), {"kind", "title", "command", "command_truncated", "paths", "reason",
+                                        "outside_project", "diff"})
+        self.assertEqual(request["command"], "python3 -m unittest")  # title used when kind is execute
+        self.assertFalse(request["command_truncated"])
+        self.assertEqual(request["reason"], "command")
+        self.assertFalse(request["outside_project"])
+
+    def test_command_from_raw_input_and_truncation(self):
+        long_command = "x" * (APPROVAL_TEXT_LIMIT + 50)
+        self.decide("edit", "execute", approver=self.approver(False), title="short title",
+                    rawInput={"command": long_command})
+        request = self.asked[-1]
+        self.assertEqual(len(request["command"]), APPROVAL_TEXT_LIMIT)
+        self.assertTrue(request["command_truncated"])
+        self.decide("edit", "execute", approver=self.approver(False), title="t", rawInput={"command": "ls"})
+        self.assertEqual(self.asked[-1]["command"], "ls")
+        self.assertFalse(self.asked[-1]["command_truncated"])
+
+    def test_non_execute_request_has_no_command_and_long_title_is_capped(self):
+        self.decide("edit", "edit", [os.path.join(self.outside, "x")], approver=self.approver(False),
+                    title="T" * (APPROVAL_TEXT_LIMIT + 10))
+        request = self.asked[-1]
+        self.assertIsNone(request["command"])
+        self.assertFalse(request["command_truncated"])
+        self.assertEqual(len(request["title"]), APPROVAL_TEXT_LIMIT)
+
+    def test_diffs_are_capped_in_size_and_count(self):
+        big = "y" * (APPROVAL_DIFF_TEXT_LIMIT + 5)
+        tool_call_content = [{"type": "diff", "path": self.inside("src/a.py"), "oldText": None, "newText": big}]
+        tool_call_content += [{"type": "diff", "path": self.inside("src/a.py"), "newText": "n", "oldText": "o"}
+                              for _ in range(APPROVAL_DIFF_LIMIT + 5)]
+        policy = make_permission_policy("edit", self.tmp, approver=self.approver(False))
+        policy({"toolCall": {"toolCallId": "tc", "title": "T", "kind": "edit",
+                             "locations": [{"path": os.path.join(self.outside, "x")}],
+                             "content": tool_call_content},
+                "options": PERM_OPTIONS})
+        diffs = self.asked[-1]["diff"]
+        self.assertEqual(len(diffs), APPROVAL_DIFF_LIMIT)
+        self.assertEqual(diffs[0]["old_text"], "")
+        self.assertEqual(len(diffs[0]["new_text"]), APPROVAL_DIFF_TEXT_LIMIT)
+        self.assertTrue(diffs[0]["truncated"])
+        self.assertEqual(diffs[1]["new_text"], "n")
+        self.assertFalse(diffs[1]["truncated"])
+        self.assertEqual(set(diffs[1]), {"path", "old_text", "new_text", "truncated"})
+
+    def test_only_allow_once_or_reject_once_are_ever_chosen(self):
+        self.assertEqual(self.decide("edit", "execute", approver=self.approver(True)), "allow-once")
+        only_always = [{"optionId": "allow-always", "kind": "allow_always"},
+                       {"optionId": "reject-always", "kind": "reject_always"}]
+        self.assertIsNone(self.decide("edit", "execute", approver=self.approver(True), options=only_always))
+        self.assertIsNone(self.decide("edit", "execute", approver=self.approver(False), options=only_always))
+
+
+class ApprovalAgentTests(TempDirCase):
+    """An approver answering permission requests from the real fake agent process."""
+
+    def test_approver_allow_completes_execute_request(self):
+        asked: list[dict] = []
+
+        def approver(request):
+            asked.append(request)
+            return True
+
+        client, sid = self.ready_session(permission_policy=make_permission_policy("edit", self.tmp, approver=approver))
+        outcome = client.prompt(sid, perm_request(kind="execute", title="python3 -m unittest"))
+        self.assertIn('"optionId": "allow-once"', outcome["text"])
+        self.assertEqual(asked[0]["command"], "python3 -m unittest")
+        self.assertEqual(client.permission_log[-1]["optionKind"], "allow_once")
+
+    def test_approver_deny_leaves_no_text(self):
+        client, sid = self.ready_session(
+            permission_policy=make_permission_policy("edit", self.tmp, approver=lambda request: False))
+        outcome = client.prompt(sid, perm_request(kind="execute", title="rm -rf /tmp/x"))
+        self.assertEqual(outcome["text"], "")
+        self.assertEqual(client.permission_log[-1]["optionKind"], "reject_once")
+
+
+class ApprovalRunTaskTests(IsolatedRunCase):
+    """run_task passes the approver to the ACP policy, and a pending approver never outlives the run."""
+
+    def run_fake(self, prompt, **kwargs):
+        kwargs.setdefault("registry", FakeRegistry())
+        with mock.patch.dict(acp_client.AGENT_COMMANDS, {"opencode": fake_argv()}):
+            return run_task("opencode", "subagent", prompt, root=self.tmp, **kwargs)
+
+    def test_run_task_approver_allows_execute(self):
+        asked: list[dict] = []
+        result = self.run_fake(perm_request(kind="execute", title="run tests"),
+                               approver=lambda request: asked.append(request) or True)
+        self.assertIn('"optionId": "allow-once"', result["text"])
+        self.assertEqual(result["permission_denials"], [])
+        self.assertEqual(asked[0]["command"], "run tests")
+
+    def test_run_task_without_approver_still_denies(self):
+        result = self.run_fake(perm_request(kind="execute", title="run tests"))
+        self.assertEqual(result["text"], "")
+        self.assertIsNotNone(result["error"])
+
+    def test_run_task_approver_exception_denies(self):
+        def broken(request):
+            raise RuntimeError("approval store down")
+        result = self.run_fake(perm_request(kind="execute", title="run tests"), approver=broken)
+        self.assertEqual(result["text"], "")
+
+    def test_pending_approver_is_released_when_the_run_ends(self):
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        started = threading.Event()
+
+        def blocking(request):
+            started.set()
+            hold.wait(30)
+            return True
+
+        before = {t for t in threading.enumerate() if t.name.startswith("acp-handler")}
+        result = self.run_fake(perm_request(kind="execute", title="sleep"), approver=blocking, timeout=1.0)
+        self.assertTrue(started.is_set(), "the approver was never asked")
+        self.assertEqual(result["text"], "")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            busy = [t for t in threading.enumerate()
+                    if t.name.startswith("acp-handler") and t.is_alive() and t not in before]
+            if not busy:
+                break
+            time.sleep(0.05)
+        self.assertEqual(busy, [], "a pool thread stayed blocked on a pending approver")
 
 
 if __name__ == "__main__":

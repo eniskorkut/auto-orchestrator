@@ -365,3 +365,43 @@ test('inspector never invents terminal content', () => {
   assert.match(office, /agent_definition_id/);
   assert.match(office, /unlinked_sessions/);
 });
+
+test('permission requests: every approvals key used by app.js exists in both dictionaries', () => {
+  const app = readFileSync(join(assets, 'app.js'), 'utf8');
+  const keys = new Set([...app.matchAll(/'(approvals\.[A-Za-z0-9.]+)'/g)].map((match) => match[1]));
+  assert.ok(keys.size >= 40, `expected the full approvals vocabulary, got ${keys.size}`);
+  for (const reason of ['command', 'delete', 'outside_project', 'other']) {
+    keys.add(`approvals.reason.${reason}`);
+  }
+  for (const key of keys) {
+    assert.ok(key in I18n.dictionary.en, `missing EN translation for ${key}`);
+    assert.ok(key in I18n.dictionary.tr, `missing TR translation for ${key}`);
+  }
+});
+
+test('permission requests: no autofocus, approve-all, always-allow or key-approve wording', () => {
+  const app = readFileSync(join(assets, 'app.js'), 'utf8');
+  const css = readFileSync(join(assets, 'app.css'), 'utf8');
+  const en = JSON.stringify(I18n.dictionary.en);
+  assert.doesNotMatch(html + app + css, /autofocus/i, 'no control may take focus on load');
+  assert.doesNotMatch(en, /always allow|approve all|allow all/i, 'no blanket approval wording');
+  assert.equal([...app.matchAll(/decideApproval\(/g)].length, 2, 'decideApproval is reached only from the card buttons');
+  assert.doesNotMatch(app, /addEventListener\('keydown'[\s\S]{0,400}decideApproval/, 'no key shortcut may approve');
+});
+
+test('permission requests: bidi and invisible characters are rendered as escapes', () => {
+  const app = readFileSync(join(assets, 'app.js'), 'utf8');
+  assert.match(app, /\\p\{Cf\}/u, 'format characters (bidi overrides, zero-width) are made visible');
+  assert.match(app, /\\p\{Cc\}/u, 'control characters are made visible');
+  assert.match(app, /function visibleText\(/);
+});
+
+test('permission requests: every element id used by app.js exists in index.html', () => {
+  const app = readFileSync(join(assets, 'app.js'), 'utf8');
+  const ids = new Set([...app.matchAll(/\$\('#([a-z-]+)'\)/g)].map((match) => match[1]));
+  for (const id of ['approvals-toggle', 'approvals-count', 'approvals-panel', 'approvals-close', 'approvals-list',
+    'approvals-empty', 'approvals-notice', 'approvals-timeout', 'approvals-live', 'approvals-title']) {
+    assert.ok(ids.has(id), `${id} is used by app.js`);
+    assert.match(html, new RegExp(`id="${id}"`), `${id} exists in index.html`);
+  }
+});

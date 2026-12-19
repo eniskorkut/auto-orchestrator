@@ -225,6 +225,43 @@ python3 tools/a2a_gateway.py token                                 # token dosya
 
 Windows'ta sihirbaz "şimdi başlat" derseniz geçidi ayrı bir süreç olarak arka planda açar; günlük dosyası `~/.auto-orchestrator/a2a/gateway.log` olur. Bilgisayar yeniden başlayınca geçit kendiliğinden açılmaz; sihirbazdaki komutla yeniden başlatın.
 
+#### İzin modları ve onaylar (ACP)
+
+ACP ajanı bir araç çağrısı için izin sorduğunda geçit cevabı, başlatırken verilen izin modundan seçer. Mod `serve --permissions read|edit|full` ile ayarlanır; varsayılan `edit`'tir. İstek (`metadata`) bu ayarı yükseltemez.
+
+| Mod | Sormadan izinli | İnsana sorulur | Reddedilir |
+|---|---|---|---|
+| `read` | okuma, arama, getirme, düşünme | hiçbiri | geri kalan her şey (düzenleme, taşıma, silme, çalıştırma, bilinmeyen veya türü belirtilmemiş istekler) |
+| `edit` (varsayılan) | okuma; düzenleme ve taşıma yalnızca bütün yollar proje dizininin içindeyse | çalıştırma; silme; proje dışındaki ya da kullanılabilir yolu olmayan düzenleme/taşıma; bilinmeyen veya türü belirtilmemiş istekler | başka bir şey yok |
+| `full` | okuma; çalıştırma ve diğer türler; proje içinde düzenleme, taşıma, silme | proje dışındaki ya da yolsuz düzenleme, taşıma, silme | türü belirtilmemiş istek |
+
+**Korumalı yerler hiçbir zaman onaya sunulmaz.** `.git`, `.vault/decisions`, `.vault/tasks` ve `.auto-orchestrator` her derinlikte korumalıdır (yol bileşenleri büyük/küçük harf duyarsız, sembolik bağlar çözülerek). Ajan bu yerleri okuyabilir; ama bunlardan birini adlandıran başka her istek her modda reddedilir ve insana sorulmaz. Ajanın bu yerlere dosya yazması da reddedilir.
+
+**Onay ekranı:** geçit açıkken dashboard'u başlatın ve sağ üstteki kalkan düğmesine ("İzin istekleri") basın. Windows'ta `python3` yerine `py -3` yazın:
+
+```bash
+python3 tools/dashboard.py --root <proje> --open
+```
+
+Dashboard'u bu depodan çalıştırın. Global kurulumdaki kopya tek başına geçide ulaşamaz ve "ulaşılamıyor" gösterir.
+
+Onay akışı: sorulması gereken bir istek görevi "onay bekleniyor" durumuna (`TASK_STATE_INPUT_REQUIRED`) alır; durum metni örneğin `waiting for approval: execute (python3 -m unittest)` olur. Görev bu sırada çalışıyor sayılır ve iptal edilebilir. Onay, `GET /admin/approvals` ile listelenir; insan `POST /admin/approvals/<id>` ile `allow` ya da `deny` yanıtlar. Yalnızca `allow` işlemi çalıştırır; diğer her sonuç red sayılır. Bekleyen onay kalmayınca görev yeniden "çalışıyor" olur.
+
+- Varsayılan onay süresi 300 saniyedir (`serve --approval-timeout SANIYE`). Süre dolan onay reddedilir ve görevin son durumu "approval timed out" bildirir. `0` yazılırsa onaylar kapalıdır; sorulacak her istek hemen reddedilir.
+- Görev iptal edilirse, tamamlanırsa ya da geçit kapanırsa bekleyen onaylar reddedilir; ajan iş parçacığı takılı kalmaz.
+- Her karar (allow, deny, timeout) vault günlüğüne ajan, tür, başlık ve sonuçla yazılır.
+- Geçit onay isteklerini `POST` ile yanıtlanana kadar bellekte tutar; geçit yeniden başlarsa bekleyen onaylar reddedilir.
+- Onay ekranı komutu (4000 karaktere kadar), yolları, nedeni ve farkı (her metin 20000 karakterle sınırlı, en fazla 20 fark) gösterir.
+
+Bunun sınırlarını açıkça bilin:
+
+- Bu bir sandbox değildir; izin isteklerine verilen cevabı denetler ve insan onayı ekler. İzin sormayan ajanlar bundan etkilenmez. OpenCode'un varsayılan yalıtılmış ayarı `edit`, `bash` ve `external_directory` için "ask" yazar, böylece düzenlemeler ve komutlar bu geçitten geçer. Yalıtma kapalıysa kullanıcının kendi OpenCode ayarı geçerli olur.
+- ACP `fs/write_text_file` ile proje dışına yazma onaydan sonra da reddedilir.
+- CLI üzerinden çalışan (ACP olmayan) görevlerde izin modu ve onay uygulanmaz; varsayılan dışında bir mod verilirse uyarı eklenir.
+- Reddedilen izinler sonuçta `permission_denials` olarak listelenir. Ajan hiç metin üretmediyse görev "başarısız" olur ve hata mesajı reddedilen izni söyler; metin ürettiyse görev tamamlanır ve uyarı durum mesajında görünür.
+- Geçit belirteci (token) aynı işletim sistemi kullanıcısıyla çalışan herhangi bir süreç tarafından okunabilir; bu süreç yönetim uçlarını da çağırabilir. Belirteç yalnızca başka kullanıcıları ve uzak makineleri engeller.
+- MCP'de onaylayan bir araç yoktur; ajan kendi isteğini onaylayamaz. `delegate` ile `wait=true` kullanılırsa bekleme, görev bitene ya da `wait_seconds` dolana kadar sürer; onay bekleyen görev bu durumda "insan dashboard'dan onaylamalı" notuyla bildirilir.
+
 Geçit yalnızca **doğrulanmış** model rollerini yayınlar. CLI kurulu değilse ya da oturum açılmamışsa ilgili ajan `status` çıktısında `unverified` ya da `invalid` görünür ve yayınlanmaz.
 
 ---

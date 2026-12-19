@@ -37,7 +37,7 @@ The renderer is split into small browser scripts under
 python tools/dashboard.py --root /path/to/project --open
 ```
 
-Select a project, then open **Office**. The dashboard is loopback-only and read-only. Demo mode (`--demo`) uses clearly labelled synthetic projects; it reads no project evidence and is not a benchmark.
+Select a project, then open **Office**. The dashboard is loopback-only, and the Office view is read-only. Demo mode (`--demo`) uses clearly labelled synthetic projects; it reads no project evidence and is not a benchmark.
 
 ## Spawn and lifecycle contract
 

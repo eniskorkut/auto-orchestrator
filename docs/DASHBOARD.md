@@ -1,10 +1,10 @@
-# Evidence dashboard — read-only local console
+# Evidence dashboard — local console
 
 > V7.2 adds a continuous Canvas 2D Virtual Office, room filters and a layout editor on top of this console; V7.1 added the project registry and Global Overview. See [MULTIPROJECT.md](MULTIPROJECT.md) and [VIRTUAL_OFFICE.md](VIRTUAL_OFFICE.md). The single-project behavior below remains available and backward compatible.
 
-The Auto-Orchestrator dashboard is a local, read-only web view over the evidence your native IDE sessions already leave on disk. It joins run JSONL, Supervisor SQLite state and managed-worktree manifests into one inspection surface, while keeping claims, observations and missing evidence visibly separate.
+The Auto-Orchestrator dashboard is a local web view over the evidence your native IDE sessions already leave on disk. It joins run JSONL, Supervisor SQLite state and managed-worktree manifests into one inspection surface, while keeping claims, observations and missing evidence visibly separate. The evidence views are read-only. The one write is an allow or deny decision on a pending agent permission request (see [Permission requests](#permission-requests)).
 
-It is deliberately **not** a control plane. The dashboard never starts or stops an agent, claims or completes a task, merges a worktree, or replaces `perf.py`, the Supervisor or `benchmark.py`. It only reads and displays local records.
+It is deliberately **not** a control plane. The dashboard never starts or stops an agent, claims or completes a task, merges a worktree, or replaces `perf.py`, the Supervisor or `benchmark.py`. It only reads and displays local records, apart from the permission decision.
 
 ![Evidence console demo: verified run, native agent timeline, overlap bands and evidence chain](assets/dashboard-demo.png)
 
@@ -195,12 +195,23 @@ orphaned sessions are shown as orphaned, not as working. See
 [V73_TEAMWORK.md](V73_TEAMWORK.md), [V74_ADAPTIVE_TEAMWORK.md](V74_ADAPTIVE_TEAMWORK.md)
 and [V741_RELIABILITY.md](V741_RELIABILITY.md).
 
+## Permission requests
+
+Agents that run through the local A2A gateway can ask before they run a command, delete a file or write outside their project. Pending requests are listed in the **Permission requests** panel, which opens from the shield button in the header on every view and project. The button shows the pending count, and the page title shows it too.
+
+Each request shows the agent, the project root, the reason in plain words, the full command in a monospace block, the affected paths, a collapsible diff and a live countdown to expiry. Command and diff text is shown as text only. Invisible and bidirectional control characters are shown as escapes such as `\u202E`, so a command cannot hide its real content. A notice is shown whenever the gateway truncated a command or a diff.
+
+**Allow once** and **Deny** each decide one request. There is no "always allow", no "approve all" and no keyboard shortcut that approves. Nothing is retried automatically: if a decision fails, the panel says so and the request stays for you to decide again.
+
+The dashboard reads the gateway state from the home directory the gateway wrote and contacts it only when the recorded process is alive and the recorded URL is a loopback `http://` address. With no running gateway the panel shows an empty state. `--demo` never contacts a gateway.
+
 ## Privacy and security model
 
 The dashboard is local by construction:
 
 - **Loopback only.** It binds to `127.0.0.1`; there is no host option. It is not reachable from another machine by design. Requests with an unexpected `Host`/`Origin`/`Sec-Fetch-Site` are rejected to reduce DNS-rebinding and cross-site browser reads.
-- **Read-only HTTP surface.** Evidence routes are `GET`; `POST` returns `405`; `HEAD` is limited to static assets. There is no write endpoint.
+- **Narrow write surface.** Evidence routes are `GET`. The only write is `POST /api/approvals/<id>` with `{"decision": "allow" | "deny"}`. It requires an `Origin` equal to the dashboard origin, an `X-AO-CSRF` token generated at each start, `Content-Type: application/json`, a body of at most 1 KiB and an id matching `[A-Za-z0-9_-]{1,128}`. Rejected requests never reach the gateway. Every other `POST`, `PUT`, `DELETE` and `PATCH` returns `405`; `HEAD` is limited to static assets.
+- **Gateway token.** The bearer token is read from the gateway token file for each call. It is never returned, logged or echoed in an error. The gateway is never followed to another host or redirected.
 - **Run ID validation.** Run IDs are checked against a strict pattern. Encoded traversal and invalid IDs return `404` rather than touching arbitrary paths.
 - **Symlink resistance.** Symlinked run logs, assets, policy files, the Supervisor database and worktree manifests are rejected or skipped. The SQLite database is opened with a read-only URI.
 - **Server-side redaction.** Supervisor attempt leases are stripped before serialization. Raw native IDs are never sent to the browser; the UI uses opaque IDs and short hashes only.

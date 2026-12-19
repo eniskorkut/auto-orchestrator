@@ -60,7 +60,9 @@ DEFAULT_WAIT_SECONDS = 120
 MAX_WAIT_SECONDS = 600
 POLL_START = 0.5
 POLL_CAP = 8.0
-PAUSED_STATES = (proto.TASK_STATE_INPUT_REQUIRED, proto.TASK_STATE_AUTH_REQUIRED)
+# Ends a delegate(wait) early. INPUT_REQUIRED is not here: a task waiting for a human approval is
+# still active, so waits keep going until the task finishes or the wait deadline passes.
+PAUSED_STATES = (proto.TASK_STATE_AUTH_REQUIRED,)
 AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\.[a-z][a-z0-9_-]{0,31}$")
 MODEL_CARD_RE = re.compile(r"Model (.+?) \(effort ([^)]*)\)")
 SEARCH_KINDS = ("decision", "task")
@@ -115,7 +117,8 @@ TOOLS: list[dict] = [
     {
         "name": "delegate",
         "description": ("Send a coding task to a verified agent through the local A2A gateway. Keep "
-                        "goal short; put context in the vault task card. wait=true polls until done."),
+                        "goal short; put context in the vault task card. wait=true polls until the task "
+                        "finishes; a pending human approval does not end the wait."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -329,8 +332,17 @@ def _truncate(text: str) -> tuple[str, bool]:
     return text[:TEXT_LIMIT], True
 
 
+def _approval_note(task: dict) -> str:
+    waiting = _status_text(task) or "waiting for approval"
+    return (f"{waiting}. A human must approve or deny this in the dashboard (Approvals); "
+            "an agent cannot approve its own request.")
+
+
 def _task_summary(task: dict) -> tuple[str, bool]:
-    body, truncated = _truncate(_artifact_text(task) or _status_text(task))
+    if _state(task) == proto.TASK_STATE_INPUT_REQUIRED:
+        body, truncated = _truncate(_approval_note(task))
+    else:
+        body, truncated = _truncate(_artifact_text(task) or _status_text(task))
     head = f"task {task.get('id')} {_state(task)}"
     if truncated:
         head += "\ntruncated: true"

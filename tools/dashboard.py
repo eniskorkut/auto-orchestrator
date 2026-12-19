@@ -1,32 +1,41 @@
 #!/usr/bin/env python3
-"""Read-only local evidence dashboard for Auto-Orchestrator.
+"""Local evidence dashboard for Auto-Orchestrator.
 
 Serves a zero-dependency web UI over the project's existing native run logs,
-Supervisor SQLite database and managed worktree manifests. It never starts,
-stops or mutates an agent. Binds to loopback only.
+Supervisor SQLite database and managed worktree manifests. Evidence is read-only.
+The one write is an allow/deny decision for a pending agent permission request,
+relayed to the local A2A gateway. The dashboard never starts or stops an agent.
+Binds to loopback only.
 """
 from __future__ import annotations
 
 import argparse
 import gzip
 import hashlib
+import hmac
+import http.client
+import ipaddress
 import json
 import math
 import os
 import queue
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 try:
     from tools.perf import analyze, diagnose, observed_overlap, path_for
@@ -61,8 +70,29 @@ except ModuleNotFoundError:  # Installed copies may only contain dashboard.py.
         import project_registry
     except ModuleNotFoundError:
         event_stream = office_model = project_registry = None
+try:
+    from tools import a2a_protocol
+except ModuleNotFoundError:  # Installed copies may only contain dashboard.py.
+    try:
+        import a2a_protocol
+    except ModuleNotFoundError:
+        a2a_protocol = None
 
 ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+# Approval ids are gateway-issued; anything outside this set never reaches a URL.
+APPROVAL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+APPROVAL_ROUTE = re.compile(r"/api/approvals/([^/]*)")
+APPROVAL_DECISIONS = ("allow", "deny")
+APPROVAL_REASONS = ("command", "delete", "outside_project", "other")
+APPROVAL_BODY_LIMIT = 1024
+APPROVAL_GATEWAY_TIMEOUT = 3.0
+APPROVAL_GATEWAY_LIMIT = 1024 * 1024
+APPROVAL_ITEM_LIMIT = 200
+APPROVAL_DIFF_LIMIT = 50
+APPROVAL_PATH_LIMIT = 200
+APPROVAL_COMMAND_LIMIT = 16384
+APPROVAL_TEXT_LIMIT = 65536
+APPROVAL_LIVE_CACHE = 5.0
 PROJECT_ID = re.compile(r"^p_[0-9a-f]{16}$")
 RUN_LIMIT = 500
 EVENT_LIMIT = 10000
@@ -3284,18 +3314,271 @@ def _demo_catalog() -> Catalog:
     return Catalog(projects, default_id, registry=None, registry_path=None, demo=True)
 
 
+# -- agent permission requests: relay to the local A2A gateway --------------
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A gateway redirect is an error here; it is never followed."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# An empty ProxyHandler ignores HTTP(S)_PROXY, so loopback traffic never leaves the host.
+_GATEWAY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+class _GatewayUnavailable(Exception):
+    """The gateway could not be reached, or answered with an unusable body."""
+
+
+def _text(value, limit: int) -> str | None:
+    return value[:limit] if isinstance(value, str) else None
+
+
+def _over(value, limit: int) -> bool:
+    return isinstance(value, str) and len(value) > limit
+
+
+def _scrub(message: str | None, token: str) -> str | None:
+    """Gateway text must never echo the bearer token back to the browser."""
+    if message is not None and token and token in message:
+        return "agent gateway error"
+    return message
+
+
+def _whole_seconds(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return int(value)
+
+
+def _epoch(value) -> float | None:
+    """Epoch seconds. Accepts seconds, milliseconds or an ISO-8601 string."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return None
+        seconds = float(value)
+        return seconds / 1000.0 if seconds > 1e11 else seconds
+    if isinstance(value, str) and 0 < len(value) <= 64:
+        try:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.timestamp()
+    return None
+
+
+def _loopback_gateway_url(value) -> str | None:
+    """Return ``http://host:port`` only for a recorded loopback HTTP URL."""
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        return None
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme != "http" or not parts.hostname or port is None:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None
+    host = parts.hostname.lower()
+    if host != "localhost":
+        try:
+            if not ipaddress.ip_address(host).is_loopback:
+                return None
+        except ValueError:
+            return None
+    return f"http://{parts.netloc}"
+
+
+def _gateway_call(base: str, token: str, method: str, path: str,
+                  body: bytes | None = None) -> tuple[int, object]:
+    """One bounded call to the gateway. The token travels only in the Authorization header."""
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(base + path, data=body, method=method, headers=headers)
+    try:
+        with _GATEWAY_OPENER.open(request, timeout=APPROVAL_GATEWAY_TIMEOUT) as response:
+            status = response.status
+            raw = response.read(APPROVAL_GATEWAY_LIMIT + 1)
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        try:
+            raw = exc.read(APPROVAL_GATEWAY_LIMIT + 1)
+        except (OSError, http.client.HTTPException):
+            raw = b""
+    except (OSError, ValueError, http.client.HTTPException):
+        raise _GatewayUnavailable() from None
+    if len(raw) > APPROVAL_GATEWAY_LIMIT:
+        raise _GatewayUnavailable()
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else None
+    except ValueError:
+        data = None
+    return status, data
+
+
+def _approval_view(raw) -> dict | None:
+    """Whitelist and bound one gateway approval. Malformed entries are dropped."""
+    if not isinstance(raw, dict):
+        return None
+    approval_id = raw.get("id")
+    if not isinstance(approval_id, str) or not APPROVAL_ID.fullmatch(approval_id):
+        return None
+    command = _text(raw.get("command"), APPROVAL_COMMAND_LIMIT)
+    command_truncated = raw.get("command_truncated") is True or _over(raw.get("command"), APPROVAL_COMMAND_LIMIT)
+    paths_raw = raw.get("paths") if isinstance(raw.get("paths"), list) else []
+    paths = [path[:4096] for path in paths_raw[:APPROVAL_PATH_LIMIT] if isinstance(path, str)]
+    diff_raw = raw.get("diff") if isinstance(raw.get("diff"), list) else []
+    diff = []
+    for item in diff_raw[:APPROVAL_DIFF_LIMIT]:
+        if not isinstance(item, dict):
+            continue
+        diff.append({
+            "path": _text(item.get("path"), 4096) or "",
+            "old_text": _text(item.get("old_text"), APPROVAL_TEXT_LIMIT) or "",
+            "new_text": _text(item.get("new_text"), APPROVAL_TEXT_LIMIT) or "",
+            "truncated": (item.get("truncated") is True
+                          or _over(item.get("old_text"), APPROVAL_TEXT_LIMIT)
+                          or _over(item.get("new_text"), APPROVAL_TEXT_LIMIT)),
+        })
+    reason = raw.get("reason")
+    return {
+        "id": approval_id,
+        "task_id": _text(raw.get("task_id"), 200),
+        "vault_task_id": _text(raw.get("vault_task_id"), 200),
+        "agent": _text(raw.get("agent"), 200) or "",
+        "platform": _text(raw.get("platform"), 64) or "",
+        "role": _text(raw.get("role"), 64) or "",
+        "kind": _text(raw.get("kind"), 64),
+        "title": _text(raw.get("title"), 500) or "",
+        "command": command,
+        "command_truncated": bool(command_truncated),
+        "paths": paths,
+        "reason": reason if reason in APPROVAL_REASONS else "other",
+        "outside_project": raw.get("outside_project") is True,
+        "diff": diff,
+        "created_at": _epoch(raw.get("created_at")),
+        "expires_at": _epoch(raw.get("expires_at")),
+    }
+
+
+class ApprovalBridge:
+    """Relays agent permission requests between the browser and the local A2A gateway.
+
+    The gateway is contacted only when its recorded process is alive and its recorded
+    URL is loopback HTTP. The bearer token is read per call and is never returned,
+    logged or echoed. ``csrf`` is random per dashboard start and guards the one write.
+    """
+
+    def __init__(self, home=None, *, enabled: bool = True):
+        self.home = None if home is None else Path(home)
+        self.enabled = bool(enabled)
+        self.csrf = secrets.token_urlsafe(32)
+        self._live_lock = threading.Lock()
+        self._live = (float("-inf"), None, False)  # (checked at, pid, alive)
+
+    def _process_alive(self, pid) -> bool:
+        now = time.monotonic()
+        with self._live_lock:
+            checked, cached_pid, alive = self._live
+            if cached_pid == pid and now - checked < APPROVAL_LIVE_CACHE:
+                return alive
+        alive = a2a_protocol.run_owner.read_process_identity(pid) is not None
+        with self._live_lock:
+            self._live = (now, pid, alive)
+        return alive
+
+    def _token(self) -> str:
+        try:
+            return a2a_protocol.token_path(self.home).read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def _connection(self) -> tuple[str, str | None, str | None]:
+        """Return ``(state, base_url, token)``. Base and token are set only for a live gateway."""
+        if a2a_protocol is None:
+            return "unreachable", None, None
+        if not self.enabled:
+            return "stopped", None, None
+        state = a2a_protocol.read_state(self.home)
+        if state is None or not self._process_alive(state.get("pid")):
+            return "stopped", None, None
+        base = _loopback_gateway_url(state.get("url"))
+        token = self._token()
+        if base is None or not token:
+            return "unreachable", None, None
+        return "live", base, token
+
+    def snapshot(self) -> dict:
+        state, base, token = self._connection()
+        payload = {"gateway": state, "root": None, "csrf": self.csrf,
+                   "timeout_seconds": None, "approvals": []}
+        if base is None:
+            return payload
+        try:
+            status, data = _gateway_call(base, token, "GET", "/admin/approvals")
+        except _GatewayUnavailable:
+            payload["gateway"] = "unreachable"
+            return payload
+        if status != 200 or not isinstance(data, dict) or not isinstance(data.get("approvals"), list):
+            payload["gateway"] = "unreachable"
+            return payload
+        approvals = []
+        for raw in data["approvals"][:APPROVAL_ITEM_LIMIT]:
+            view = _approval_view(raw)
+            if view is not None:
+                approvals.append(view)
+        payload.update(
+            gateway="running",
+            root=_text(data.get("root"), 4096),
+            timeout_seconds=_whole_seconds(data.get("timeout_seconds")),
+            approvals=approvals,
+        )
+        return payload
+
+    def decide(self, approval_id: str, decision: str) -> tuple[int, dict]:
+        """Forward one allow/deny decision. The caller has already validated id and decision."""
+        _, base, token = self._connection()
+        if base is None:
+            return 503, {"error": "agent gateway is not running"}
+        body = json.dumps({"decision": decision}).encode("utf-8")
+        try:
+            status, data = _gateway_call(base, token, "POST", f"/admin/approvals/{approval_id}", body)
+        except _GatewayUnavailable:
+            return 503, {"error": "agent gateway is unreachable"}
+        if status == 200 and isinstance(data, dict):
+            return 200, {"id": approval_id, "decision": decision,
+                         "status": _text(data.get("status"), 64) or "resolved"}
+        if status in (400, 404, 409):
+            message = data.get("error") if isinstance(data, dict) else None
+            return status, {"error": _scrub(_text(message, 200), token) or "gateway rejected the decision"}
+        return 503, {"error": "agent gateway did not accept the decision"}
+
+
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
     def __init__(self, address, store: Store | None = None, *,
-                 catalog: Catalog | None = None):
+                 catalog: Catalog | None = None, approvals_home=None,
+                 approvals_enabled: bool = True):
         if catalog is None:
             if store is None:
                 raise DashboardError("A Store or Catalog is required")
             catalog = Catalog.from_store(store)
         self.catalog = catalog
         self.store = store if store is not None else catalog.default_store
+        self.approvals = ApprovalBridge(approvals_home, enabled=approvals_enabled)
         self.stopping = threading.Event()
         super().__init__(address, DashboardHandler)
 
@@ -3459,6 +3742,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._legacy_detail(route)
         if route == "/api/global":
             return self._global_state()
+        if route == "/api/approvals":
+            return self._json(self.server.approvals.snapshot())
         if route == "/api/projects":
             return self._json(self.server.catalog.projects_metadata())
         if route.startswith("/api/projects/"):
@@ -3648,9 +3933,63 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "HEAD is limited to static assets")
 
     def do_POST(self):
+        # Rejected requests never read their body, so the connection must not be reused.
+        self.close_connection = True
         if not self._trusted_request():
             return self._error(HTTPStatus.FORBIDDEN, "Untrusted Host or Origin")
-        return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "Dashboard is read-only")
+        match = APPROVAL_ROUTE.fullmatch(urlparse(self.path).path)
+        if match is None:
+            return self._error(HTTPStatus.METHOD_NOT_ALLOWED,
+                               "Dashboard is read-only except approval decisions")
+        return self._approval_decision(match.group(1))
+
+    def _method_not_allowed(self):
+        self.close_connection = True
+        if not self._trusted_request():
+            return self._error(HTTPStatus.FORBIDDEN, "Untrusted Host or Origin")
+        return self._error(HTTPStatus.METHOD_NOT_ALLOWED,
+                           "Dashboard is read-only except approval decisions")
+
+    do_PUT = do_DELETE = do_PATCH = _method_not_allowed
+
+    def _approval_decision(self, approval_id: str):
+        """POST /api/approvals/<id>: the only write. Checks run before the body is parsed."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if not origin or origin != f"http://{host}":
+            return self._error(HTTPStatus.FORBIDDEN, "Origin must be the dashboard origin")
+        provided = (self.headers.get("X-AO-CSRF") or "").encode("utf-8")
+        expected = self.server.approvals.csrf.encode("ascii")
+        if not hmac.compare_digest(provided, expected):
+            return self._error(HTTPStatus.FORBIDDEN, "Missing or invalid CSRF token")
+        media = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if media != "application/json":
+            return self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json")
+        if self.headers.get("Transfer-Encoding") is not None:
+            return self._error(HTTPStatus.LENGTH_REQUIRED, "Content-Length is required")
+        length_header = self.headers.get("Content-Length")
+        if length_header is None:
+            return self._error(HTTPStatus.LENGTH_REQUIRED, "Content-Length is required")
+        if not re.fullmatch(r"[0-9]{1,9}", length_header.strip()):
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+        length = int(length_header.strip())
+        if length > APPROVAL_BODY_LIMIT:
+            return self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large")
+        if length == 0:
+            return self._error(HTTPStatus.BAD_REQUEST, "Request body is required")
+        if not APPROVAL_ID.fullmatch(approval_id):
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid approval id")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            return self._error(HTTPStatus.BAD_REQUEST, "Incomplete request body")
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return self._error(HTTPStatus.BAD_REQUEST, "Request body must be JSON")
+        if not isinstance(body, dict) or set(body) != {"decision"} or body["decision"] not in APPROVAL_DECISIONS:
+            return self._error(HTTPStatus.BAD_REQUEST, 'Body must be {"decision": "allow" or "deny"}')
+        code, payload = self.server.approvals.decide(approval_id, body["decision"])
+        return self._json(payload, status=code)
 
 
 def main(argv=None) -> int:
@@ -3680,15 +4019,16 @@ def main(argv=None) -> int:
         print(f"DASHBOARD ERROR: {exc}", file=sys.stderr)
         return 1
     try:
+        # Demo data is synthetic: it never relays to a real agent gateway.
         server = DashboardServer(("127.0.0.1", args.port), catalog.default_store,
-                                 catalog=catalog)
+                                 catalog=catalog, approvals_enabled=not args.demo)
     except OSError as exc:
         catalog.close()
         print(f"DASHBOARD ERROR: cannot bind 127.0.0.1:{args.port}: {exc}", file=sys.stderr)
         return 1
     host, port = server.server_address[:2]
     url = f"http://{host}:{port}/"
-    print("Auto-Orchestrator dashboard — read-only, loopback only")
+    print("Auto-Orchestrator dashboard — read-only except agent permission decisions, loopback only")
     print(f"  {url}")
     print(f"  default project: {catalog.project_meta(catalog.default_id)['root']}")
     print(f"  projects: {len(catalog.projects)}")

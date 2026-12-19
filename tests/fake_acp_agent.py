@@ -12,12 +12,26 @@ Tokens recognised inside a session/prompt text:
   ``WRITE <abs path>``   fs/write_text_file ("written-by-agent"); reports ``WRITEOK`` or ``WRITEERR:<code>:<msg>``
   ``PERM_READ``          session/request_permission with toolCall.kind=read; reports ``PERM_RESULT:<json>``
   ``PERM_EDIT``          same with toolCall.kind=edit
+  ``PERMREQ <json>``     one permission request built from the JSON object (only the JSON object
+                         is read from the prompt). Keys: ``kind`` (absent: "edit"; null: no kind),
+                         ``title``, ``paths`` (list; absent: no locations/diff content), ``rawPath``
+                         (rawInput.Path), ``speak`` (emit the result text even when denied),
+                         ``silent`` (never emit text). Offers allow_once, allow_always,
+                         reject_once and reject_always. Reports ``PERM_RESULT:<json>`` only when
+                         allowed (or ``speak``), so a denied run ends with empty text.
   ``SLOW``               after one chunk, waits for session/cancel and returns stopReason cancelled
 """
 import json
 import re
 import sys
 import time
+
+PERMISSION_OPTIONS = [
+    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+    {"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
+    {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+    {"optionId": "reject-always", "name": "Reject always", "kind": "reject_always"},
+]
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "normal"
 MODELS = ["m1", "m2"]
@@ -135,6 +149,38 @@ def ask_permission(session_id: str, kind: str) -> None:
     chunk(session_id, "PERM_RESULT:" + json.dumps(payload))
 
 
+def permission_request(session_id: str, spec: dict) -> dict:
+    """Send one session/request_permission built from ``spec``; return the client's response payload."""
+    tool_call = {"toolCallId": "tc-2", "title": spec.get("title", "demo tool")}
+    tool_call["kind"] = spec.get("kind", "edit")  # absent: "edit"; explicit null: no kind
+    paths = spec.get("paths")
+    if paths is not None:
+        tool_call["locations"] = [{"path": path} for path in paths]
+        tool_call["content"] = [
+            {"type": "diff", "path": path, "newText": "new", "oldText": "old"} for path in paths
+        ]
+    if "rawPath" in spec:
+        tool_call["rawInput"] = {"Path": spec["rawPath"], "Replacement": "new", "Target": "old"}
+    request_id = next_request_id()
+    send({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "session/request_permission",
+        "params": {"sessionId": session_id, "toolCall": tool_call, "options": PERMISSION_OPTIONS},
+    })
+    response = await_response(request_id)
+    return response.get("result") if "result" in response else {"error": response.get("error")}
+
+
+def permission_turn(request_id, session_id: str, spec: dict) -> None:
+    payload = permission_request(session_id, spec)
+    outcome = payload.get("outcome") if isinstance(payload, dict) else None
+    allowed = isinstance(outcome, dict) and outcome.get("optionId", "").startswith("allow")
+    if not spec.get("silent") and (allowed or spec.get("speak")):
+        chunk(session_id, "PERM_RESULT:" + json.dumps(payload))
+    reply(request_id, {"stopReason": "end_turn"})
+
+
 def client_fs(session_id: str, method: str, params: dict):
     request_id = next_request_id()
     send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": dict(params, sessionId=session_id)})
@@ -144,6 +190,11 @@ def client_fs(session_id: str, method: str, params: dict):
 def handle_prompt(request_id, params: dict) -> None:
     session_id = params.get("sessionId")
     text = "".join(block.get("text", "") for block in params.get("prompt", []) if block.get("type") == "text")
+    marker = text.find("PERMREQ ")
+    if marker >= 0:  # only the leading JSON object is the spec; any text after it is ignored
+        spec, _ = json.JSONDecoder().raw_decode(text, marker + len("PERMREQ "))
+        permission_turn(request_id, session_id, spec)
+        return
     chunk(session_id, "chunk-1 ")
     if "SLOW" in text:
         chunk(session_id, "slow-start")
