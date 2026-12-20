@@ -145,7 +145,7 @@ truncated to 4000 characters with a `truncated` flag. Tool failures are returned
 results with `isError: true`, not as JSON-RPC errors.
 
 `delegate` sends one Worker task (`to` = `<platform>.subagent`) with `goal`, `files`,
-and the brief fields `docs` (Markdown the Worker reads first), `acceptance`,
+and the brief fields `docs` (Markdown the Worker reads first; for vault decisions, accepted ones only: an open or replaced decision is refused), `acceptance`,
 `tests` (lists) and `e2e` (one E2E scenario, string). `e2e` is required for
 `<platform>.subagent`; `none: <reason>` is allowed for docs or read-only work. The
 string is limited to 600 characters, and a bare `none` without a reason is refused.

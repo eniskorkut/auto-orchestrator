@@ -8,7 +8,7 @@ the relevant accepted decisions.
 
 ## Lead steps
 
-1. Read the vault and the relevant docs first (`.vault/` decisions and tasks).
+1. Read the vault and the relevant docs first (`.vault/` decisions and tasks). Then plan and ask the user about gray areas; the answers become accepted decisions (see `SKILL.md`, "Plan and questions (grill-me)").
 2. Create the task. Each Worker task gets ONE card:
    `python tools/task_card.py new --title "..." --goal "..." --platform <p> --role subagent --doc <path-or-ADR-id> --file <path> --constraint "..." --accept "..." --test "<command>" --e2e "<scenario>"`
    Repeat `--doc`, `--file`, `--accept`, `--test` as needed. `--e2e` takes the

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -322,6 +323,75 @@ class PermanentEndToEndTests(GatewayFixture):
         self.assertEqual(vault.get_note(self.root, "T-0001")["meta"]["status"], "blocked")
         body = vault.get_note(self.root, "T-0001")["body"]
         self.assertIn("**blocked:** E2E not reported: the reply has no E2E line.", body)
+
+
+class DecisionDocDelegateTests(GatewayFixture):
+    """A decision in docs is refused by the gateway unless it is accepted; a refusal starts no task."""
+
+    def setUp(self):
+        super().setUp()
+        vault.init_vault(self.root, project_name="Demo")
+
+    def delegate(self, **arguments):
+        base = {"to": "codex.subagent", "goal": "export the report", "e2e": E2E, "wait": True,
+                "wait_seconds": 60}
+        base.update(arguments)
+        return self.bridge().call_tool("delegate", base)
+
+    def make_decision(self, status: str) -> str:
+        path = vault.write_note(self.root, "decision", "Export format", "## Decision\n\nCSV or JSON?",
+                                status=status)
+        return re.match(r"ADR-\d{4,}", path.name).group(0)
+
+    def test_proposed_decision_is_refused_with_a_readable_error_and_no_task_is_created(self):
+        adr = self.make_decision("proposed")
+        result = self.delegate(docs=[adr])
+        self.assertTrue(result["isError"])
+        text = text_of(result)
+        self.assertIn(f"decision {adr} is still open (status proposed): ask the user, then accept it "
+                      "before delegating", text)
+        self.assertNotIn(GATEWAY_HINT, text)
+        self.assertEqual(vault.list_notes(self.root, kind="task"), [])
+        self.assertEqual(self.executor.calls, [])
+
+    def test_superseded_decision_is_refused_and_names_the_replacement_rule(self):
+        adr = self.make_decision("superseded")
+        result = self.delegate(docs=[adr])
+        self.assertTrue(result["isError"])
+        self.assertIn(f"decision {adr} is superseded, not accepted: reference the decision that replaced it",
+                      text_of(result))
+        self.assertEqual(vault.list_notes(self.root, kind="task"), [])
+
+    def test_accepted_decision_is_delegated_and_the_task_is_done(self):
+        adr = self.make_decision("proposed")
+        self.assertTrue(self.delegate(docs=[adr])["isError"])
+        vault.update_note(self.root, adr, status="accepted")
+        self.executor.reply = "exported\nE2E: passed"
+        result = self.delegate(docs=[adr])
+        self.assertFalse(result["isError"], text_of(result))
+        self.assertEqual(result["structuredContent"]["e2e"], {"status": "passed", "detail": ""})
+        self.assertIn(f"get {adr}", self.executor.calls[-1]["prompt"])
+        self.assertEqual(self.vault_status(result["structuredContent"]["taskId"]), "done")
+
+    def test_task_id_in_docs_is_allowed_whatever_its_status(self):
+        path = vault.write_note(self.root, "task", "Earlier export work", "## Goal\n\nEarlier export.",
+                                platform="codex", role="subagent")
+        earlier = re.match(r"T-\d{4,}", path.name).group(0)
+        self.executor.reply = "exported\nE2E: passed"
+        result = self.delegate(docs=[earlier])
+        self.assertFalse(result["isError"], text_of(result))
+        self.assertIn(f"get {earlier}", self.executor.calls[-1]["prompt"])
+
+    def test_delegate_schema_and_server_instructions_state_the_decision_rule(self):
+        tool = next(t for t in mb.TOOLS if t["name"] == "delegate")
+        self.assertIn("Decisions must be accepted; an open (proposed) decision is refused.",
+                      tool["inputSchema"]["properties"]["docs"]["description"])
+        reply = self.bridge().handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        instructions = reply["result"]["instructions"]
+        self.assertTrue(instructions.startswith(
+            "Before delegating, plan the job and ask the user about every open point, one question at a "
+            "time; do not delegate while an important question is open."), instructions)
+        self.assertIn("Delegate coding work with delegate()", instructions)
 
 
 if __name__ == "__main__":

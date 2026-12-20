@@ -104,6 +104,10 @@ statuses are `todo, doing, blocked, done`.
 
 ## Task cards (2 KB)
 
+Before a card is made, the Lead saves the answers from its planning questions as
+accepted decisions (`vault.py new-decision --status accepted`), so the Worker can
+read them. See "Plan and questions (grill-me)" in the auto-orchestrator skill.
+
 `task_card.py` renders each Worker card to at most 2048 UTF-8 bytes. Each Worker
 task gets one card with: the goal, the Markdown files to read first (`--doc`, a
 project-relative path or a vault id such as `ADR-0003`), constraints, acceptance

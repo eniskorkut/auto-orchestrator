@@ -617,10 +617,20 @@ def _defaults(kind: str) -> dict:
     }
 
 
-def _kind_body(kind: str, body: str) -> str:
+def _accepted_decision_body(body: str) -> str:
+    """The body of an accepted decision whose answer has no ``## Decision`` heading yet.
+
+    The answer goes under ``## Decision`` alone, with no ``_pending_`` placeholder sections.
+    """
+    return "## Decision\n\n" + body.strip()
+
+
+def _kind_body(kind: str, body: str, status: str | None = None) -> str:
     if kind == "decision":
         if _DECISION_SECTION.search(body):
             return body
+        if status == "accepted" and body.strip():
+            return _accepted_decision_body(body)
         return (
             "## Context\n\n" + (body or "_TBD_")
             + "\n\n## Options\n\n- _not recorded_"
@@ -832,7 +842,7 @@ def _create_note(root, kind: str, title, body, fields: dict) -> tuple[Path, dict
     ordered = {key: meta[key] for key in order if key in meta}
     ordered.update({key: value for key, value in meta.items() if key not in ordered})
     path = vault / DIR_FOR[kind] / f"{note_id}-{slugify(title_s)}.md"
-    text = render_note(ordered, _kind_body(kind, _body_text(body)))
+    text = render_note(ordered, _kind_body(kind, _body_text(body), ordered.get("status")))
     _write_atomic(path, text)
     _index_apply(vault, upserts=[path])
     return path, ordered
@@ -909,6 +919,11 @@ def update_note(root, note_id, **fields) -> Path:
     meta.update(norm)
     if new_body is not None:
         body = _body_text(new_body)
+        # An update that accepts a waiting decision and gives its answer stores the answer under
+        # ## Decision, the same as a new accepted decision (see _kind_body).
+        if (kind == "decision" and norm.get("status") == "accepted" and body.strip()
+                and not _DECISION_SECTION.search(body)):
+            body = _accepted_decision_body(body)
     meta["updated"] = _utc_now()
     _write_atomic(path, render_note(meta, body))
     _index_apply(vault, upserts=[path])

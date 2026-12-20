@@ -17,6 +17,7 @@ If you are already a subagent, this section does not apply to you: do the task y
 The canonical definition is in `.agents/skills/auto-orchestrator/SKILL.md`, section "Default workflow: two roles".
 
 - **Lead (main session):** reads the project Markdown first (`.vault/` decisions and tasks, plus the relevant docs), explores the code itself, decides small or split, and checks each result and its evidence.
+- Before writing code or delegating, the lead writes a short plan and asks the owner about gray areas, one question at a time with a recommended option, saves the answers as accepted decisions in `.vault/`, and starts no Worker while an important question is open (see "Plan and questions (grill-me)" in the canonical SKILL.md).
 - **Worker (subagent):** does one task only, reads the Markdown files named in its brief first, and starts no agents.
 - Each brief names the related Markdown files, the acceptance criteria, the tests to run, and the E2E test to run for that task.
 - The subagent runs the task's tests and its E2E test itself and reports the result. Its last line is `E2E: passed`, `E2E: failed - <reason>` or `E2E: not run - <reason>`, and each assumption it made is listed on a line starting `Assumption:`.

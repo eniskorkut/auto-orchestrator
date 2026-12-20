@@ -43,8 +43,9 @@ When evidence is missing, the system says `unknown` instead of inventing success
 
 ## Features
 
-- **Two-role workflow.** One Lead plans, explores and checks; Workers each run
-  one task with its tests and one E2E scenario. See below.
+- **Two-role workflow.** One Lead plans, asks you about the gray areas, explores
+  and checks; Workers each run one task with its tests and one E2E scenario. See
+  below.
 - **Native teamwork coordination.** Plans milestones and tasks, then leaves
   spawning to the IDE's own native subagent system.
 - **Grill-Me requirement refinement.** A durable, one-question-at-a-time
@@ -91,6 +92,12 @@ read-only work may use `none: <reason>`. The Worker's last line is `E2E: passed`
 to the same Worker task with the concrete failure; after two retries the user
 decides. Independent Workers run in parallel only when they do not touch the
 same files.
+
+Before any Worker starts, the Lead writes a short plan and asks you about the
+gray areas, one question at a time. Each question has a recommended option, but
+the recommendation is never taken as your answer. Your answers are saved as
+accepted decisions in `.vault/`, so the Workers can read them. No Worker starts
+while an important question is open. A small, clear job needs no questions.
 
 There is no separate reviewer or explorer agent by default. The managed
 `/teamwork` modes and the other agent profiles run only when you ask for them.

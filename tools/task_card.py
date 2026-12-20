@@ -178,12 +178,29 @@ def _raw_list(value, field: str) -> list[str]:
 
 
 def _doc_ref(root: Path, raw: str, *, windows: bool) -> str:
-    """Check one ``docs`` entry; return its vault id, or its project-relative posix path."""
+    """Check one ``docs`` entry; return its vault id, or its project-relative posix path.
+
+    A vault id must name an existing note. A decision (``type: decision``) is accepted as a
+    source of truth only when its status is ``accepted``: a ``proposed`` decision is still open
+    (ask the user first), and any other status (rejected, deprecated, superseded) is refused with
+    a pointer to the replacement. Task notes (``T-....``) are allowed whatever their status.
+    Raises ``TaskCardError`` and writes nothing when the entry is refused.
+    """
     if _VAULT_REF.fullmatch(raw):
         try:
-            vault.get_note(root, raw)
+            note = vault.get_note(root, raw)
         except vault.VaultError:
             raise TaskCardError(f"doc {raw} is not a note in the vault") from None
+        meta = note["meta"]
+        if meta.get("type") == "decision":
+            status = str(meta.get("status") or "unset")
+            if status == "proposed":
+                raise TaskCardError(
+                    f"decision {raw} is still open (status proposed): "
+                    "ask the user, then accept it before delegating")
+            if status != "accepted":
+                raise TaskCardError(
+                    f"decision {raw} is {status}, not accepted: reference the decision that replaced it")
         return raw
     text = raw.replace("\\", "/") if windows else raw
     if raw.startswith(("/", "\\")) or _DRIVE.match(raw) or text.startswith("/"):
@@ -309,12 +326,13 @@ def _keywords(text: str) -> list[str]:
 
 
 def _relevant_decisions(root, title: str, goal: str) -> list[dict]:
-    """Decisions relevant to the task, accepted ones first.
+    """Accepted decisions relevant to the task, best match first. Never proposed ones.
 
     ``vault.search`` ANDs every token, so the full title+goal query rarely hits.
     Each keyword is searched on its own as well and hits are ranked by how many
-    queries matched them. Proposed decisions are used only when no accepted one
-    matches.
+    queries matched them. A decision that is not accepted (proposed, rejected,
+    deprecated, superseded) is an open or replaced point, so it is left out of the
+    card's "do not contradict" list entirely.
     """
     query = _flat(f"{title} {goal}")
     queries = [query] + _keywords(query)
@@ -328,8 +346,7 @@ def _relevant_decisions(root, title: str, goal: str) -> list[dict]:
             rows.setdefault(hit["id"], hit)
     ranked = sorted(rows.values(), key=lambda h: (-score[h["id"]], h["id"]))
     accepted = [h for h in ranked if h["status"] == "accepted"]
-    chosen = accepted or [h for h in ranked if h["status"] == "proposed"]
-    return [_decision_record(vault.get_note(root, h["id"])) for h in chosen[:SEARCH_LIMIT]]
+    return [_decision_record(vault.get_note(root, h["id"])) for h in accepted[:SEARCH_LIMIT]]
 
 
 def _task_note(root, task_id: str) -> dict:
@@ -400,10 +417,9 @@ def _decision_lines(decisions: list[dict], max_decisions, summary_limit: int) ->
         return ["- none recorded"]
     shown = decisions if max_decisions is None else decisions[:max_decisions]
     out = []
-    for d in shown:
-        tag = "" if d["status"] == "accepted" else " (proposed)"
+    for d in shown:  # every decision here is accepted (see _relevant_decisions and build_card)
         title = _cut(d["title"], DECISION_TITLE_MAX_CHARS)
-        out.append(f"- {d['id']} {title}{tag}: {_cut(d['summary'], summary_limit)}")
+        out.append(f"- {d['id']} {title}: {_cut(d['summary'], summary_limit)}")
     hidden = len(decisions) - len(shown)
     if hidden > 0:
         out.append(f"- {ELLIPSIS} {hidden} more: search")
@@ -467,7 +483,11 @@ def _render(view: dict, vault_cmd: str) -> str:
 
 
 def build_card(root, task_id) -> str:
-    """Deterministic compact card for a task, rebuilt from the vault on every call."""
+    """Deterministic compact card for a task, rebuilt from the vault on every call.
+
+    A decision linked to the task is listed only while it is accepted: one that was proposed
+    when the task was created, and is not accepted now, is left out of the card.
+    """
     note = _task_note(root, task_id)
     meta = note["meta"]
     sections = _sections(note["body"])
@@ -477,9 +497,11 @@ def build_card(root, task_id) -> str:
         if not match:
             continue
         try:
-            decisions.append(_decision_record(vault.get_note(root, match.group(0))))
+            record = _decision_record(vault.get_note(root, match.group(0)))
         except vault.VaultError:
             continue
+        if record["status"] == "accepted":
+            decisions.append(record)
     view = _view(
         meta["id"], meta.get("title"), meta.get("platform"), meta.get("role"),
         meta.get("model"), meta.get("effort"),

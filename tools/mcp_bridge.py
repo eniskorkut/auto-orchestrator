@@ -139,7 +139,8 @@ TOOLS: list[dict] = [
                 "docs": {"type": "array", "items": {"type": "string", "maxLength": 500},
                          "maxItems": 50,
                          "description": "Markdown the worker reads first: project-relative .md paths or "
-                                        "vault ids (ADR-0001, T-0001)."},
+                                        "vault ids (ADR-0001, T-0001). Decisions must be accepted; an "
+                                        "open (proposed) decision is refused."},
                 "acceptance": {"type": "array", "items": {"type": "string", "maxLength": 500},
                                "maxItems": 50, "description": "Acceptance criteria, one per item."},
                 "tests": {"type": "array", "items": {"type": "string", "maxLength": 500},
@@ -488,7 +489,9 @@ class Bridge:
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": ("Delegate coding work with delegate(); check it with task_status(). "
+            "instructions": ("Before delegating, plan the job and ask the user about every open point, one "
+                             "question at a time; do not delegate while an important question is open. "
+                             "Delegate coding work with delegate(); check it with task_status(). "
                              "Start the gateway first: python tools/a2a_gateway.py serve --root <root>."),
         }
 

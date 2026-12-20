@@ -152,6 +152,8 @@ dosyasına yazılır ve `--request-file` ile iletilir.
 netleştiren kalıcı bir görüşmedir. Aynı anda yalnızca bir soru sorar; sorunun
 gerekçesini, önerilen seçeneği ve alternatifleri gösterir.
 
+Varsayılan iki rollü iş akışında Yönetici, İşçi başlatmadan önce aynı tür soruları sohbet içinde sorar; bu durumda `/grill-me` motoru çalıştırılmaz. Yönetilen `/teamwork` modunda ise yukarıdaki komutlar kullanılır. Ayrıntı için [KURULUM.md](KURULUM.md) dosyasındaki "Plan ve sorular" bölümüne bakın.
+
 ```text
 /grill-me Kullanıcı giriş sistemi ekle
 /grill-me status

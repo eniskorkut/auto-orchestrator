@@ -64,6 +64,19 @@ Varsayılan iş akışında iki rol vardır:
 
 Her İşçi görevinde şunlar bulunur: ilgili Markdown dosyaları, kabul kriterleri, çalıştırılacak testler ve o göreve özel bir E2E senaryosu; Yönetici senaryoyu adım adım ve somut beklenen sonuçla (örneğin "X'i çalıştır, `108.00 TL` bekle") yazar, Markdown'daki belirsiz bir kuralı devretmeden önce netleştirir (gerekirse kullanıcıya sorar) ve İşçinin her `Assumption:` satırını sonucu kabul etmeden denetler. Yalnızca belge ya da salt okunur işler için `none: <neden>` yazılır. İşçinin cevabının son satırı `E2E: passed`, `E2E: failed - <neden>` veya `E2E: not run - <neden>` olur. Başarısız bir sonuç, somut hatasıyla birlikte aynı İşçi görevine geri gönderilir; en fazla iki kez tekrarlanır, ardından karar kullanıcıya bırakılır. Birbirinden bağımsız İşçiler yalnızca farklı dosyalar üzerinde çalışıyorsa paralel çalışır.
 
+**Plan ve sorular (grill-me):** İşçi başlamadan önce Yönetici kısa bir plan yazar ve belirsiz noktaları kullanıcıya sorar. Sorular tek tek sorulur; her soruda önerilen seçenek ilk sırada ve işaretli olur, ama öneri cevap sayılmaz. Cevaplar `.vault/` içinde kabul edilmiş birer karar olarak kaydedilir; İşçiler bu kararları okur. Kabul edilmemiş bir karar İşçiye verilmek istenirse görev açılmaz. Davranışı, veriyi, güvenliği, maliyeti, kamuya açık arayüzü ya da E2E beklenen sonucunu değiştiren bir soru açıkken hiçbir İşçi başlamaz. Yönetici küçük bir işi kendisi yaparken de aynı kural geçerlidir: belirsiz nokta varsa önce sorar. Açık işlerde soru sorulmaz. Ayrıntı: `.agents/skills/auto-orchestrator/SKILL.md`, "Plan and questions (grill-me)" bölümü.
+
+Örnek:
+
+```text
+Yönetici: Kullanıcı girişinde oturum nasıl tutulsun?
+  1. JWT erişim ve yenileme belirteçleri (önerilen): sunucuda oturum durumu tutulmaz.
+  2. Sunucu tarafı oturum (cookie): oturumu iptal etmek kolaydır, ama sunucuda durum tutulur.
+  3. Harici sağlayıcı (OAuth): kendi şifre tablonuz olmaz, ama sağlayıcıya bağımlı olursunuz.
+Siz: 2
+Yönetici: Karar ADR-0004 olarak kaydedildi (kabul edildi). Plan: oturum modülü ve çerez ayarları, iki İşçi görevi, testler ve E2E senaryosu. Güvenlik açısından önemli bir iş olduğu için onayınızı bekliyorum.
+```
+
 Varsayılan olarak ayrı bir denetçi (reviewer) ya da kaşif (explorer) ajanı yoktur. Yönetilen `/teamwork` modları ve diğer ajan profilleri yalnızca siz açıkça istediğinizde çalışır. Ayrıntılı metin: `.agents/skills/auto-orchestrator/SKILL.md`, "Default workflow: two roles" bölümü.
 
 ## 2. Önce hangi programlar gerekli?

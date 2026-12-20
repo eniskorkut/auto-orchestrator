@@ -215,6 +215,92 @@ class VaultCoreTests(VaultTestCase):
         self.assertTrue(outside.exists())
 
 
+class AcceptedDecisionBodyTests(VaultTestCase):
+    """An accepted decision stores its answer under ## Decision, never with _pending_ placeholders."""
+
+    def decision_body(self, adr: str) -> str:
+        return vault.get_note(self.root, adr)["body"].strip()
+
+    def test_new_accepted_decision_with_a_plain_body_stores_the_answer_under_decision(self):
+        path = vault.write_note(self.root, "decision", "Export format", "CSV with a header row",
+                                status="accepted")
+        self.assertEqual(self.decision_body("ADR-0001"), "## Decision\n\nCSV with a header row")
+        text = path.read_text(encoding="utf-8")
+        self.assertNotIn("_pending_", text)
+        self.assertNotIn("## Context", text)
+
+    def test_new_accepted_decision_cli_stores_the_answer_under_decision(self):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = vault.main(["new-decision", "--root", str(self.root), "--title", "Export format",
+                               "--status", "accepted", "--body", "CSV with a header row"])
+        self.assertEqual(code, 0)
+        body = self.decision_body("ADR-0001")
+        self.assertEqual(body, "## Decision\n\nCSV with a header row")
+        self.assertNotIn("_pending_", body)
+
+    def test_accepted_body_that_already_has_a_decision_heading_is_kept_as_written(self):
+        body = "## Decision\n\nCSV\n\n## Consequences\n\nSmall files only."
+        vault.write_note(self.root, "decision", "Export format", body, status="accepted")
+        self.assertEqual(self.decision_body("ADR-0001"), body)
+
+    def test_proposed_and_empty_accepted_decisions_keep_today_s_templated_body(self):
+        vault.write_note(self.root, "decision", "Open question", "CSV or JSON?")
+        open_body = self.decision_body("ADR-0001")
+        self.assertIn("## Context\n\nCSV or JSON?", open_body)
+        self.assertIn("## Decision\n\n_pending_", open_body)
+        vault.write_note(self.root, "decision", "Empty answer", "", status="accepted")
+        empty_body = self.decision_body("ADR-0002")
+        self.assertIn("## Context\n\n_TBD_", empty_body)
+        self.assertIn("## Decision\n\n_pending_", empty_body)
+
+    def test_supersede_with_status_accepted_stores_the_answer_under_decision(self):
+        vault.write_note(self.root, "decision", "Old way", "## Decision\n\nold", status="accepted")
+        vault.supersede(self.root, "ADR-0001", "New way", "CSV and JSON", status="accepted")
+        self.assertEqual(self.decision_body("ADR-0002"), "## Decision\n\nCSV and JSON")
+
+    def test_promote_with_status_accepted_stores_the_answer_under_decision(self):
+        path = vault.inbox_add(self.root, "Use WAL mode for the index.", agent="codex",
+                               proposed_kind="decision", title="WAL mode")
+        vault.promote(self.root, path.name, kind="decision", status="accepted")
+        self.assertEqual(self.decision_body("ADR-0001"), "## Decision\n\nUse WAL mode for the index.")
+
+    def test_update_with_status_and_body_in_one_call_stores_the_answer(self):
+        vault.write_note(self.root, "decision", "Export target", "Which target?")
+        vault.update_note(self.root, "ADR-0001", status="accepted", body="orders.csv")
+        note = vault.get_note(self.root, "ADR-0001")
+        self.assertEqual(note["meta"]["status"], "accepted")
+        self.assertEqual(note["body"].strip(), "## Decision\n\norders.csv")
+        self.assertNotIn("_pending_", note["body"])
+
+    def test_cli_update_with_status_and_body_in_one_command(self):
+        vault.write_note(self.root, "decision", "Export target", "Which target?")
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = vault.main(["update", "ADR-0001", "--root", str(self.root), "--status", "accepted",
+                               "--body", "orders.csv"])
+        self.assertEqual(code, 0)
+        note = vault.get_note(self.root, "ADR-0001")
+        self.assertEqual(note["meta"]["status"], "accepted")
+        self.assertEqual(note["body"].strip(), "## Decision\n\norders.csv")
+
+    def test_update_of_accepted_decision_body_stays_refused(self):
+        vault.write_note(self.root, "decision", "Stable", "## Decision\n\nKeep", status="accepted")
+        with self.assertRaises(VaultError):
+            vault.update_note(self.root, "ADR-0001", status="accepted", body="changed")
+
+    def test_ledger_synced_decision_keeps_its_own_decision_section(self):
+        with ProjectMemory(self.root) as memory:
+            memory.add_decision(topic="Storage engine", decision="Use SQLite",
+                                rationale="Simple and local")
+        vault.sync_from_ledger(self.root)
+        body = self.decision_body("ADR-0001")
+        self.assertEqual(body.count("## Decision"), 1)
+        self.assertIn("## Context\n\nSimple and local\n\n## Options", body)
+        self.assertIn("## Decision\n\nUse SQLite\n\n## Consequences", body)
+        self.assertNotIn("_pending_", body)
+
+
 class InboxTests(VaultTestCase):
     def test_add_list_promote_moves_original_to_processed(self):
         path = vault.inbox_add(self.root, "Use WAL mode for the index.\n", agent="codex",

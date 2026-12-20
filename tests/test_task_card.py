@@ -112,12 +112,25 @@ class DecisionSelectionTests(TaskCardTestCase):
         self.assertNotIn("(proposed)", result["card"])
         self.assertIn("Use JWT tokens.", result["card"])
 
-    def test_proposed_used_only_when_no_accepted_match(self):
+    def test_proposed_is_never_listed_as_relevant_even_without_an_accepted_match(self):
         add_decision(self.root, "Postgres storage", "## Decision\n\nUse Postgres.",
                      status="proposed")
         result = self.new_task(title="Storage layer", goal="postgres migration")
-        self.assertEqual([d["status"] for d in result["decisions"]], ["proposed"])
-        self.assertIn("(proposed)", result["card"])
+        self.assertEqual(result["decisions"], [])
+        self.assertIn("## Relevant decisions (do not contradict)\n- none recorded\n", result["card"])
+        self.assertNotIn("Postgres", result["card"])
+        self.assertNotIn("(proposed)", result["card"])
+
+    def test_accepted_decision_is_left_out_of_the_card_once_it_is_no_longer_accepted(self):
+        adr = add_decision(self.root, "Use JWT for auth", "## Decision\n\nUse JWT tokens.")
+        result = self.new_task(title="JWT auth", goal="tokens")
+        self.assertIn("Use JWT tokens.", result["card"])
+        vault.update_note(self.root, adr, status="superseded")  # accepted -> superseded, as supersede() does
+        card = tc.build_card(self.root, result["task_id"])
+        self.assertNotIn("Use JWT tokens.", card)
+        self.assertNotIn(adr, card)
+        self.assertIn("## Relevant decisions (do not contradict)\n- none recorded\n", card)
+        self.assertIn(f"[[{adr.lower()}", self.task_meta(result["task_id"])["decisions"][0].lower())  # link kept
 
     def test_decision_wikilinks_stored_on_task(self):
         add_decision(self.root, "Use JWT for auth", "## Decision\n\nUse JWT.")

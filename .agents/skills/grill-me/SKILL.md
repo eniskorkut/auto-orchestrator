@@ -1,15 +1,39 @@
 ---
 name: grill-me
-description: Interview the user one question at a time before a risky or underspecified Teamwork task. Use when requirements are ambiguous, authentication/data/security/API decisions are open, or the user asks for grill-me.
+description: Interview the user one question at a time before a risky, underspecified or ambiguous job. Use for the Lead's default planning step (before delegating any job with gray areas), for managed Teamwork (/teamwork) when requirements are ambiguous or authentication/data/security/API decisions are open, or when the user asks for grill-me.
 ---
 
 # Grill-Me with persistent project memory
 
-Use the local `tools/universal_teamwork.py` command. This skill is portable
-across OpenCode, Codex, Cursor and Antigravity; the same project memory is used
-when the IDE changes.
+## Default use: Lead planning
 
-## Rules
+In the default two-role workflow the Lead runs a plain interview in chat before
+it delegates any job with gray areas. No engine command is needed.
+
+1. Read `.vault/` and the relevant docs, and explore the code.
+2. Write a short plan: the goal, what is out of scope, the tasks with their
+   files, and the acceptance criteria and E2E scenario of each task.
+3. List the gray areas. Ask the user one question at a time, with 2-4 options.
+   Put the recommended option first, marked as recommended. A recommendation is
+   never the answer. Wait for each answer.
+4. Save each confirmed answer as one accepted vault decision:
+   `python tools/vault.py new-decision --title "..." --status accepted --body "..."`.
+   A question that must wait is saved with `--status proposed` and accepted later
+   with `python tools/vault.py update <id> --status accepted --body "<the answer>"` (the answer goes in the body).
+5. Start no Worker while an important question is open.
+
+The full rule, including what counts as important and when the Lead asks for
+approval, is in `.agents/skills/auto-orchestrator/SKILL.md`, section "Plan and
+questions (grill-me)".
+
+## Managed Teamwork engine (`/teamwork` only)
+
+The rules below apply only to managed Teamwork (`/teamwork`) and to the engine
+subcommands. Use the local `tools/universal_teamwork.py` command. This skill is
+portable across OpenCode, Codex, Cursor and Antigravity; the same project memory
+is used when the IDE changes.
+
+### Rules
 
 1. Read project context first:
    `python3.11 tools/universal_teamwork.py --root . --platform <platform> context`

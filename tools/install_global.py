@@ -31,6 +31,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BEGIN = '<!-- auto-orchestrator:begin -->'
 END = '<!-- auto-orchestrator:end -->'
 GUIDANCE = """<!-- auto-orchestrator:begin -->
+**Ask first.** Before you write code or start a Worker, read the code and docs and check whether the request leaves an important point open: two reasonable readings that would give a different behaviour, data format, security, cost or public interface. If it does, do not choose yourself and do not build several variants. Show a short plan, ask the user ONE question with 2-4 options, the recommended one first, and stop until they answer; then ask the next one. This also holds for small jobs, for work you do yourself and for non-interactive runs (return the question and stop). Save each answer as an accepted decision in `.vault/`. If nothing important is open, do not ask.
+
 For non-trivial coding tasks consult the installed auto-orchestrator skill and use its two-role workflow: the Lead (orchestrator) reads the project Markdown, explores and splits the job; each Worker (subagent) does ONE task with its related Markdown files, acceptance criteria, tests and one E2E scenario, and ends with `E2E: passed`, `E2E: failed - <reason>` or `E2E: not run - <reason>`. No separate reviewer or explorer agents by default. Run Workers in parallel only on disjoint files (max three). Protect shared files and verify integrated results. Trivial tasks use one agent. Never invent model execution, tests, or human time savings.
 <!-- auto-orchestrator:end -->"""
 MANIFEST = 'auto-orchestrator-global-manifest.json'

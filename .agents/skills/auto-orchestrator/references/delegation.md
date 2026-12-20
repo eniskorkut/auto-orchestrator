@@ -23,7 +23,9 @@ The Worker's output is changed files, test results, the E2E result and open
 points, ending with the line `E2E: passed`, `E2E: failed - <reason>` or
 `E2E: not run - <reason>`.
 
-**Planning**: The Lead decides small (one Worker) or split. Draw dependencies;
+**Planning**: Before any delegation the Lead plans and asks the user about gray
+areas (see `SKILL.md`, "Plan and questions (grill-me)"). Then it decides small
+(one Worker) or split. Draw dependencies;
 run Workers in parallel only when their files and shared contracts are disjoint.
 
 **Integration**: The Lead owns merges, conflicts and the user-facing answer. A

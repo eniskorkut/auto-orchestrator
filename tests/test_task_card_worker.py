@@ -131,6 +131,75 @@ class DocReferenceTests(WorkerCardTestCase):
         self.assertEqual(lines, ["- a.md", f"- {tc.vault_command(self.root)} get {adr}"])
 
 
+class DecisionStatusTests(WorkerCardTestCase):
+    """A decision is a source of truth for a Worker only when it is accepted."""
+
+    def add_decision_with_status(self, title, status):
+        path = vault.write_note(self.root, "decision", title, f"## Decision\n\n{title}.", status=status)
+        return re.match(r"ADR-\d{4,}", path.name).group(0)
+
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tc.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_proposed_decision_is_refused_and_no_task_file_is_written(self):
+        adr = self.add_decision_with_status("Export format", "proposed")
+        with self.assertRaises(tc.TaskCardError) as ctx:
+            self.new_task(docs=[adr])
+        self.assertEqual(
+            str(ctx.exception),
+            f"decision {adr} is still open (status proposed): ask the user, then accept it before delegating")
+        self.assertEqual(self.task_count(), 0)
+        self.assertEqual(list((self.root / ".vault" / "tasks").glob("T-*.md")), [])
+
+    def test_accepted_decision_is_allowed_after_update_note(self):
+        adr = self.add_decision_with_status("Export format", "proposed")
+        with self.assertRaisesRegex(tc.TaskCardError, "is still open"):
+            self.new_task(docs=[adr])
+        vault.update_note(self.root, adr, status="accepted")
+        result = self.new_task(docs=[adr])
+        self.assertEqual(self.task_count(), 1)
+        self.assertIn(f"## Docs\n\n- {adr}", vault.get_note(self.root, result["task_id"])["body"])
+        self.assertIn(f"get {adr}", result["card"])
+
+    def test_rejected_deprecated_and_superseded_decisions_are_refused_with_the_status(self):
+        for status in ("rejected", "deprecated", "superseded"):
+            with self.subTest(status=status):
+                adr = self.add_decision_with_status(f"Old {status}", status)
+                with self.assertRaises(tc.TaskCardError) as ctx:
+                    self.new_task(docs=[adr])
+                self.assertEqual(
+                    str(ctx.exception),
+                    f"decision {adr} is {status}, not accepted: reference the decision that replaced it")
+        self.assertEqual(self.task_count(), 0)
+
+    def test_task_note_is_allowed_whatever_its_status(self):
+        earlier = self.new_task(title="Earlier login work")["task_id"]
+        for status in ("todo", "doing", "blocked", "done"):
+            with self.subTest(status=status):
+                vault.update_note(self.root, earlier, status=status)
+                result = self.new_task(title=f"Follow-up {status}", docs=[earlier])
+                self.assertIn(f"get {earlier}", result["card"])
+
+    def test_doc_ref_checks_the_decision_status_directly(self):
+        adr = self.add_decision_with_status("Use SQLite", "proposed")
+        with self.assertRaisesRegex(tc.TaskCardError, "is still open"):
+            tc._doc_ref(self.root, adr, windows=False)
+        vault.update_note(self.root, adr, status="accepted")
+        self.assertEqual(tc._doc_ref(self.root, adr, windows=False), adr)
+
+    def test_cli_refuses_a_proposed_decision_with_exit_2(self):
+        adr = self.add_decision_with_status("Export format", "proposed")
+        code, _, err = self.run_cli(["--root", str(self.root), "new", "--title", "CLI", "--goal", "g",
+                                     "--platform", "opencode", "--no-model", "--doc", adr,
+                                     "--e2e", "none: check"])
+        self.assertEqual(code, 2)
+        self.assertIn("is still open (status proposed)", err)
+        self.assertEqual(self.task_count(), 0)
+
+
 class WorkerCardTests(WorkerCardTestCase):
     def test_round_trip_through_build_card_matches_the_created_card(self):
         self.write_doc("docs/notes.md")

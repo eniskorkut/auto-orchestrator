@@ -17,6 +17,7 @@ The default workflow has exactly two roles. No separate explorer, reviewer or te
 - **Lead** (Turkish: *Yönetici*; registry role `orchestrator`) is the main session. The Lead:
   - reads the project Markdown first: the vault `.vault/` (decisions, tasks) and the docs relevant to the request;
   - does the exploration and research itself;
+  - plans the job and asks the user about the gray areas, one question at a time, before any Worker starts (see "Plan and questions (grill-me)");
   - decides whether the job is small (one worker) or must be split, and splits it when the parts are independent;
   - gives each worker ONE task with: the related Markdown files, acceptance criteria, the tests to run, and one E2E scenario specific to that task (`none: <reason>` only for docs or read-only tasks);
   - checks the returned result and its evidence itself and makes the final decision;
@@ -30,14 +31,30 @@ The default workflow has exactly two roles. No separate explorer, reviewer or te
 
 The Lead writes each E2E scenario as exact steps plus a concrete expected result (for example, "run X, expect `108.00 TL`"), never "compare with the document", clarifies any ambiguous rule in the Markdown first (asking the user if needed), and checks every `Assumption:` line before accepting a result.
 
+### Plan and questions (grill-me)
+
+This step is part of the default workflow. It runs before any code is written, any task card is created and any Worker starts. It also applies to a small job that the Lead does itself. The questions are asked in chat. The engine commands of `grill-me` are for managed Teamwork (`/teamwork`) only.
+
+1. **Plan.** After reading the Markdown and the code, the Lead writes a short plan: the goal, what is out of scope, the tasks with their files, and the acceptance criteria and E2E scenario of each task.
+2. **Gray areas.** The Lead lists the gray areas: points where two reasonable readings would give a different result, and which the request, the code, the docs and the accepted decisions do not answer. It never asks what it can find out itself.
+3. **One question at a time.** The Lead asks the user one question at a time, in the user's language, in dependency order: a question that depends on another one comes after it. Each question gives 2-4 options. The recommended option comes first, marked as recommended, with a short reason. A recommendation is never treated as the answer. Use the IDE's own question tool if there is one; otherwise ask in plain text. After each question the Lead stops and waits.
+4. **Important questions block work.** No code is written and no Worker starts while an important question is open. The Lead does not build several variants to avoid the question. A question is important when its answer changes behaviour, data, security, cost, a public interface or the E2E expected result. If the user says "you decide", the Lead takes the recommended option and records that the user left the choice to it. A small detail with a conventional default is not asked; the Lead names the default in the plan.
+5. **Answers become accepted decisions.** Each answer is saved as one accepted decision, so Workers can read it:
+   `python tools/vault.py new-decision --title "..." --status accepted --body "..."`
+   A question that must wait is saved with `--status proposed` and accepted later with `python tools/vault.py update <id> --status accepted --body "<the answer>"` (the answer goes in the body). If an answer changes a decision that is already accepted, use `python tools/vault.py supersede <old-id> --title "..." --body "..." --set status=accepted`. The Lead passes only accepted decision ids in the task's `docs`; `task_card.py` and `delegate` refuse any other decision.
+6. **Approval.** The Lead shows the final plan and gets the user's go-ahead when it asked any question, when the job is split into two or more tasks, or when it is risky (data loss, security, migration, public interface). A clear, small job needs no question and no approval: the Lead states the plan in one or two lines and starts.
+7. **No answer, no guess.** If the user cannot answer (for example, in a non-interactive run), the Lead does not guess. It returns the open question and stops.
+8. **Only the Lead asks.** A Worker never interviews the user. It stops as blocked, or lists an `Assumption:` line. A new gray area that a Worker finds goes back to the Lead, which asks the user.
+
 Flow:
 
 1. The Lead reads `.vault/` and the relevant docs, and explores the code itself.
-2. The Lead decides small or split. Workers run in parallel only when they do not touch the same files or shared contracts.
-3. The Lead creates each task with the brief fields (`task_card.py new --doc ... --accept ... --test ... --e2e ...`, or the MCP `delegate` inputs `docs`, `acceptance`, `tests`, `e2e`) and hands the card to the Worker.
-4. The Worker does the task. The Lead checks the result and the E2E status.
-5. On a failed result, the Lead sends the same Worker task back with the concrete failure. At most two retries, then the Lead asks the user.
-6. A task is `done` only when its E2E status is `passed` or `not_required`; otherwise it is `blocked`.
+2. The Lead plans and asks, as set out in "Plan and questions (grill-me)" above. No Worker starts while an important question is open.
+3. The Lead decides small or split. Workers run in parallel only when they do not touch the same files or shared contracts.
+4. The Lead creates each task with the brief fields (`task_card.py new --doc ... --accept ... --test ... --e2e ...`, or the MCP `delegate` inputs `docs`, `acceptance`, `tests`, `e2e`) and hands the card to the Worker.
+5. The Worker does the task. The Lead checks the result and the E2E status.
+6. On a failed result, the Lead sends the same Worker task back with the concrete failure. At most two retries, then the Lead asks the user.
+7. A task is `done` only when its E2E status is `passed` or `not_required`; otherwise it is `blocked`.
 
 Managed teamwork roles (planner, implementer, tester, reviewer, explorer and the other profiles, and the `/teamwork` modes) are opt-in. Use them only when the user explicitly asks for them or for that mode. See V7.7 below.
 
@@ -54,6 +71,7 @@ Managed teamwork roles (planner, implementer, tester, reviewer, explorer and the
 9. Retry only on an actionable new signal: resend the same Worker task with the concrete failure. Limit retries to two, then ask the user. Respect user permissions, stop requests and quotas.
 10. **Re-plan at every milestone.** At each milestone boundary (task finished, gate passed, or a Worker returns), re-split the *remaining* work into Worker tasks and re-check dependency edges.
 11. Report the task result first. Add **one short performance line only** if `perf.py report` returns a valid result; never claim measured user time savings without a matched baseline benchmark.
+12. **Plan and ask first.** Before any Worker starts, the Lead writes the plan and asks the user about the important gray areas, one question at a time, then saves the answers as accepted decisions (see "Plan and questions (grill-me)").
 
 ## Platform dispatch
 

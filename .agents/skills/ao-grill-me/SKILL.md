@@ -10,6 +10,11 @@ authoritative. This skill is **not** an interview UI and **not** a replacement
 for `/grill-me`. It only imports answers the user has already confirmed in the
 native interview into the same project memory.
 
+In the default two-role workflow the Lead uses the native `/grill-me` for its
+questions, then saves each confirmed answer as an accepted vault decision
+(`python tools/vault.py new-decision --status accepted`), so Workers can read it.
+See `auto-orchestrator/SKILL.md`, "Plan and questions (grill-me)".
+
 ## What is imported
 
 The native export must be a JSON object with exactly the explicit user
