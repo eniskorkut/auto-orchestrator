@@ -106,9 +106,9 @@ Limits, stated plainly:
   Codex is read-only. `full` uses the user's own Codex settings. Without `npx` the CLI transport applies
   the same read-only and workspace-write limits, but asks nothing: a blocked action simply fails for
   Codex. In workspace-write Codex cannot write to `.git`, so it cannot commit. Files inside the project,
-  such as `.vault/` notes, are not protected from it. On native Windows there is an unconfirmed report that
-  writes outside the project may still work ([openai/codex#34958](https://github.com/openai/codex/issues/34958)),
-  so test the sandbox there before relying on it. Other CLIs do not enforce the mode; a non-default
+  such as `.vault/` notes, are not protected from it. This limit is not
+  yet tested on native Windows. An older Codex version was reported to block writes inside the project
+  there as well ([openai/codex#34958](https://github.com/openai/codex/issues/34958), closed); test it with [WINDOWS.md](WINDOWS.md), section 5. Other CLIs do not enforce the mode; a non-default
   mode adds a warning. If the adapter ends a turn as cancelled after a denial, with no cancel requested,
   the task fails with `agent was denied permission for: ...`; it is not reported as cancelled.
 - A denied request is listed in the result as `permission_denials`. If the agent then produces no

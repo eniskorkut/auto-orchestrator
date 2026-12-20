@@ -260,7 +260,7 @@ Bunun sınırlarını açıkça bilin:
 - Bu bir sandbox değildir; izin isteklerine verilen cevabı denetler ve insan onayı ekler. İzin sormayan ajanlar bundan etkilenmez; Codex ise kendi sandbox'ı ile ayrıca sınırlanır (aşağıdaki Codex maddelerine bakın). OpenCode'un varsayılan yalıtılmış ayarı `edit`, `bash` ve `external_directory` için "ask" yazar, böylece düzenlemeler ve komutlar bu geçitten geçer. Yalıtma kapalıysa kullanıcının kendi OpenCode ayarı geçerli olur.
 - ACP `fs/write_text_file` ile proje dışına yazma onaydan sonra da reddedilir.
 - Codex, `npx` kuruluysa varsayılan `auto` taşıma ile ACP üzerinden çalışır. `npx -y`, `@agentclientprotocol/codex-acp` adaptörünü ilk kullanımda npm'den indirir. Adaptör `edit` için `workspace-write`, `read` için `read-only` modunda başlar ve session/new sonrası bu modu bildirmelidir; bildirmezse görev prompt gönderilmeden başarısız olur. `edit` modunda Codex proje klasörüne ve özel bir geçici klasöre serbestçe yazar; proje dışındaki yazmalar ve ağ erişimi onay ekranına düşer. `read` modunda Codex salt okunurdur. `full` modunda Codex'in kendi ayarları geçerlidir. `npx` yoksa CLI üzerinden aynı okuma ve yazma sınırları uygulanır, ama soru sorulmaz; engellenen bir işlem Codex için doğrudan başarısız olur. Diğer CLI'lerde mod uygulanmaz; varsayılan dışında bir mod verilirse uyarı eklenir.
-- `workspace-write` modunda Codex `.git` dizinine yazamaz, yani commit yapamaz. Ancak proje içindeki dosyalar, örneğin `.vault/` notları, bu sınırdan korunmaz. Yerel Windows'ta dışarı yazmanın hâlâ çalışabileceğine dair doğrulanmamış bir bildirim var ([openai/codex#34958](https://github.com/openai/codex/issues/34958)); orada sandbox'ı test etmeden buna güvenmeyin.
+- `workspace-write` modunda Codex `.git` dizinine yazamaz, yani commit yapamaz. Ancak proje içindeki dosyalar, örneğin `.vault/` notları, bu sınırdan korunmaz. Bu sınır Windows'ta henüz denenmedi. Eski bir Codex sürümünde `workspace-write` modunun Windows'ta proje içine de yazamadığı bildirilmişti ([openai/codex#34958](https://github.com/openai/codex/issues/34958), kapalı). Kendi makinenizde [WINDOWS.md](WINDOWS.md) Bölüm 5 ile deneyin.
 - Adaptör bir izin reddinden sonra, kimse iptal etmediği hâlde turu `cancelled` ile bitirirse görev iptal sayılmaz; `agent was denied permission for: ...` hatasıyla başarısız olur.
 - Reddedilen izinler sonuçta `permission_denials` olarak listelenir. Ajan hiç metin üretmediyse görev "başarısız" olur ve hata mesajı reddedilen izni söyler; metin ürettiyse görev tamamlanır ve uyarı durum mesajında görünür.
 - Geçit belirteci (token) aynı işletim sistemi kullanıcısıyla çalışan herhangi bir süreç tarafından okunabilir; bu süreç yönetim uçlarını da çağırabilir. Belirteç yalnızca başka kullanıcıları ve uzak makineleri engeller.
@@ -320,6 +320,8 @@ Bunları kurulumdan önce kendiniz kontrol edin:
 ---
 
 ## 10. Windows test listesi
+
+Adım adım komutlar, beklenen sonuçlar ve Codex sınırı testi: [WINDOWS.md](WINDOWS.md).
 
 Windows makinede kurulumu denerken bu kutuları işaretleyin:
 

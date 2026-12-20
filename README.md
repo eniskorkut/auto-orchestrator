@@ -20,7 +20,7 @@
 - Windows: double-click `setup.cmd`, or run `powershell -ExecutionPolicy Bypass -File setup.ps1`.
 - macOS / Linux: `./setup.sh`.
 
-The wizard checks Python 3.11+, git and your IDE CLIs, installs into a project, and asks before every change. `--dry-run` only prints the plan. Full guide: [docs/KURULUM.md](docs/KURULUM.md) (Turkish) and [docs/SETUP.md](docs/SETUP.md) (English).
+The wizard checks Python 3.11+, git and your IDE CLIs, installs into a project, and asks before every change. `--dry-run` only prints the plan. Full guide: [docs/KURULUM.md](docs/KURULUM.md) (Turkish) and [docs/SETUP.md](docs/SETUP.md) (English). Windows step-by-step test: [docs/WINDOWS.md](docs/WINDOWS.md) (Turkish).
 
 ## What it is
 
