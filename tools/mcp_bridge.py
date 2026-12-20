@@ -45,7 +45,7 @@ if __package__ in (None, ""):  # run as a script: make the repo root importable
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import a2a_protocol as proto  # noqa: E402
-from tools import model_registry, vault  # noqa: E402
+from tools import model_registry, task_card, vault  # noqa: E402
 
 SERVER_NAME = "auto-orchestrator"
 SERVER_VERSION = "0.1.0"
@@ -56,6 +56,12 @@ SCRIPT_PATH = Path(__file__).resolve()
 PLATFORMS = ("codex", "opencode", "antigravity", "cursor", "claude")
 TEXT_LIMIT = 4000
 GOAL_LIMIT = 4000
+E2E_LIMIT = 600
+SUBAGENT_ROLE = "subagent"
+SUBAGENT_SUFFIX = "." + SUBAGENT_ROLE  # delegate(to=...) ending: the worker needs an E2E scenario
+E2E_REQUIRED_TEXT = ("e2e is required when delegating to a subagent: describe the end-to-end scenario the "
+                     "worker runs as a user would, with the exact steps and the expected result, or pass e2e "
+                     "as 'none: <reason>' if no E2E is needed")
 DEFAULT_WAIT_SECONDS = 120
 MAX_WAIT_SECONDS = 600
 POLL_START = 0.5
@@ -116,9 +122,11 @@ TOOLS: list[dict] = [
     },
     {
         "name": "delegate",
-        "description": ("Send a coding task to a verified agent through the local A2A gateway. Keep "
-                        "goal short; put context in the vault task card. wait=true polls until the task "
-                        "finishes; a pending human approval does not end the wait."),
+        "description": ("Hand one task to a verified agent through the local A2A gateway. Pick the related "
+                        "Markdown files (docs), the tests and the acceptance criteria. For .subagent, e2e is "
+                        "required: the exact steps the worker runs as a user, and the expected result (or "
+                        "e2e 'none: <reason>'). Keep goal short. wait=true polls until the task finishes; a "
+                        "pending human approval does not end the wait."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -128,6 +136,18 @@ TOOLS: list[dict] = [
                          "description": "Short task goal."},
                 "files": {"type": "array", "items": {"type": "string", "maxLength": 500},
                           "maxItems": 50, "description": "Project-relative file paths."},
+                "docs": {"type": "array", "items": {"type": "string", "maxLength": 500},
+                         "maxItems": 50,
+                         "description": "Markdown the worker reads first: project-relative .md paths or "
+                                        "vault ids (ADR-0001, T-0001)."},
+                "acceptance": {"type": "array", "items": {"type": "string", "maxLength": 500},
+                               "maxItems": 50, "description": "Acceptance criteria, one per item."},
+                "tests": {"type": "array", "items": {"type": "string", "maxLength": 500},
+                          "maxItems": 50, "description": "Tests the worker writes and runs, one per item."},
+                "e2e": {"type": "string", "maxLength": E2E_LIMIT,
+                        "description": "End-to-end scenario the worker runs as a user would: the exact steps "
+                                       "AND the expected result. Required when to ends with .subagent; "
+                                       "'none: <reason>' if no E2E is needed."},
                 "wait": {"type": "boolean", "default": False},
                 "wait_seconds": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECONDS,
                                  "default": DEFAULT_WAIT_SECONDS},
@@ -338,15 +358,62 @@ def _approval_note(task: dict) -> str:
             "an agent cannot approve its own request.")
 
 
+def _is_subagent(task: dict) -> bool:
+    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    return meta.get("role") == SUBAGENT_ROLE
+
+
+def _e2e_of(task: dict) -> dict | None:
+    """E2E status of a subagent task: the gateway's ``metadata.e2e`` once the run has reported it.
+
+    A subagent task that ended without a verdict (a failed or cancelled run) is ``not_run``.
+    None for other roles and while the task is still running.
+    """
+    if not _is_subagent(task):
+        return None
+    verdict = task["metadata"].get("e2e")
+    if isinstance(verdict, dict) and verdict.get("status"):
+        return {"status": str(verdict["status"]), "detail": str(verdict.get("detail") or "")}
+    if proto.is_terminal(_state(task)):
+        return {"status": "not_run", "detail": "the task ended before the E2E check"}
+    return None
+
+
+def _e2e_line(task: dict, e2e: dict | None) -> str | None:
+    if e2e is not None:
+        detail = f" - {e2e['detail']}" if e2e["detail"] else ""
+        return f"E2E: {e2e['status']}{detail}"
+    if _is_subagent(task):
+        return "E2E: pending (the worker reports it when the task finishes)"
+    return None
+
+
 def _task_summary(task: dict) -> tuple[str, bool]:
     if _state(task) == proto.TASK_STATE_INPUT_REQUIRED:
         body, truncated = _truncate(_approval_note(task))
     else:
         body, truncated = _truncate(_artifact_text(task) or _status_text(task))
     head = f"task {task.get('id')} {_state(task)}"
+    e2e_line = _e2e_line(task, _e2e_of(task))
+    if e2e_line:
+        head += f"\n{e2e_line}"
     if truncated:
         head += "\ntruncated: true"
     return (f"{head}\n{body}" if body else head), truncated
+
+
+def _e2e_arg(args: dict, to: str) -> str | None:
+    """The ``e2e`` input: required for subagents; a bare ``none`` (no reason) is refused."""
+    e2e = (_opt_str(args, "e2e", max_len=E2E_LIMIT) or "").strip() or None
+    if e2e is None:
+        if to.endswith(SUBAGENT_SUFFIX):
+            raise BridgeError(E2E_REQUIRED_TEXT)
+        return None
+    try:
+        task_card.e2e_reason(e2e)
+    except task_card.TaskCardError as exc:
+        raise BridgeError(str(exc)) from None
+    return e2e
 
 
 def _tail(text: str, limit: int = 300) -> str:
@@ -512,11 +579,18 @@ class Bridge:
         to = _req_str(args, "to", max_len=65, pattern=AGENT_ID_RE)
         goal = _req_str(args, "goal", max_len=GOAL_LIMIT)
         files = _opt_str_list(args, "files", max_items=50, max_len=500)
+        docs = _opt_str_list(args, "docs", max_items=50, max_len=500)
+        acceptance = _opt_str_list(args, "acceptance", max_items=50, max_len=500)
+        tests = _opt_str_list(args, "tests", max_items=50, max_len=500)
+        e2e = _e2e_arg(args, to)
         wait = _opt_bool(args, "wait", default=False)
         wait_seconds = _opt_int(args, "wait_seconds", default=DEFAULT_WAIT_SECONDS, lo=1, hi=MAX_WAIT_SECONDS)
         model = _opt_str(args, "model", max_len=100)
         effort = _opt_str(args, "effort", max_len=40)
-        metadata: dict[str, Any] = {"files": files, "ao_depth": self._depth(), "from": self._caller()}
+        metadata: dict[str, Any] = {"files": files, "docs": docs, "acceptance": acceptance, "tests": tests,
+                                    "ao_depth": self._depth(), "from": self._caller()}
+        if e2e is not None:
+            metadata["e2e"] = e2e
         if model:
             metadata["model"] = model
         if effort:
@@ -534,7 +608,7 @@ class Bridge:
         if wait and not finished:
             text += f"\nnot finished after {int(round(elapsed))}s; poll with task_status"
         return text, {"taskId": task.get("id"), "state": state, "truncated": truncated,
-                      "finished": finished}
+                      "finished": finished, "e2e": _e2e_of(task)}
 
     def _wait_for(self, client: proto.A2AClient, to: str, task_id: str,
                   wait_seconds: int) -> tuple[dict, float]:
@@ -558,7 +632,8 @@ class Bridge:
         client = self._client()
         task = self._gw(lambda: client.get_task(to, task_id))
         text, truncated = _task_summary(task)
-        return text, {"taskId": task.get("id"), "state": _state(task), "truncated": truncated}
+        return text, {"taskId": task.get("id"), "state": _state(task), "truncated": truncated,
+                      "e2e": _e2e_of(task)}
 
     def _cancel_task(self, args: dict) -> tuple[str, dict]:
         to = _req_str(args, "to", max_len=65, pattern=AGENT_ID_RE)

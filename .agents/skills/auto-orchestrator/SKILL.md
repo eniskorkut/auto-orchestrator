@@ -1,28 +1,63 @@
 ---
 name: auto-orchestrator
-description: Automatically coordinate native subagents for non-trivial coding tasks; analyze dependencies, execute independent work in parallel when safe, verify integrations, and report measured wall time and qualified parallelism benefit.
+description: Two-role coordination for non-trivial coding tasks. The Lead (orchestrator) reads the project Markdown, explores, splits the job and checks results; Workers (subagents) each do one task, run its tests and E2E scenario, and report evidence. Reports measured wall time and qualified parallelism benefit only.
 license: MIT
 ---
 
 # Auto-Orchestrator
 
-Read this skill whenever a coding task is non-trivial, spans components, needs investigation + verification, or benefits from independent research/review. Do not force delegation for simple single-file tasks. Honor user instructions and higher-priority system rules.
+Read this skill whenever a coding task is non-trivial, spans components, needs investigation + verification, or can be split into independent worker tasks. Do not force delegation for simple single-file tasks. Honor user instructions and higher-priority system rules.
+
+## Default workflow: two roles (canonical)
+
+This section is the only definition of the default workflow. Other files point here.
+
+The default workflow has exactly two roles. No separate explorer, reviewer or tester agent is started by default.
+
+- **Lead** (Turkish: *Yönetici*; registry role `orchestrator`) is the main session. The Lead:
+  - reads the project Markdown first: the vault `.vault/` (decisions, tasks) and the docs relevant to the request;
+  - does the exploration and research itself;
+  - decides whether the job is small (one worker) or must be split, and splits it when the parts are independent;
+  - gives each worker ONE task with: the related Markdown files, acceptance criteria, the tests to run, and one E2E scenario specific to that task (`none: <reason>` only for docs or read-only tasks);
+  - checks the returned result and its evidence itself and makes the final decision;
+  - does not write the code of a delegated task.
+- **Worker** (Turkish: *İşçi*; registry role `subagent`) does exactly one task. The Worker:
+  - reads the given Markdown files first;
+  - does only that task, writes and runs its tests, and runs the E2E scenario it was given;
+  - reports evidence: changed files, test results, E2E result;
+  - starts no agents; if blocked, stops and says why;
+  - ends its reply with one line: `E2E: passed`, `E2E: failed - <reason>` or `E2E: not run - <reason>`, and lists each assumption on its own line starting `Assumption:`.
+
+The Lead writes each E2E scenario as exact steps plus a concrete expected result (for example, "run X, expect `108.00 TL`"), never "compare with the document", clarifies any ambiguous rule in the Markdown first (asking the user if needed), and checks every `Assumption:` line before accepting a result.
+
+Flow:
+
+1. The Lead reads `.vault/` and the relevant docs, and explores the code itself.
+2. The Lead decides small or split. Workers run in parallel only when they do not touch the same files or shared contracts.
+3. The Lead creates each task with the brief fields (`task_card.py new --doc ... --accept ... --test ... --e2e ...`, or the MCP `delegate` inputs `docs`, `acceptance`, `tests`, `e2e`) and hands the card to the Worker.
+4. The Worker does the task. The Lead checks the result and the E2E status.
+5. On a failed result, the Lead sends the same Worker task back with the concrete failure. At most two retries, then the Lead asks the user.
+6. A task is `done` only when its E2E status is `passed` or `not_required`; otherwise it is `blocked`.
+
+Managed teamwork roles (planner, implementer, tester, reviewer, explorer and the other profiles, and the `/teamwork` modes) are opt-in. Use them only when the user explicitly asks for them or for that mode. See V7.7 below.
 
 ## Decision policy
 
-1. Classify as **trivial** (isolated local edit, little uncertainty), **moderate** (separate exploration/review useful), or **complex** (2+ independent subtasks). Use single-agent for trivial.
-2. Identify scope and dependency edges. Prefer parallel read-only research and review before parallel writers. Never treat 'different files' as sufficient if API/schema contracts overlap.
-3. Concurrency follows the work: split into as many independent parts as the task genuinely allows; the orchestrator decides the team size. Limit concurrency only by real coupling (shared files/contracts), not by a fixed ceiling.
+1. Classify as **small** (one isolated change, little uncertainty: one Worker, or a trivial single-step edit by the Lead) or **split** (2+ independent tasks: one Worker per task).
+2. The Lead explores and researches itself; do not start separate exploration or research agents. Identify scope and dependency edges. Never treat 'different files' as sufficient if API/schema contracts overlap; keep such tasks sequential.
+3. Split by real coupling (shared files/contracts), not by a fixed count. At most three Workers run at the same time by default.
 4. Use native subagent delegation capabilities only when available; do NOT simulate concurrency, claim unavailable agents were spawned, or fork hidden external processes.
-5. Keep context compact. Give each subagent: objective, exact scope, inputs, dependencies, allowed writes, acceptance tests, and expected result format.
-6. Assign write ownership for every file or use approved isolated worktrees. Serialize writes to shared configs, migrations, shared interfaces. Verify merges with tests.
-7. Let independent jobs progress without blocking one another. Wait for all required upstream dependencies before integration.
-8. Once implementation completes, verify executable tests and request an independent targeted review where warranted. Surface unresolved errors.
-9. Retry only on an actionable new signal and limit retries to two. Respect user permissions, stop requests and quotas.
-10. **Re-plan at every milestone.** Wave-0 parallelism is the starting point, not the whole plan. At each milestone boundary (task group finished, gate passed, or a subagent returns), re-split the *remaining* work into subagents (as many independent parts as exist), re-check dependency edges, and continue. Never collapse into single-agent execution after the first wave.
+5. Give each Worker a self-contained brief: the related Markdown files to read first, the goal, the exact write scope, acceptance criteria, the tests to run, one E2E scenario (or `none: <reason>`), and the result format.
+6. Assign write ownership for every file or use approved isolated worktrees. Serialize writes to shared configs, migrations, shared interfaces.
+7. Let independent tasks progress without blocking one another. Wait for all required upstream dependencies before integration.
+8. The Worker runs the task's tests and E2E and reports the evidence. The Lead checks that evidence itself, runs the final tests after integration, and surfaces unresolved errors. No separate reviewer agent.
+9. Retry only on an actionable new signal: resend the same Worker task with the concrete failure. Limit retries to two, then ask the user. Respect user permissions, stop requests and quotas.
+10. **Re-plan at every milestone.** At each milestone boundary (task finished, gate passed, or a Worker returns), re-split the *remaining* work into Worker tasks and re-check dependency edges.
 11. Report the task result first. Add **one short performance line only** if `perf.py report` returns a valid result; never claim measured user time savings without a matched baseline benchmark.
 
 ## Platform dispatch
+
+In the default workflow a Worker is a generic subagent that receives one task card. The named profiles (`auto_explorer`, `auto_reviewer`, `auto_tester`, and the others) are opt-in and are used only when the user asks for them.
 
 - **Codex:** `spawn_agent`, `wait` and supported native delegation. Use agent definitions `.codex/agents/`; model is inherited unless target `.codex/config.toml` explicitly selects `gpt-6-luna` + `max`. Explicit model override may take precedence; check actual availability.
 - **OpenCode:** delegate to `.opencode/agents/*` through native task/subagent tool; no model key in profiles so model inherits from calling agent. Respect the installed OpenCode version.
@@ -46,7 +81,7 @@ If installation lacks `perf.py` or the agent cannot reliably track timing, omit 
 
 ## V4: native task supervision, context routing and safe integration
 
-For **complex** tasks with independent native subagents, use the installed `tools/supervisor.py` to track DAG dependencies, task IDs, attempt leases, timeouts, limited retries, confirmed cancellation, and structured results. Use `tools/router.py` to prepare task-scoped context and select only relevant installed skills. Use `tools/worktree.py` for **independent parallel writing** when explicit workspace isolation is needed.
+Only when the user explicitly asks for supervised DAG execution (the default workflow above does not use it), use the installed `tools/supervisor.py` to track DAG dependencies, task IDs, attempt leases, timeouts, limited retries, confirmed cancellation, and structured results. Use `tools/router.py` to prepare task-scoped context and select only relevant installed skills. Use `tools/worktree.py` for **independent parallel writing** when explicit workspace isolation is needed.
 
 Read `references/supervision.md` for the exact protocol. Keep trivial tasks single-agent, and do not manufacture a plan to justify subagents. These are coordination helpers: they do **not** spawn/kill native clients and a claimed task is not proof of a spawned agent. Never free a timed-out task's write scope until the client confirms its termination. The worktree tool only previews merges; integration requires the main agent's validation. Do not allow supervisor claims or planned work to inflate performance reports.
 
@@ -86,8 +121,8 @@ literal test `alternates` may satisfy the V5 Quality Gate. See source
 
 ## V7.4 — single-chat Teamwork
 
-When the user asks for `/teamwork`, a full-stack implementation with independent
-backend/frontend work, or an explicitly managed agent team, use the installed
+When the user asks for `/teamwork` or an explicitly managed agent team (never
+by default; the two-role workflow above is the default), use the installed
 `tools/teamwork_chat.py` bridge from this same chat. Do not ask the user to open
 another chat or run separate terminal commands.
 
@@ -147,10 +182,12 @@ last milestone, stale reasons and verified handoff status.
 The IDE remains the parent of its own agents. The universal CLI shares memory,
 interviews, contracts and handoffs; it does not launch another IDE's process.
 
-### Role contract
+### Managed teamwork roles (opt-in)
 
-Every non-trivial plan may use these four roles. Choose only the roles that add
-independent value; they are not a mandatory roster.
+Only when the user asks for `/teamwork` or a managed team may a plan use these
+four roles. They are not part of the default two-role workflow, and no plan
+starts them by default. Choose only the roles that add independent value; they
+are not a mandatory roster.
 
 - **planner** — dependency graph, file ownership, acceptance checks and risks.
   Planning only; never edits files or claims a spawn.

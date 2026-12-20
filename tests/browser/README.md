@@ -21,6 +21,7 @@ available; functional E2E still runs.
   visual baselines.
 - `teamwork.spec.mjs` covers the milestone progress panel, task filtering,
   office milestone strip and narrow-screen behavior.
+- `models.spec.mjs` covers the Models screen: Lead and Worker per platform, the read-only demo, missing or signed-out platforms, keyboard labels, Turkish text and 390 px layout. Its live check edits a real dashboard only when `AO_MODELS_E2E_PROJECT` and `AO_MODELS_E2E_HOME` are set, for example a dashboard started with a temporary HOME and project; it then reads `models.toml` from that HOME.
 - `helpers.mjs` resolves demo project ids, waits for walks to settle and reads
   the renderer's read-only debug state. It never changes evidence.
 - `screenshots/` contains the visual baselines and full-page review captures at

@@ -122,6 +122,27 @@ def plan_noninteractive(path, sets, unsets, *, runner=None, which=None) -> tuple
     return data, warnings
 
 
+def plan_change(path, platform: str, role: str, model, effort, catalog: dict) -> tuple:
+    """Plan one choice in one scope file without writing. Returns ``(data, status, reason)``.
+
+    ``model=None`` removes the role from that file. A model classified ``invalid``
+    raises ModelConfigError and nothing is planned; the caller writes with
+    registry.write_scope.
+    """
+    registry._check_platform(platform)
+    registry._check_role(role)
+    data = registry.read_scope(path)
+    if model is None:
+        _set_data(data, platform, role, None)
+        return data, "removed", ""
+    entry = {"model": model, "effort": effort}
+    status, reason = registry.classify(entry, catalog)
+    if status == "invalid":
+        raise ModelConfigError(f"{platform}.{role}: {reason}")
+    _set_data(data, platform, role, entry)
+    return data, status, reason
+
+
 def apply_noninteractive(path, sets, unsets, *, runner=None, which=None, quiet=False, dry_run=False) -> int:
     """Apply --set/--unset to one scope file. Validates everything before writing."""
     say = _err if quiet else emit

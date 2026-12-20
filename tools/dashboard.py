@@ -2,10 +2,11 @@
 """Local evidence dashboard for Auto-Orchestrator.
 
 Serves a zero-dependency web UI over the project's existing native run logs,
-Supervisor SQLite database and managed worktree manifests. Evidence is read-only.
-The one write is an allow/deny decision for a pending agent permission request,
-relayed to the local A2A gateway. The dashboard never starts or stops an agent.
-Binds to loopback only.
+Supervisor SQLite database and managed worktree manifests. Evidence is read-only,
+except two guarded writes: an allow/deny decision for a pending agent permission
+request (relayed to the local A2A gateway), and the model choice for a platform's
+Lead or Worker role (saved by tools/model_registry.py). The dashboard never starts
+or stops an agent. Binds to loopback only.
 """
 from __future__ import annotations
 
@@ -35,7 +36,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse, urlsplit
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 try:
     from tools.perf import analyze, diagnose, observed_overlap, path_for
@@ -77,6 +78,14 @@ except ModuleNotFoundError:  # Installed copies may only contain dashboard.py.
         import a2a_protocol
     except ModuleNotFoundError:
         a2a_protocol = None
+try:
+    from tools import model_registry, model_setup
+except ModuleNotFoundError:  # Installed copies may only contain dashboard.py.
+    try:
+        import model_registry
+        import model_setup
+    except ModuleNotFoundError:
+        model_registry = model_setup = None
 
 ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 # Approval ids are gateway-issued; anything outside this set never reaches a URL.
@@ -93,6 +102,14 @@ APPROVAL_PATH_LIMIT = 200
 APPROVAL_COMMAND_LIMIT = 16384
 APPROVAL_TEXT_LIMIT = 65536
 APPROVAL_LIVE_CACHE = 5.0
+# Model choices: POST /api/models is the second guarded write (see ModelBridge).
+MODEL_BODY_LIMIT = 2048
+MODEL_ID_LIMIT = 200
+MODEL_CATALOG_TTL = 60.0
+MODEL_CATALOG_ITEM_LIMIT = 300
+MODEL_TEXT_LIMIT = 500
+MODEL_SCOPES = ("global", "project")
+MODEL_READ_ONLY_MESSAGE = "Dashboard is read-only except approval decisions and model choices"
 PROJECT_ID = re.compile(r"^p_[0-9a-f]{16}$")
 RUN_LIMIT = 500
 EVENT_LIMIT = 10000
@@ -3565,13 +3582,333 @@ class ApprovalBridge:
         return 503, {"error": "agent gateway did not accept the decision"}
 
 
+# -- model choices per platform and role: saved through tools/model_registry.py --------
+
+class ModelRequestError(Exception):
+    """A model request that must answer with ``status`` and a short, safe message."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+_MODEL_STATUS_NAMES = {"not set": "unset"}
+_MODEL_WRITE_KEYS = frozenset({"scope", "platform", "role", "model", "effort"})
+
+
+def _model_status(value) -> str:
+    """Map registry status labels onto the fixed set the browser understands."""
+    if model_registry is not None and value == model_registry.STALE_LABEL:
+        return "stale"
+    text = _MODEL_STATUS_NAMES.get(value, value)
+    return text if text in ("verified", "unverified", "invalid", "unset", "stale") else "unverified"
+
+
+def _model_row(row: dict, override=None) -> dict:
+    """One platform/role row: the effective value, its scope and the lock state."""
+    model = row.get("model")
+    return {
+        "platform": row["platform"],
+        "role": row["role"],
+        "model": _text(model, MODEL_ID_LIMIT),
+        "effort": _text(row.get("effort"), 32),
+        "status": _model_status(row.get("status")),
+        "reason": _text(row.get("reason"), MODEL_TEXT_LIMIT) or "",
+        "scope": row.get("scope") if model is not None else None,
+        "checked_at": _text(row.get("checked_at"), 64),
+        "override": override,
+    }
+
+
+def _model_override(raw: dict, row: dict):
+    """The raw project entry for this row, or None when the project does not set it."""
+    entry = raw.get(row["platform"], {}).get(row["role"])
+    if entry is None:
+        return None
+    return {"model": entry["model"], "effort": entry["effort"]}
+
+
+def _model_catalog_view(catalog: dict, cached: bool) -> dict:
+    """Whitelist and bound one CLI catalog. Items without an id are dropped."""
+    models = []
+    for item in (catalog.get("models") or [])[:MODEL_CATALOG_ITEM_LIMIT]:
+        if not isinstance(item, dict):
+            continue
+        model_id = _text(item.get("id"), MODEL_ID_LIMIT)
+        if not model_id:
+            continue
+        efforts = item.get("efforts")
+        models.append({
+            "id": model_id,
+            "display": _text(item.get("display"), MODEL_ID_LIMIT) or model_id,
+            "efforts": ([_text(value, 32) for value in efforts[:16] if isinstance(value, str)]
+                        if isinstance(efforts, list) else None),
+            "default_effort": _text(item.get("default_effort"), 32),
+            "fixed_effort": bool(item.get("fixed_effort")),
+        })
+    return {
+        "platform": catalog.get("platform"),
+        "status": _text(catalog.get("status"), 32) or "error",
+        "detail": _text(catalog.get("detail"), MODEL_TEXT_LIMIT) or "",
+        "cli_version": _text(catalog.get("cli_version"), 64),
+        "models": models,
+        "cached": bool(cached),
+    }
+
+
+def _parse_model_write(body) -> dict:
+    """Strict shape check for POST /api/models. Raises ModelRequestError(400)."""
+    if not isinstance(body, dict):
+        raise ModelRequestError(400, "Body must be a JSON object")
+    scope = body.get("scope")
+    expected = _MODEL_WRITE_KEYS | {"project"} if scope == "project" else _MODEL_WRITE_KEYS
+    if set(body) != expected:
+        raise ModelRequestError(400, "Body must have exactly scope, platform, role, model and effort "
+                                     "(and project for the project scope)")
+    if scope not in MODEL_SCOPES:
+        raise ModelRequestError(400, "scope must be global or project")
+    platform = body["platform"]
+    if not isinstance(platform, str) or platform not in model_registry.PLATFORMS:
+        raise ModelRequestError(400, "Unknown platform")
+    role = body["role"]
+    if not isinstance(role, str) or role not in model_registry.ROLES:
+        raise ModelRequestError(400, "Unknown role")
+    model = body["model"]
+    if model is not None:
+        if not isinstance(model, str) or not 0 < len(model) <= MODEL_ID_LIMIT:
+            raise ModelRequestError(400, f"model must be a string of 1 to {MODEL_ID_LIMIT} characters, or null")
+        try:
+            model_registry._validate_model(model, "model")
+        except model_registry.ModelConfigError as exc:
+            raise ModelRequestError(400, str(exc)[:MODEL_TEXT_LIMIT]) from None
+    effort = body["effort"]
+    if effort is not None and (not isinstance(effort, str) or effort not in model_registry.EFFORTS):
+        raise ModelRequestError(400, "effort must be null or one of " + ", ".join(model_registry.EFFORTS))
+    if model is None and effort is not None:
+        raise ModelRequestError(400, "effort needs a model; send model null to remove the choice")
+    project = body.get("project") if scope == "project" else None
+    if scope == "project" and not isinstance(project, str):
+        raise ModelRequestError(400, "project must be a project id")
+    return {"scope": scope, "project": project, "platform": platform, "role": role,
+            "model": model, "effort": effort}
+
+
+def _demo_model_catalog(platform: str) -> dict:
+    return {
+        "platform": platform,
+        "status": "demo",
+        "detail": "Synthetic demo list. No CLI was run.",
+        "cli_version": None,
+        "models": [
+            {"id": "demo-large", "display": "Demo large", "efforts": ["low", "medium", "high"],
+             "default_effort": "medium", "fixed_effort": False},
+            {"id": "demo-fast", "display": "Demo fast", "efforts": None,
+             "default_effort": None, "fixed_effort": False},
+        ],
+    }
+
+
+# Synthetic demo values: nothing is read from or written to disk.
+_DEMO_GLOBAL = {
+    ("codex", "orchestrator"): ("demo-large", "high"),
+    ("codex", "subagent"): ("demo-fast", None),
+    ("opencode", "orchestrator"): ("demo-large", "medium"),
+}
+_DEMO_PROJECT = {("codex", "subagent"): ("demo-large", "low")}
+
+
+class ModelBridge:
+    """Lead (orchestrator) and Worker (subagent) model choices per platform.
+
+    Reads never run a CLI, except ``platform_catalog``, which lists one CLI's models
+    (cached for MODEL_CATALOG_TTL; one CLI call per platform at a time). A write is
+    validated against that catalog, planned with model_setup.plan_change, saved with
+    model_registry.write_scope, and the platform's lock entry is refreshed. All writes
+    share one lock. The bridge never writes in demo mode.
+    """
+
+    def __init__(self, home=None, *, demo: bool = False, runner=None, which=None):
+        self.home = None if home is None else Path(home)
+        self.demo = bool(demo)
+        self._runner = runner
+        self._which = which
+        self._write_lock = threading.Lock()
+        platforms = model_registry.PLATFORMS if model_registry is not None else ()
+        self._cli_locks = {platform: threading.Lock() for platform in platforms}
+        self._cache_lock = threading.Lock()
+        self._cache: dict[str, tuple[float, dict]] = {}
+
+    def available(self) -> bool:
+        return model_registry is not None
+
+    def _require_registry(self) -> None:
+        if model_registry is None:
+            raise ModelRequestError(503, "Model choices are not installed")
+
+    def _project(self, catalog, project_id: str):
+        """Return ``(root, meta)`` for a registered project. The root comes only from the catalog."""
+        try:
+            entry = catalog._entry(project_id)
+        except DashboardError:
+            raise ModelRequestError(404, "Unknown project") from None
+        if entry.error:
+            raise ModelRequestError(409, "Project root is unavailable")
+        return Path(entry.project["root"]), entry.project
+
+    # -- catalogs ----------------------------------------------------------
+    def _cached(self, platform: str):
+        with self._cache_lock:
+            item = self._cache.get(platform)
+        if item is not None and time.monotonic() - item[0] < MODEL_CATALOG_TTL:
+            return item[1]
+        return None
+
+    def platform_catalog(self, platform: str, *, refresh: bool = False) -> tuple[dict, bool]:
+        """Return ``(catalog, cached)``. Only one CLI call per platform runs at a time."""
+        if self.demo:
+            return _demo_model_catalog(platform), False
+        if not refresh:
+            cached = self._cached(platform)
+            if cached is not None:
+                return cached, True
+        with self._cli_locks[platform]:
+            if not refresh:
+                cached = self._cached(platform)
+                if cached is not None:
+                    return cached, True
+            try:
+                catalog = model_registry.list_models(platform, runner=self._runner, which=self._which)
+            except Exception as exc:  # a broken CLI must not take the dashboard down
+                catalog = {"platform": platform, "status": "error", "models": [], "source": "",
+                           "cli_version": None,
+                           "detail": f"model list failed: {exc.__class__.__name__}"}
+            with self._cache_lock:
+                self._cache[platform] = (time.monotonic(), catalog)
+        return catalog, False
+
+    # -- reads -------------------------------------------------------------
+    def overview(self, catalog, project_id, csrf: str) -> dict:
+        self._require_registry()
+        payload = {
+            "csrf": csrf,
+            "editable": not self.demo,
+            "demo": self.demo,
+            "platforms": list(model_registry.PLATFORMS),
+            "roles": list(model_registry.ROLES),
+            "project": None,
+            "scopes": {"global": [], "project": None},
+        }
+        if self.demo:
+            payload["scopes"]["global"] = [
+                _model_row(self._demo_row(platform, role, _DEMO_GLOBAL.get((platform, role)), "global"))
+                for platform in model_registry.PLATFORMS for role in model_registry.ROLES]
+            if project_id is not None:
+                _, meta = self._project(catalog, project_id)
+                payload["project"] = {"project_id": project_id, "name": _text(meta.get("name"), 200) or ""}
+                payload["scopes"]["project"] = [
+                    _model_row(self._demo_row(platform, role,
+                                              _DEMO_PROJECT.get((platform, role)) or _DEMO_GLOBAL.get((platform, role)),
+                                              "project" if (platform, role) in _DEMO_PROJECT else "global"),
+                               override=({"model": _DEMO_PROJECT[(platform, role)][0],
+                                          "effort": _DEMO_PROJECT[(platform, role)][1]}
+                                         if (platform, role) in _DEMO_PROJECT else None))
+                    for platform in model_registry.PLATFORMS for role in model_registry.ROLES]
+            return payload
+        try:
+            payload["scopes"]["global"] = [
+                _model_row(row) for row in model_registry.status_rows(home=self.home)]
+            if project_id is not None:
+                root, meta = self._project(catalog, project_id)
+                raw = model_registry.read_scope(model_registry.project_config_path(root))
+                payload["project"] = {"project_id": project_id, "name": _text(meta.get("name"), 200) or ""}
+                payload["scopes"]["project"] = [
+                    _model_row(row, override=_model_override(raw, row))
+                    for row in model_registry.status_rows(root=root, home=self.home)]
+        except model_registry.ModelConfigError as exc:
+            raise ModelRequestError(409, _text(str(exc), MODEL_TEXT_LIMIT) or "model configuration is invalid")
+        return payload
+
+    @staticmethod
+    def _demo_row(platform: str, role: str, value, scope: str) -> dict:
+        if value is None:
+            return {"platform": platform, "role": role, "model": None, "effort": None, "scope": None,
+                    "status": "not set", "reason": "", "checked_at": None}
+        model, effort = value
+        return {"platform": platform, "role": role, "model": model, "effort": effort, "scope": scope,
+                "status": "verified", "reason": "Synthetic demo value. Nothing is read or written.",
+                "checked_at": None}
+
+    # -- writes ------------------------------------------------------------
+    def _refresh(self, platform: str, role: str, root):
+        """Re-check the platform's lock entries. Returns ``(status, reason)`` or None."""
+        with self._cli_locks[platform]:
+            try:
+                results = model_registry.check(root=root, home=self.home, runner=self._runner,
+                                               which=self._which, platforms=[platform])
+            except (OSError, ValueError):
+                return None
+        record = results.get(platform, {}).get(role)
+        if record is None:
+            return None
+        return record["status"], record["reason"]
+
+    def save(self, catalog, body) -> dict:
+        """Validate and save one choice. Raises ModelRequestError for every rejection."""
+        request = _parse_model_write(body)
+        self._require_registry()
+        platform, role, model, effort = (request[key] for key in ("platform", "role", "model", "effort"))
+        if request["scope"] == "project":
+            root, _ = self._project(catalog, request["project"])
+            path = model_registry.project_config_path(root)
+        else:
+            root = None
+            path = model_registry.global_config_path(self.home)
+        if self.demo:
+            raise ModelRequestError(403, "Model editing is disabled in demo mode")
+        status, reason = "removed", ""
+        candidate: dict = {}
+        if model is not None:
+            candidate, _ = self.platform_catalog(platform)
+            status, reason = model_registry.classify({"model": model, "effort": effort}, candidate)
+            if status == "invalid":
+                raise ModelRequestError(400, _text(reason, MODEL_TEXT_LIMIT) or "model is not valid")
+        with self._write_lock:
+            try:
+                data, status, reason = model_setup.plan_change(
+                    path, platform, role, model, effort, candidate)
+            except model_registry.ModelConfigError as exc:
+                raise ModelRequestError(409, _text(str(exc), MODEL_TEXT_LIMIT)
+                                        or "model configuration is invalid") from None
+            try:
+                model_registry.write_scope(path, data)
+            except OSError:
+                raise ModelRequestError(500, "The model configuration could not be written") from None
+            refreshed = self._refresh(platform, role, root)
+        if refreshed is not None:
+            status, reason = refreshed
+        return {
+            "saved": True,
+            "platform": platform,
+            "role": role,
+            "scope": request["scope"],
+            "project": request["project"],
+            "model": model,
+            "effort": effort,
+            "status": "unset" if model is None else _model_status(status),
+            "reason": "" if model is None else _text(reason, MODEL_TEXT_LIMIT) or "",
+            "warning": _text(reason, MODEL_TEXT_LIMIT) if status == "unverified" else None,
+        }
+
+
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
     def __init__(self, address, store: Store | None = None, *,
                  catalog: Catalog | None = None, approvals_home=None,
-                 approvals_enabled: bool = True):
+                 approvals_enabled: bool = True, models_home=None,
+                 models_runner=None, models_which=None):
         if catalog is None:
             if store is None:
                 raise DashboardError("A Store or Catalog is required")
@@ -3579,8 +3916,16 @@ class DashboardServer(ThreadingHTTPServer):
         self.catalog = catalog
         self.store = store if store is not None else catalog.default_store
         self.approvals = ApprovalBridge(approvals_home, enabled=approvals_enabled)
+        # Demo catalogs never read or write model configuration.
+        self.models = ModelBridge(models_home, demo=catalog.demo,
+                                  runner=models_runner, which=models_which)
         self.stopping = threading.Event()
         super().__init__(address, DashboardHandler)
+
+    @property
+    def csrf(self) -> str:
+        """One token per server start, shared by every guarded write."""
+        return self.approvals.csrf
 
     def handle_error(self, request, client_address):
         """Browsers routinely reset SSE/keep-alive sockets; do not spam stderr."""
@@ -3746,6 +4091,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._json(self.server.approvals.snapshot())
         if route == "/api/projects":
             return self._json(self.server.catalog.projects_metadata())
+        if route == "/api/models":
+            return self._models_overview(parsed.query)
+        if route.startswith("/api/models/"):
+            return self._models_catalog(route[len("/api/models/"):], parsed.query)
         if route.startswith("/api/projects/"):
             return self._project_route(route)
         return self._error(HTTPStatus.NOT_FOUND, "Not found")
@@ -3937,59 +4286,140 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         if not self._trusted_request():
             return self._error(HTTPStatus.FORBIDDEN, "Untrusted Host or Origin")
-        match = APPROVAL_ROUTE.fullmatch(urlparse(self.path).path)
-        if match is None:
-            return self._error(HTTPStatus.METHOD_NOT_ALLOWED,
-                               "Dashboard is read-only except approval decisions")
-        return self._approval_decision(match.group(1))
+        path = urlparse(self.path).path
+        match = APPROVAL_ROUTE.fullmatch(path)
+        if match is not None:
+            return self._approval_decision(match.group(1))
+        if path == "/api/models":
+            return self._models_write()
+        return self._error(HTTPStatus.METHOD_NOT_ALLOWED, MODEL_READ_ONLY_MESSAGE)
 
     def _method_not_allowed(self):
         self.close_connection = True
         if not self._trusted_request():
             return self._error(HTTPStatus.FORBIDDEN, "Untrusted Host or Origin")
-        return self._error(HTTPStatus.METHOD_NOT_ALLOWED,
-                           "Dashboard is read-only except approval decisions")
+        return self._error(HTTPStatus.METHOD_NOT_ALLOWED, MODEL_READ_ONLY_MESSAGE)
 
     do_PUT = do_DELETE = do_PATCH = _method_not_allowed
 
-    def _approval_decision(self, approval_id: str):
-        """POST /api/approvals/<id>: the only write. Checks run before the body is parsed."""
+    def _write_guard(self, limit: int):
+        """Checks shared by every guarded write, run before the body is read.
+
+        Returns the Content-Length, or None after sending the error response.
+        """
         host = (self.headers.get("Host") or "").strip().lower()
         origin = (self.headers.get("Origin") or "").strip().lower()
         if not origin or origin != f"http://{host}":
-            return self._error(HTTPStatus.FORBIDDEN, "Origin must be the dashboard origin")
+            self._error(HTTPStatus.FORBIDDEN, "Origin must be the dashboard origin")
+            return None
         provided = (self.headers.get("X-AO-CSRF") or "").encode("utf-8")
-        expected = self.server.approvals.csrf.encode("ascii")
+        expected = self.server.csrf.encode("ascii")
         if not hmac.compare_digest(provided, expected):
-            return self._error(HTTPStatus.FORBIDDEN, "Missing or invalid CSRF token")
+            self._error(HTTPStatus.FORBIDDEN, "Missing or invalid CSRF token")
+            return None
         media = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if media != "application/json":
-            return self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json")
+            self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json")
+            return None
         if self.headers.get("Transfer-Encoding") is not None:
-            return self._error(HTTPStatus.LENGTH_REQUIRED, "Content-Length is required")
+            self._error(HTTPStatus.LENGTH_REQUIRED, "Content-Length is required")
+            return None
         length_header = self.headers.get("Content-Length")
         if length_header is None:
-            return self._error(HTTPStatus.LENGTH_REQUIRED, "Content-Length is required")
+            self._error(HTTPStatus.LENGTH_REQUIRED, "Content-Length is required")
+            return None
         if not re.fullmatch(r"[0-9]{1,9}", length_header.strip()):
-            return self._error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+            self._error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+            return None
         length = int(length_header.strip())
-        if length > APPROVAL_BODY_LIMIT:
-            return self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large")
+        if length > limit:
+            self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large")
+            return None
         if length == 0:
-            return self._error(HTTPStatus.BAD_REQUEST, "Request body is required")
-        if not APPROVAL_ID.fullmatch(approval_id):
-            return self._error(HTTPStatus.BAD_REQUEST, "Invalid approval id")
+            self._error(HTTPStatus.BAD_REQUEST, "Request body is required")
+            return None
+        return length
+
+    def _read_json_body(self, length: int):
+        """Return ``(True, value)`` for a parsed JSON body, else send the error and return ``(False, None)``."""
         raw = self.rfile.read(length)
         if len(raw) != length:
-            return self._error(HTTPStatus.BAD_REQUEST, "Incomplete request body")
+            self._error(HTTPStatus.BAD_REQUEST, "Incomplete request body")
+            return False, None
         try:
-            body = json.loads(raw.decode("utf-8"))
+            return True, json.loads(raw.decode("utf-8"))
         except ValueError:
-            return self._error(HTTPStatus.BAD_REQUEST, "Request body must be JSON")
+            self._error(HTTPStatus.BAD_REQUEST, "Request body must be JSON")
+            return False, None
+
+    def _approval_decision(self, approval_id: str):
+        """POST /api/approvals/<id>. Checks run before the body is parsed."""
+        length = self._write_guard(APPROVAL_BODY_LIMIT)
+        if length is None:
+            return
+        if not APPROVAL_ID.fullmatch(approval_id):
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid approval id")
+        ok, body = self._read_json_body(length)
+        if not ok:
+            return
         if not isinstance(body, dict) or set(body) != {"decision"} or body["decision"] not in APPROVAL_DECISIONS:
             return self._error(HTTPStatus.BAD_REQUEST, 'Body must be {"decision": "allow" or "deny"}')
         code, payload = self.server.approvals.decide(approval_id, body["decision"])
         return self._json(payload, status=code)
+
+    # -- model choices -------------------------------------------------
+    def _single_query(self, query: str, name: str):
+        """One optional query value; repeated values are refused."""
+        values = parse_qs(query, keep_blank_values=True).get(name)
+        if values is None:
+            return None
+        if len(values) != 1:
+            raise ModelRequestError(HTTPStatus.BAD_REQUEST, f"{name} must be given once")
+        return values[0]
+
+    def _model_error(self, exc: ModelRequestError):
+        return self._error(exc.status, exc.message)
+
+    def _models_overview(self, query: str):
+        try:
+            project_id = self._single_query(query, "project")
+            if project_id is not None and not project_id:
+                raise ModelRequestError(HTTPStatus.NOT_FOUND, "Unknown project")
+            payload = self.server.models.overview(self.server.catalog, project_id, self.server.csrf)
+        except ModelRequestError as exc:
+            return self._model_error(exc)
+        except (OSError, ValueError) as exc:
+            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc)[:MODEL_TEXT_LIMIT])
+        return self._json(payload)
+
+    def _models_catalog(self, platform: str, query: str):
+        try:
+            self.server.models._require_registry()
+            if platform not in model_registry.PLATFORMS:
+                raise ModelRequestError(HTTPStatus.NOT_FOUND, "Unknown platform")
+            refresh = self._single_query(query, "refresh")
+            if refresh not in (None, "0", "1"):
+                raise ModelRequestError(HTTPStatus.BAD_REQUEST, "refresh must be 0 or 1")
+            catalog, cached = self.server.models.platform_catalog(platform, refresh=refresh == "1")
+        except ModelRequestError as exc:
+            return self._model_error(exc)
+        return self._json(_model_catalog_view(catalog, cached))
+
+    def _models_write(self):
+        """POST /api/models: save one Lead or Worker choice. Same guards as an approval decision."""
+        length = self._write_guard(MODEL_BODY_LIMIT)
+        if length is None:
+            return
+        ok, body = self._read_json_body(length)
+        if not ok:
+            return
+        try:
+            payload = self.server.models.save(self.server.catalog, body)
+        except ModelRequestError as exc:
+            return self._model_error(exc)
+        except (OSError, ValueError) as exc:
+            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc)[:MODEL_TEXT_LIMIT])
+        return self._json(payload)
 
 
 def main(argv=None) -> int:
@@ -4028,7 +4458,7 @@ def main(argv=None) -> int:
         return 1
     host, port = server.server_address[:2]
     url = f"http://{host}:{port}/"
-    print("Auto-Orchestrator dashboard — read-only except agent permission decisions, loopback only")
+    print("Auto-Orchestrator dashboard — read-only except agent permission decisions and model choices, loopback only")
     print(f"  {url}")
     print(f"  default project: {catalog.project_meta(catalog.default_id)['root']}")
     print(f"  projects: {len(catalog.projects)}")

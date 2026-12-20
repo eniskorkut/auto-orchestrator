@@ -1,15 +1,31 @@
-# Delegation contract
+# Delegation contract (two roles)
 
-Use the following structure internally per task (not necessarily as on-disk YAML):
+The canonical workflow is in `SKILL.md` ("Default workflow: two roles"). This
+file lists only what a delegated task contains.
+
+Roles: **Lead** (`orchestrator`) plans, explores, splits, checks and decides.
+**Worker** (`subagent`) does one task. There is no separate explorer or reviewer.
+
+Each Worker task contains, per task (not necessarily as on-disk YAML):
 
 - `task_id`: opaque and unique within the run
-- `goal`: concrete acceptance criteria
-- `depends_on`: IDs of prerequisite tasks
-- `read_scope`: allowed code areas
-- `write_scope`: explicit file ownership; empty for read-only tasks
-- `verification`: commands / evidence expected
-- `output`: changed files, tests, issues, uncertainty
+- `goal`: one or two sentences
+- `docs`: the project Markdown the Worker reads first (`.vault/` decisions and
+  tasks, relevant docs); project-relative paths or vault ids such as `ADR-0003`
+- `files`: exact write scope; empty for read-only tasks
+- `acceptance`: concrete acceptance criteria
+- `tests`: commands the Worker runs
+- `e2e`: one E2E scenario specific to this task, or `none: <reason>` for docs or
+  read-only work
+- `depends_on`: prerequisite task ids
 
-**Planning**: Draw a directed acyclic graph of tasks; batch ready nodes with no unresolved dependencies. Prefer exploration in parallel; only allow multiple writing jobs if edits and contracts are independent or isolated by native worktree support. Stop and ask permission for destructive actions.
+The Worker's output is changed files, test results, the E2E result and open
+points, ending with the line `E2E: passed`, `E2E: failed - <reason>` or
+`E2E: not run - <reason>`.
 
-**Integration**: Main agent owns merges, conflicts, and user-facing response. Subagent results are evidence, not automatically validated truth. Never let a subagent recursively spawn more agents by default.
+**Planning**: The Lead decides small (one Worker) or split. Draw dependencies;
+run Workers in parallel only when their files and shared contracts are disjoint.
+
+**Integration**: The Lead owns merges, conflicts and the user-facing answer. A
+Worker result is evidence, not validated truth: the Lead checks it and runs the
+final tests. Workers never spawn more agents.

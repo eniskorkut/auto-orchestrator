@@ -1,5 +1,10 @@
 # V4 portable supervision and integration protocol
 
+> Opt-in only. The default workflow is the two-role flow in `../SKILL.md`. Use this
+> protocol only when the user explicitly asks for supervised DAG execution. Its
+> role names (explorer, implementer, tester, reviewer) are the legacy V4 plan
+> roles and do not mean that those agents run by default.
+
 These helpers **do not launch or cancel agents themselves**. The main agent uses the native Codex/OpenCode/Antigravity subagent tools and records the corresponding confirmed transitions. Never report a native cancellation as confirmed merely because a timeout occurred.
 
 ## 1. Create a bounded task DAG

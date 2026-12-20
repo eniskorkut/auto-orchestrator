@@ -9,7 +9,15 @@ DNS-rebinding and browser CSRF.
 
 A task's text is the goal. The gateway creates a vault task card (``tools.task_card``), runs the
 agent with the card text as the prompt (``tools.agent_runner.run_task`` by default) and maps the
-result to a Task with one text Artifact. Task states, methods and error codes come from
+result to a Task with one text Artifact. Message metadata may carry ``files``, ``docs`` (vault ids
+or project-relative ``.md`` paths), ``tests`` and ``acceptance`` (lists of strings) and ``e2e``
+(a string, or ``none: <reason>``); they are checked at submit time (invalid params) and passed to
+the card. For the ``subagent`` role the last ``E2E: passed | failed - <reason> | not run - <reason>``
+line of the reply becomes ``metadata.e2e`` = ``{"status", "detail"}``, with status passed, failed,
+not_run, not_reported (no line) or not_required (``none:``). The A2A task still completes when the
+run did, but the vault card is finished ``done`` only for passed or not_required. Otherwise it is
+finished ``blocked`` with the E2E problem first in its summary, and the status message carries a
+WARNING. Task states, methods and error codes come from
 ``tools.a2a_protocol`` (A2A 1.0.0).
 
 Limits: ``max_concurrent`` running executors (the rest are queued as SUBMITTED), a per-task
@@ -107,6 +115,13 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 CANCEL_REASONS = ("cancelled", "canceled")
 VAULT_AGENT = "a2a-gateway"
 CODE_SKILL_ID = "code-task"
+SUBAGENT_ROLE = "subagent"  # only these tasks carry an E2E verdict
+E2E_PASSING = ("passed", "not_required")  # the vault card is done only with one of these
+E2E_DETAIL_LIMIT = 200
+_E2E_MARKUP = re.compile(r"[*_`]")  # bold, italics and code marks around the E2E line
+_E2E_LEADING = re.compile(r"^[\s>#-]+")  # quote, heading and bullet marks before it
+_E2E_LINE = re.compile(r"E2E\s*:\s*(?P<state>passed|failed|not\s+run)\b(?P<rest>.*)", re.IGNORECASE)
+_DETAIL_SEPARATORS = "-\u2013\u2014:."  # hyphen, en dash, em dash, colon, full stop
 AGENT_PATH = re.compile(r"/agents/(?P<agent>[^/]+)(?P<rest>/\.well-known/agent-card\.json|/)")
 STREAMING_METHODS = (proto.METHOD_SEND_STREAMING_MESSAGE, proto.METHOD_SUBSCRIBE_TO_TASK)
 SEND_METHODS = (proto.METHOD_SEND_MESSAGE, proto.METHOD_SEND_STREAMING_MESSAGE)
@@ -234,6 +249,56 @@ def _approval_subject(request: dict) -> str:
 
 def _approval_status(request: dict) -> str:
     return f"waiting for approval: {request.get('kind') or 'unknown'} ({_approval_subject(request)})"
+
+
+def _meta_str_list(metadata: dict, key: str) -> list[str]:
+    """``metadata[key]`` as a list of strings (absent means empty); otherwise invalid params."""
+    value = metadata.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise proto.A2AError(proto.ERR_INVALID_PARAMS, f"metadata.{key} must be a list of strings")
+    return value
+
+
+def parse_e2e_line(text: Any) -> tuple[str, str] | None:
+    """The last ``E2E: passed | failed | not run`` line of a reply as (status, detail), else None.
+
+    Tolerates case, surrounding spaces, bold/italic/code marks, quote or bullet marks and
+    hyphen, en dash or em dash before the detail.
+    """
+    for raw in reversed(str(text or "").splitlines()):
+        clean = _E2E_LEADING.sub("", _E2E_MARKUP.sub("", raw).strip())
+        match = _E2E_LINE.match(clean)
+        if match is None:
+            continue
+        status = "_".join(match.group("state").lower().split())
+        detail = match.group("rest").strip().lstrip(_DETAIL_SEPARATORS).strip()
+        if not detail and status != "passed":
+            detail = "no reason given"
+        return status, _one_line(detail, E2E_DETAIL_LIMIT)
+    return None
+
+
+def e2e_verdict(text: Any, scenario: str | None) -> dict:
+    """E2E status of one subagent run: ``{"status", "detail"}``.
+
+    ``scenario`` is the task's ``e2e`` input. A ``none: <reason>`` scenario is ``not_required``
+    unless the worker reports a pass or a failure.
+    """
+    reason = task_card.e2e_reason(scenario)
+    found = parse_e2e_line(text)
+    if found is None:
+        if reason is not None:
+            return {"status": "not_required", "detail": _one_line(reason, E2E_DETAIL_LIMIT)}
+        return {"status": "not_reported", "detail": "the reply has no E2E line"}
+    status, detail = found
+    if reason is not None and status == "not_run":
+        return {"status": "not_required", "detail": _one_line(reason, E2E_DETAIL_LIMIT)}
+    return {"status": status, "detail": detail}
+
+
+def e2e_problem(verdict: dict) -> str:
+    """A verdict that does not pass, as one line that starts with the status: ``E2E not run: ...``."""
+    return f"E2E {verdict['status'].replace('_', ' ')}: {verdict['detail']}"
 
 
 class ApprovalError(Exception):
@@ -564,6 +629,8 @@ class Gateway:
         }
         if rec["warnings"]:
             task["metadata"]["warnings"] = list(rec["warnings"])
+        if rec.get("e2e") is not None:
+            task["metadata"]["e2e"] = dict(rec["e2e"])
         return task
 
     def _persist_locked(self, rec: dict) -> None:
@@ -618,9 +685,17 @@ class Gateway:
         if depth > self.max_depth:
             raise proto.A2AError(proto.ERR_INVALID_PARAMS,
                                  f"delegation depth {depth} exceeds the limit {self.max_depth}")
-        files = metadata.get("files", [])
-        if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
-            raise proto.A2AError(proto.ERR_INVALID_PARAMS, "metadata.files must be a list of strings")
+        files = _meta_str_list(metadata, "files")
+        acceptance = _meta_str_list(metadata, "acceptance")
+        tests = _meta_str_list(metadata, "tests")
+        e2e = metadata.get("e2e")
+        if e2e is not None and not isinstance(e2e, str):
+            raise proto.A2AError(proto.ERR_INVALID_PARAMS, "metadata.e2e must be a string")
+        try:  # the same checks the card makes, now, so the caller gets invalid params and no task
+            docs = task_card.doc_refs(self.root, _meta_str_list(metadata, "docs"))
+            task_card.e2e_reason(e2e)
+        except task_card.TaskCardError as exc:
+            raise proto.A2AError(proto.ERR_INVALID_PARAMS, str(exc)) from None
         model = metadata.get("model")
         effort = metadata.get("effort")
         if model is not None and not isinstance(model, str):
@@ -647,6 +722,11 @@ class Gateway:
             "effort": effort or row.get("effort"),
             "text": text,
             "files": files,
+            "docs": docs,
+            "tests": tests,
+            "acceptance": acceptance,
+            "e2e_scenario": e2e or None,
+            "e2e": None,  # {"status", "detail"} once a subagent run has finished
             "depth": depth,
             "cancel_event": threading.Event(),
             "override_model": model,
@@ -785,7 +865,9 @@ class Gateway:
         try:
             created = task_card.create_task(
                 self.root, _title(rec["text"]), rec["text"], platform=rec["platform"], role=rec["role"],
-                files=rec["files"] or None, constraints=[depth_line], registry=self._registry)
+                files=rec["files"] or None, constraints=[depth_line], acceptance=rec["acceptance"] or None,
+                docs=rec["docs"] or None, tests=rec["tests"] or None, e2e=rec["e2e_scenario"],
+                registry=self._registry)
             task_card.start_task(self.root, created["task_id"])
         except Exception as exc:
             self._finish(task_id, proto.TASK_STATE_FAILED, error=f"could not create task card: {exc}")
@@ -835,21 +917,32 @@ class Gateway:
             self._finish(task_id, proto.TASK_STATE_CANCELED, error="agent reported the run was cancelled")
             return
         warnings = [str(w) for w in (result.get("warnings") or []) if w]
-        self._finish(task_id, proto.TASK_STATE_COMPLETED, text=str(result.get("text") or ""),
-                     status_text="; ".join(warnings) or None)
+        reply = str(result.get("text") or "")
+        verdict = None
+        if rec["role"] == SUBAGENT_ROLE:
+            verdict = e2e_verdict(reply, rec["e2e_scenario"])
+            if verdict["status"] not in E2E_PASSING:
+                warnings.append(f"WARNING: {e2e_problem(verdict)}. The vault task stays blocked until E2E passes.")
+        self._finish(task_id, proto.TASK_STATE_COMPLETED, text=reply,
+                     status_text="; ".join(warnings) or None, e2e=verdict)
 
     def _finish(self, task_id: str, state: str, *, text: str | None = None, error: str | None = None,
-                status_text: str | None = None) -> bool:
+                status_text: str | None = None, e2e: dict | None = None) -> bool:
         with self._cond:
             rec = self._tasks[task_id]
             if proto.is_terminal(rec["state"]):
                 return False
             notes = list(rec["approval_notes"])  # approval timeouts stay visible in the final status
+            if e2e is not None:
+                rec["e2e"] = dict(e2e)  # set before the state is persisted, so the record carries it
             if state == proto.TASK_STATE_COMPLETED:
                 self._add_artifact_locked(rec, text or "")
                 self._set_state_locked(rec, state, status_text="; ".join(m for m in [status_text, *notes] if m) or None)
                 summary = (text or "")[:SUMMARY_LIMIT]
                 vault_status = "done"
+                if e2e is not None and e2e["status"] not in E2E_PASSING:
+                    vault_status = "blocked"
+                    summary = _one_line(f"{e2e_problem(e2e)}. Reply: {text or ''}", SUMMARY_LIMIT)
             else:
                 self._set_state_locked(rec, state, status_text="; ".join(m for m in [error or state, *notes] if m))
                 summary = (error or "")[:SUMMARY_LIMIT]

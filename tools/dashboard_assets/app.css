@@ -2350,3 +2350,63 @@ body.inspector-open .office-stage { height: min(760px, calc(100vh - 180px)); }
   .approval-actions { display: grid; grid-template-columns: 1fr 1fr; }
   .approval-actions .btn { min-width: 0; width: 100%; }
 }
+
+/* ══════════════════════════════════════════════════════════════════════════
+   V8 — Models: Lead and Worker model and effort per platform. Colours come
+   from the theme variables, so light and dark stay in step.
+   ══════════════════════════════════════════════════════════════════════════ */
+.models-tools { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 340px; }
+.models-scope-hint { margin: 0; color: var(--faint); font-size: 11px; line-height: 1.45; text-align: right; }
+.models-list { display: grid; gap: 12px; }
+.models-empty { margin: 0; padding: 14px; border: 1px dashed var(--line); border-radius: var(--radius-sm); color: var(--muted); font-size: 12px; }
+.model-card { min-width: 0; padding: 14px 16px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); box-shadow: var(--shadow); }
+.model-card-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.model-card-title { min-width: 0; flex: 1 1 220px; }
+.model-platform { margin: 0; font: 600 15px/1.2 var(--sans); letter-spacing: -.02em; }
+.model-note { margin: 4px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.model-note:empty { display: none; }
+.model-card[data-list-state="unavailable"] .model-note { color: var(--warn); }
+.model-roles { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 12px; }
+.model-role { min-width: 0; margin: 0; padding: 12px 13px 13px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel-2); }
+.model-role-legend { display: flex; flex-direction: column; gap: 4px; padding: 0; }
+.model-role-name { color: var(--accent); font: 600 9px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; }
+.model-role-hint { color: var(--muted); font-size: 11px; line-height: 1.4; }
+.model-current { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 10px; }
+.model-value { min-width: 0; color: var(--text); font: 600 12px/1.3 var(--mono); overflow-wrap: anywhere; }
+.model-source { color: var(--faint); font-size: 11px; }
+.model-badge { display: inline-flex; align-items: center; padding: 3px 6px; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); font: 600 8px/1.2 var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+.model-badge[data-status="verified"] { color: var(--ok); border-color: color-mix(in oklab, var(--ok) 40%, var(--line)); }
+.model-badge[data-status="unverified"], .model-badge[data-status="stale"] { color: var(--warn); border-color: color-mix(in oklab, var(--warn) 40%, var(--line)); }
+.model-badge[data-status="invalid"] { color: var(--bad); border-color: color-mix(in oklab, var(--bad) 40%, var(--line)); }
+.model-reason { margin: 6px 0 0; color: var(--faint); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.model-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 160px); gap: 10px; margin-top: 12px; }
+.model-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.model-field-label { color: var(--faint); font: 600 8px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; }
+.model-select { width: 100%; min-width: 0; min-height: 40px; padding: 0 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--text); font: 500 12px/1.2 var(--sans); }
+.model-select:hover { border-color: var(--line-strong); }
+.model-select:disabled { opacity: .55; cursor: not-allowed; }
+.model-hint { margin: 6px 0 0; color: var(--faint); font-size: 11px; line-height: 1.4; }
+.model-hint:empty { display: none; }
+.model-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 10px; }
+.model-dirty { margin-right: auto; color: var(--warn); font: 600 9px/1.2 var(--mono); letter-spacing: .06em; text-transform: uppercase; }
+.model-save { min-width: 96px; min-height: 36px; }
+.model-save:disabled { opacity: .5; cursor: not-allowed; }
+.model-result { margin: 8px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.model-result:empty { display: none; }
+.model-result[data-tone="ok"] { color: var(--ok); }
+.model-result[data-tone="warn"] { color: var(--warn); }
+.model-result[data-tone="bad"] { color: var(--bad); }
+@media (max-width: 860px) {
+  .models-tools { align-items: flex-start; max-width: none; }
+  .models-scope-hint { text-align: left; }
+}
+@media (max-width: 560px) {
+  .model-card { padding: 12px; }
+  .model-roles { grid-template-columns: 1fr; }
+  .model-fields { grid-template-columns: 1fr; }
+  .model-select { min-height: 44px; }
+  .model-card-head .btn { min-height: 40px; }
+  .model-actions { flex-direction: column; align-items: stretch; }
+  .model-dirty { margin-right: 0; text-align: center; }
+  .model-save { width: 100%; min-height: 44px; }
+}

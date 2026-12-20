@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <meta name="description" content="Evidence console for Auto-Orchestrator native agent runs. Read-only, except agent permission decisions.">
+  <meta name="description" content="Evidence console for Auto-Orchestrator native agent runs. Read-only, except agent permission decisions and model choices.">
   <title>Auto-Orchestrator — Evidence Console</title>
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="stylesheet" href="/assets/app.css">
@@ -111,6 +111,9 @@
       <button class="tab" type="button" role="tab" id="tab-workspaces" data-tab="workspaces" aria-controls="view-workspaces" aria-selected="false">
         <span data-i18n="nav.workspaces">Workspaces</span> <span id="tab-workspaces-count" class="tab-count">0</span>
       </button>
+      <button class="tab" type="button" role="tab" id="tab-models" data-tab="models" aria-controls="view-models" aria-selected="false">
+        <span data-i18n="nav.models">Models</span>
+      </button>
       <button class="tab" type="button" role="tab" id="tab-method" data-tab="method" aria-controls="view-method" aria-selected="false">
         <span data-i18n="nav.method">Method</span>
       </button>
@@ -125,7 +128,7 @@
         <div>
           <div class="eyebrow" data-i18n="overview.eyebrow">Global / agent workspace</div>
           <h1 data-i18n="overview.title">All projects</h1>
-          <p class="page-lead" data-i18n="overview.lead">One read-only view of every registered project. Counts come from recorded run evidence and supervisor state; unknown stays unknown. The only write is an agent permission decision.</p>
+          <p class="page-lead" data-i18n="overview.lead">One read-only view of every registered project. Counts come from recorded run evidence and supervisor state; unknown stays unknown. The only writes are an agent permission decision and a model choice.</p>
         </div>
         <div id="registry-path" class="registry-path mono" hidden></div>
       </div>
@@ -214,6 +217,34 @@
       <div id="workspaces" class="workspace-grid"></div>
     </section>
 
+    <section id="view-models" class="view hidden" role="tabpanel" aria-labelledby="tab-models">
+      <div class="page-head models-head">
+        <div>
+          <div class="eyebrow" data-i18n="models.eyebrow">Platform models</div>
+          <h1 data-i18n="models.title">Models</h1>
+          <p class="page-lead" data-i18n="models.lead">Choose the model and effort that the Lead and the Worker use on each platform. The Lead plans, hands out work and decides. The Worker does one task and tests it. A change applies from the next dispatch, and nothing is sent to a model from this screen.</p>
+        </div>
+        <div class="models-tools" role="group" aria-label="Choice applies to" data-i18n-aria-label="models.scopeAria">
+          <label class="tool-field" for="models-scope">
+            <span data-i18n="models.scope">Apply to</span>
+            <span class="select-shell compact">
+              <select id="models-scope" class="compact-select">
+                <option value="global" data-i18n="models.scope.global">All projects</option>
+                <option value="project" data-i18n="models.scope.project">This project</option>
+              </select>
+              <svg class="icon select-chevron" aria-hidden="true"><use href="#i-chevron"/></svg>
+            </span>
+          </label>
+          <p class="models-scope-hint" data-i18n="models.scopeHint">A choice for this project replaces the all-projects choice here only.</p>
+        </div>
+      </div>
+      <div id="models-notice" class="notice notice-warn hidden">
+        <svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
+        <div id="models-notice-text"></div>
+      </div>
+      <div id="models-list" class="models-list" aria-label="Model choices per platform" data-i18n-aria-label="models.listAria" aria-busy="false"></div>
+    </section>
+
     <section id="view-method" class="view hidden" role="tabpanel" aria-labelledby="tab-method">
       <div class="page-head">
         <div>
@@ -232,7 +263,7 @@
             <li data-i18n="method.inputs.supervisor">Supervisor SQLite in .auto-orchestrator/supervisor.sqlite3 — durable task states, dependencies, scopes, attempts and review attestations.</li>
             <li data-i18n="method.inputs.worktree">Worktree manifests in .git/auto-orchestrator/worktrees/ — branch, base commit and workspace path.</li>
           </ul>
-          <p class="method-note" data-i18n="method.inputs.note">No external font, script, analytics or network call is used. The server binds to 127.0.0.1 and accepts one write: an allow or deny decision for a pending agent permission request.</p>
+          <p class="method-note" data-i18n="method.inputs.note">No external font, script, analytics or network call is used. The server binds to 127.0.0.1 and accepts two kinds of write: an allow or deny decision for a pending agent permission request, and a model choice for a platform's Lead or Worker role.</p>
         </article>
 
         <article class="method-card">
@@ -277,9 +308,9 @@
 
         <article class="method-card">
           <div class="eyebrow" data-i18n="method.security.eyebrow">Security</div>
-          <h2 data-i18n="method.security.title">Read-only except permission decisions</h2>
+          <h2 data-i18n="method.security.title">Read-only except permission decisions and model choices</h2>
           <ul class="method-list">
-            <li data-i18n="method.security.onlyGet">Only GET is accepted, plus POST /api/approvals/&lt;id&gt; for allow or deny. That write needs the dashboard Origin, a CSRF token and a strict JSON body. Every other write returns 405.</li>
+            <li data-i18n="method.security.onlyGet">Only GET is accepted, plus POST /api/approvals/&lt;id&gt; for allow or deny and POST /api/models for a platform's Lead or Worker model. Each write needs the dashboard Origin, a CSRF token and a strict JSON body. Every other write returns 405.</li>
             <li data-i18n="method.security.ids">Run IDs are validated; symlinked logs and assets are rejected.</li>
             <li data-i18n="method.security.leases">Supervisor leases and raw native IDs are never serialized to the browser.</li>
             <li data-i18n="method.security.local">Content is local-only; the UI has no external dependencies or telemetry.</li>

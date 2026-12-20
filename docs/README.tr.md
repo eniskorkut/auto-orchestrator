@@ -40,8 +40,9 @@ kılavuz: [KURULUM.md](KURULUM.md) (Türkçe) ve [SETUP.md](SETUP.md) (İngilizc
 - **Süreklilik:** Codex, OpenCode, Cursor ve Antigravity arasında proje
   hafızasını, kararları, açık soruları ve devir durumunu taşır.
 - **Görünürlük:** Dashboard'da run, görev, doğrulama, sahiplik ve bilinmeyen
-  durumları gösterir. Kanıt görünümleri salt-okunurdur; tek yazma işlemi bekleyen
-  bir ajan izin isteği için izin ver veya reddet kararıdır.
+  durumları gösterir. Kanıt görünümleri salt-okunurdur; iki yazma işlemi vardır:
+  bekleyen bir ajan izin isteği için izin ver veya reddet kararı ve Modeller
+  ekranından Yönetici ile İşçi model seçimi.
 
 ## 2. Hangi IDE'lerde çalışır?
 
@@ -208,7 +209,7 @@ uydurulmaz.
 
 ## 7. Dashboard nasıl açılır?
 
-Yerel dashboard (kanıt görünümleri salt-okunur; tek yazma işlemi ajan izin kararıdır):
+Yerel dashboard (kanıt görünümleri salt-okunur; yazma işlemleri ajan izin kararı ve model seçimidir):
 
 ```bash
 python3.11 tools/dashboard.py --root . --open

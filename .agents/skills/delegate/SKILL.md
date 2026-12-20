@@ -1,9 +1,13 @@
 ---
 name: delegate
-description: Hand a coding subtask to another verified agent through the local A2A gateway, poll it, and record decisions in the vault. Use when a task is better done by another platform or model role, or when the user asks to delegate, hand off, or run work on another agent.
+description: Hand one worker task to another verified agent through the local A2A gateway, with its Markdown docs, acceptance criteria, tests and E2E scenario; poll it and record the outcome in the vault. Use when a worker task fits another platform, or when the user asks to delegate, hand off, or run work on another agent.
 ---
 
 # Delegate
+
+The default workflow has two roles (see `auto-orchestrator/SKILL.md`, "Default
+workflow: two roles"). You are the **Lead** (`orchestrator`). The agent you
+delegate to is a **Worker** (`subagent`) and does exactly one task.
 
 Use the `auto-orchestrator` MCP tools. The gateway must be running
 (`python tools/a2a_gateway.py serve --root <project>`). Never start it yourself
@@ -11,30 +15,47 @@ and never call a model directly.
 
 ## When to delegate
 
-- A subtask fits a different verified platform or role (for example a review
-  or a long implementation pass).
+- A worker task fits a different verified platform.
 - The user asks for another agent to do the work.
-- Do not delegate a trivial edit you can make in one step.
+- Do not delegate a trivial edit you can make in one step, and do not delegate
+  exploration or review: the Lead does those itself.
 
 ## Steps
 
-1. Call `list_agents` to see the verified agents (id, model, effort). Pick one.
-   If it reports the gateway is down, tell the user the start command and stop.
-2. Write a short `goal` (one or two sentences). Do not paste long context. The
-   task card in the vault holds the details: search with `vault_search` and
-   point the agent at the card by id inside the goal.
-3. Call `delegate` with `to`, `goal`, and `files` (project-relative paths).
-   Use `wait: true` only for short work; otherwise continue and poll.
+1. Read the project Markdown yourself first (`.vault/` and the relevant docs),
+   and explore the code yourself.
+2. Call `list_agents` to see the verified agents (id `platform.role`, model,
+   effort). Pick a `platform.subagent` Worker. If it reports the gateway is
+   down, tell the user the start command and stop.
+3. Call `delegate` with one task:
+   - `to`: the Worker id, for example `<platform>.subagent`.
+   - `goal`: one or two sentences.
+   - `files`: project-relative write scope.
+   - `docs`: the Markdown the Worker reads first (project-relative paths or vault
+     ids such as `ADR-0003`).
+   - `acceptance`: the acceptance criteria, as a list.
+   - `tests`: the test commands to run, as a list.
+   - `e2e`: ONE E2E scenario for this task (600 characters at most), as exact steps with a concrete expected result (for example, "run X, expect `108.00 TL`"), never "compare with the document". Required for
+     `<platform>.subagent`. Use `none: <reason>` only for docs or read-only work;
+     a bare `none` without a reason is refused. While the task runs the result
+     shows `E2E: pending`.
+   - `wait`: `true` only for short work; otherwise poll.
+   Do not paste long context. Never pass secrets, tokens or full file contents.
 4. Poll with `task_status` until the state is `TASK_STATE_COMPLETED`,
-   `TASK_STATE_FAILED`, `TASK_STATE_CANCELED`, or `TASK_STATE_INPUT_REQUIRED`.
-   Read the returned result text; it is truncated at 4000 characters.
-5. Record the outcome: call `inbox_add` with the title and a short body (what was
-   asked, what came back, what to decide next). Do not write decisions silently.
-6. Use `cancel_task` if the work is no longer needed.
+   `TASK_STATE_FAILED`, `TASK_STATE_CANCELED` or `TASK_STATE_INPUT_REQUIRED`.
+   Read the result text (truncated at 4000 characters) and the E2E status:
+   `passed`, `failed`, `not_run`, `not_reported` or `not_required`.
+5. Check the evidence yourself. Re-run the key tests after integration. A task
+   counts as done only when the E2E status is `passed` or `not_required`.
+   Otherwise send the same task back with the concrete failure, at most two
+   retries, then ask the user. Check every `Assumption:` line in the reply before accepting; clarify any ambiguous Markdown rule before delegating.
+6. Record the outcome: call `inbox_add` with the title and a short body (what was
+   asked, what came back, E2E status, what to decide next). Do not write
+   decisions silently.
+7. Use `cancel_task` if the work is no longer needed.
 
 ## Rules
 
 - Depth is inherited from `AO_A2A_DEPTH`. Do not re-delegate beyond what the
   gateway allows; a depth error means stop and do the work yourself.
-- Never pass secrets, tokens, or full file contents in `goal` or `files`.
 - Check `models_status` if a platform or model looks wrong before delegating.

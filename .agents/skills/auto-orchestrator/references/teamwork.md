@@ -1,5 +1,8 @@
 # Teamwork from the main chat (V7.4)
 
+Opt-in only: use this bridge when the user asks for `/teamwork` or a managed
+team. The default workflow is the two-role flow in `../SKILL.md`.
+
 Use the local bridge instead of asking the user to open another chat or terminal:
 
 ```bash

@@ -76,7 +76,7 @@ class CardSizeTests(TaskCardTestCase):
         card = tc.build_card(self.root, result["task_id"])
         self.assertTrue(card.startswith(f"# {result['task_id']} Big task\n"))
         self.assertIn("## Memory protocol", card)
-        self.assertIn("- More context: python tools/vault.py search", card)
+        self.assertIn(f"- More context: {tc.vault_command(self.root)} search", card)
         self.assertIn("inbox-add --agent <you> --platform codex", card)
         self.assertIn("- Never edit .vault/decisions or .vault/tasks directly.", card)
         self.assertRegex(card, r"- … \d+ more\n")
@@ -332,7 +332,7 @@ class CliTests(TaskCardTestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("# T-0001 Script", proc.stdout)
-        self.assertIn("python tools/vault.py inbox-add", proc.stdout)
+        self.assertIn(f"{tc.vault_command(self.root)} inbox-add", proc.stdout)
 
 
 if __name__ == "__main__":

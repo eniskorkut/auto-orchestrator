@@ -10,7 +10,7 @@ Bu belge üç şeyi anlatır: projenin ne yaptığı, neye ulaşmaya çalıştı
 
 Auto-Orchestrator, Codex, OpenCode, Antigravity (`agy`), Cursor ve Claude Code gibi kodlama ajanlarını **tek bir yerden** yönetmeyi sağlayan bir araç setidir. Bir projeye kurulur ve şunları ekler:
 
-- **Ajan rolleri ve kuralları:** her IDE'de orkestratör ve alt ajan (subagent) davranışı; görevleri parçalara bölüp doğrulama adımlarıyla çalıştırma.
+- **İki rollü iş akışı:** her IDE'de aynı kurallar. Yönetici (orchestrator) işi proje belgelerinden okuyup böler ve sonucu denetler; İşçi (subagent) her görevi kendi testleri ve uçtan uca (E2E) senaryosuyla yapar ve kanıtını bildirir. Ayrıntı için aşağıdaki "İş akışı: iki rol" bölümüne bakın.
 - **Platform başına model seçimi:** her IDE için orkestratör ve alt ajan modeli ayrı ayrı seçilir. Seçilen modeller ilgili CLI'nin kendi model listesine karşı doğrulanır; hiçbir model çağrılmadan, token harcanmadan kontrol edilir.
 - **Proje hafızası (vault):** proje içinde `.vault/` klasörü, Obsidian ile uyumlu Markdown notlar. Kararlar (`decision`), görevler (`task`) ve ajanların bıraktığı notlar (`inbox`) burada tutulur. İstenirse bu klasör merkezi bir Obsidian klasörüne bağlanır.
 - **Küçük bağlam:** alt ajanlara tüm proje geçmişi yerine 2 KB'lık **görev kartı** (task card) verilir. Ajan sonuçları inbox'a yazılır, siz gözden geçirip hafızaya alırsınız.
@@ -54,6 +54,17 @@ Henüz tam kanıtlanmamış (Windows dahil): canlı IDE uçtan uca testi, OpenCo
 ```
 
 ---
+
+### İş akışı: iki rol
+
+Varsayılan iş akışında iki rol vardır:
+
+- **Yönetici** (Lead, registry rolü `orchestrator`): ana oturumdur. Proje Markdown dosyalarını önce okur: `.vault/` içindeki kararlar ve görevler ile isteğe ilgili belgeler. Keşfi ve araştırmayı kendisi yapar; işin küçük mü yoksa bölünmesi mi gerektiğine karar verir. Her İşçiye tek bir görev verir, dönen sonucu ve kanıtını kendisi denetler ve son kararı verir. Devrettiği işin kodunu kendisi yazmaz.
+- **İşçi** (Worker, registry rolü `subagent`): tek bir görevi yapar. Kendisine verilen Markdown dosyalarını önce okur, yalnızca o görevi yapar, testlerini ve E2E senaryosunu çalıştırır ve kanıtı bildirir. Başka ajan başlatmaz; engellenirse nedenini söyleyip durur.
+
+Her İşçi görevinde şunlar bulunur: ilgili Markdown dosyaları, kabul kriterleri, çalıştırılacak testler ve o göreve özel bir E2E senaryosu; Yönetici senaryoyu adım adım ve somut beklenen sonuçla (örneğin "X'i çalıştır, `108.00 TL` bekle") yazar, Markdown'daki belirsiz bir kuralı devretmeden önce netleştirir (gerekirse kullanıcıya sorar) ve İşçinin her `Assumption:` satırını sonucu kabul etmeden denetler. Yalnızca belge ya da salt okunur işler için `none: <neden>` yazılır. İşçinin cevabının son satırı `E2E: passed`, `E2E: failed - <neden>` veya `E2E: not run - <neden>` olur. Başarısız bir sonuç, somut hatasıyla birlikte aynı İşçi görevine geri gönderilir; en fazla iki kez tekrarlanır, ardından karar kullanıcıya bırakılır. Birbirinden bağımsız İşçiler yalnızca farklı dosyalar üzerinde çalışıyorsa paralel çalışır.
+
+Varsayılan olarak ayrı bir denetçi (reviewer) ya da kaşif (explorer) ajanı yoktur. Yönetilen `/teamwork` modları ve diğer ajan profilleri yalnızca siz açıkça istediğinizde çalışır. Ayrıntılı metin: `.agents/skills/auto-orchestrator/SKILL.md`, "Default workflow: two roles" bölümü.
 
 ## 2. Önce hangi programlar gerekli?
 
@@ -118,7 +129,7 @@ Sihirbaz beş adımdan oluşur. Her adım önce ne yapacağını yazar, sonra so
 
 1. **Ortam kontrolü (salt okunur):** Python sürümü, git, her CLI'nin sürümü ve oturum durumu (hazır / oturum açılmalı / kurulu değil). Eksik CLI için resmî komutu yazar.
 2. **Proje kurulumu:** hangi IDE'lere kurulacağını sorar (varsayılan: bulunan CLI'ler). `tools/install.py` çalıştırır, `--skip-models` ile. Vault klasörünü oluşturmak ister misiniz, merkezi bir Obsidian klasörüne bağlansın mı diye sorar.
-3. **Modeller:** platform başına orkestratör ve alt ajan modelini seçtirir; kapsam olarak genel (global) ya da yalnızca bu proje. Sonunda mevcut ayarların tablosunu gösterir.
+3. **Modeller:** platform başına Yönetici (orchestrator) ve İşçi (subagent) modelini ve efor düzeyini seçtirir; kapsam olarak genel (global) ya da yalnızca bu proje. Sonunda mevcut ayarların tablosunu gösterir.
 4. **MCP köprüsü:** önce kuru çalıştırma (dry run) çıktısını gösterir. Yalnızca "evet" derseniz IDE yapılandırmalarına yazar (`--apply`).
 5. **Geçit (gateway):** nasıl çalıştığını anlatır ve başlatma komutunu gösterir. Yalnızca "evet" derseniz arka planda başlatır.
 
@@ -189,6 +200,8 @@ python3 tools/model_setup.py --show --root /yol/proje
 python3 tools/model_setup.py --set codex.subagent=<model>[:effort] --scope project --root /yol/proje
 ```
 
+Dashboard'daki **Modeller** ekranından da aynı değişiklikler yapılabilir (bkz. aşağıdaki dashboard notu). Her platform için iki seçim vardır: Yönetici (`orchestrator`) ve İşçi (`subagent`).
+
 Codex alt ajan modeli değişince `.codex/config.toml` yeniden üretilmelidir. Sihirbaz bunu model değişikliğinden sonra kendisi yapar; elle yaptıysanız `tools/install.py --target ... --platform codex --skip-models` komutunu tekrar çalıştırın.
 
 ---
@@ -246,6 +259,8 @@ python3 tools/dashboard.py --root <proje> --open
 ```
 
 Dashboard'u bu depodan çalıştırın. Global kurulumdaki kopya tek başına geçide ulaşamaz ve "ulaşılamıyor" gösterir.
+
+**Modeller ekranı:** Dashboard'un Modeller ekranında her platform için Yönetici ve İşçi modelini ve efor düzeyini seçebilir, ayarı tüm projeler için ya da yalnızca bu proje için kaydedebilirsiniz. Kaydetme, `tools/model_setup.py` ile aynı `models.toml` dosyasını yazar. `--demo` modunda ekran düzenlenemez. Dashboard'un yazdığı tek şeyler izin kararları ve model seçimidir; görev başlatmaz, durdurmaz ya da ajanlara mesaj göndermez.
 
 Onay akışı: sorulması gereken bir istek görevi "onay bekleniyor" durumuna (`TASK_STATE_INPUT_REQUIRED`) alır; durum metni örneğin `waiting for approval: execute (python3 -m unittest)` olur. Görev bu sırada çalışıyor sayılır ve iptal edilebilir. Onay, `GET /admin/approvals` ile listelenir; insan `POST /admin/approvals/<id>` ile `allow` ya da `deny` yanıtlar. Yalnızca `allow` işlemi çalıştırır; diğer her sonuç red sayılır. Bekleyen onay kalmayınca görev yeniden "çalışıyor" olur.
 

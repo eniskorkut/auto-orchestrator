@@ -38,11 +38,13 @@ state transitions and refuses to call unknown evidence "verified".
 
 It is **not** just a collection of agent prompts. Skills and agents do the work;
 the CLI adds durable plans, canonical write scopes, typed dispatch records,
-run-bound test evidence, single-use HMAC receipts and a dashboard that is read-only except for allow or deny decisions on agent permission requests.
+run-bound test evidence, single-use HMAC receipts and a dashboard whose only writes are permission decisions and model selection.
 When evidence is missing, the system says `unknown` instead of inventing success.
 
 ## Features
 
+- **Two-role workflow.** One Lead plans, explores and checks; Workers each run
+  one task with its tests and one E2E scenario. See below.
 - **Native teamwork coordination.** Plans milestones and tasks, then leaves
   spawning to the IDE's own native subagent system.
 - **Grill-Me requirement refinement.** A durable, one-question-at-a-time
@@ -63,10 +65,37 @@ When evidence is missing, the system says `unknown` instead of inventing success
   interviews, handoffs and Git observations survive an IDE change.
 - **Evidence dashboard.** A loopback-only console for runs, native spans, checks,
   milestones, ownership and the Virtual Agent Office. Its evidence views are
-  read-only; the one write is an allow or deny decision on a pending agent
-  permission request.
+  read-only; its writes are allow or deny decisions on pending agent permission
+  requests and model selection on the Models screen.
 - **Conservative telemetry.** Opaque IDs, timestamps, platform and status only.
   No prompts, source code, commands, tool output, API keys or uploads.
+
+## Default workflow: two roles
+
+The default workflow has exactly two roles:
+
+- **Lead** (Turkish: *Yönetici*; registry role `orchestrator`) is the main
+  session. It reads the project Markdown first (`.vault/` decisions and tasks,
+  plus the relevant docs), does the exploration itself, decides whether the job
+  is small or must be split, and gives each Worker one task. It checks the
+  returned result and its evidence and makes the final decision. It does not
+  write the code of a delegated task.
+- **Worker** (Turkish: *İşçi*; registry role `subagent`) does one task. It reads
+  the Markdown files it is given, does only that task, writes and runs its tests,
+  runs its E2E scenario and reports evidence. It starts no agents.
+
+Each Worker task carries the related Markdown files, the acceptance criteria,
+the tests to run and one E2E scenario specific to that task. Only docs or
+read-only work may use `none: <reason>`. The Worker's last line is `E2E: passed`,
+`E2E: failed - <reason>` or `E2E: not run - <reason>`. A failed result goes back
+to the same Worker task with the concrete failure; after two retries the user
+decides. Independent Workers run in parallel only when they do not touch the
+same files.
+
+There is no separate reviewer or explorer agent by default. The managed
+`/teamwork` modes and the other agent profiles run only when you ask for them.
+The canonical text is in
+[`.agents/skills/auto-orchestrator/SKILL.md`](.agents/skills/auto-orchestrator/SKILL.md).
 
 ## How it works
 
@@ -78,7 +107,7 @@ flowchart TD
     D --> E[Ownership and dependency checks]
     E --> F[Native IDE dispatch]
     F --> G[Task outputs and artifacts]
-    G --> H[Real tests and independent review]
+    G --> H[Real tests, E2E and Lead check]
     H --> I{Evidence matches?}
     I -- verified --> J[Verified completion]
     I -- missing or unknown --> K[Blocked or recovery required]
@@ -220,7 +249,8 @@ ready:
 /grill-me approve
 ```
 
-Then start the approved work:
+Managed Teamwork is opt-in: use it when you ask for it. The default workflow
+is the two-role flow above. To start the approved work as a managed run:
 
 ```text
 /teamwork --mode balanced Implement the approved login flow
@@ -276,10 +306,13 @@ All three dashboard images come from the real application running with
 `--demo`; the `DEMO DATA` badge is visible. They are not real user data or a
 benchmark.
 
-The dashboard is read-only apart from permission decisions: it cannot spawn, stop
-or message an agent, claim a task, merge a worktree or replace the CLI. It can
-allow or deny one pending agent permission request at a time. See
-[Dashboard](docs/DASHBOARD.md).
+The dashboard is read-only apart from two writes. It can allow or deny one
+pending agent permission request at a time. Its **Models** screen lets you pick
+the Lead (`orchestrator`) and Worker (`subagent`) model and effort per platform,
+for all projects or for one project; saving writes the same `models.toml` as
+`tools/model_setup.py`. In `--demo` mode the Models screen is not editable. The
+dashboard cannot spawn, stop or message an agent, claim a task, merge a worktree
+or replace the CLI. See [Dashboard](docs/DASHBOARD.md).
 
 ## Security and verification
 
@@ -337,8 +370,10 @@ non-guarantees.
 
 ## Models, memory and vault
 
-Per-platform orchestrator and subagent models live in `models.toml` (global
-and per project) and are verified against each CLI's own model list before
+Each platform has two model choices: the Lead (`orchestrator`) and the Worker
+(`subagent`), each with an optional effort. They live in `models.toml` (global
+and per project), are chosen on the dashboard Models screen or with
+`tools/model_setup.py`, and are verified against each CLI's own model list before
 dispatch. `install.py --vault` adds an Obsidian-compatible `.vault/` with
 decisions, tasks, an agent inbox and a capped `MEMORY.md`; `--vault-central DIR`
 links it into a central folder. Task cards stay under 2 KB, and the runner is

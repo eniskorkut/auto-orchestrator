@@ -6,6 +6,13 @@ most ``CARD_LIMIT`` UTF-8 bytes. Instead of a memory dump, the card points the
 subagent at ``tools/vault.py search`` for more context and at the vault inbox
 for findings. The orchestrator reviews the inbox and promotes what is kept.
 
+A task can also carry ``docs`` (vault ids or project-relative ``.md`` paths the
+worker reads first), ``tests`` (what the worker writes and runs) and ``e2e`` (the
+end-to-end scenario the worker runs as a user would, or ``none: <reason>``). They
+are stored as ``## Docs``, ``## Tests`` and ``## E2E`` in the task note, so the
+card can be rebuilt from the vault. A subagent card always ends with
+``## Worker rules``, which ask the worker to end its reply with an E2E status line.
+
 Stdlib only. Errors from the vault and the model registry propagate as
 ``vault.VaultError`` and ``model_registry.ModelConfigError``; problems specific
 to task cards raise ``TaskCardError``.
@@ -14,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -54,7 +63,20 @@ _STOPWORDS = frozenset({"the", "and", "for", "with", "from", "that", "this", "in
                         "all", "are", "not", "use", "make", "add", "new"})
 _TASK_ID = re.compile(r"T-\d{4,}")
 _ADR_ID = re.compile(r"ADR-\d{4,}")
+_VAULT_REF = re.compile(r"(?:ADR|T)-\d{4,}")  # a doc entry that names a vault note by id
+_DRIVE = re.compile(r"[A-Za-z]:")
+_NONE_FORM = re.compile(r"none(?P<colon>\s*:)?(?P<reason>.*)", re.IGNORECASE)
 _PLACEHOLDER_TEXT = frozenset({"", "_pending_", "_TBD_", "_not recorded_", "_none_"})
+VAULT_SCRIPT = Path(__file__).resolve().parent / "vault.py"  # used when the project has no tools/vault.py
+WORKER_RULES = (
+    "- Do only this task. Do not start other agents or delegate further.",
+    "- Write and run the task's tests and the E2E test yourself. A check you did not run is not passed.",
+    "- If the docs are unclear or contradict the task, list each assumption in your reply, one line "
+    "starting Assumption:. If a wrong guess would be costly, stop and report instead.",
+    "- If blocked, stop and say why.",
+    "- End your reply with one line, exactly one of: E2E: passed | E2E: failed - <reason> | "
+    "E2E: not run - <reason>",
+)
 
 
 class TaskCardError(ValueError):
@@ -139,15 +161,104 @@ def _bullets_md(items: list[str]) -> str:
     return "\n".join(f"- {item}" for item in items) if items else "_none_"
 
 
+def _raw_list(value, field: str) -> list[str]:
+    """Like ``_str_list`` but keeps the inner spacing of each entry (file paths)."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
+        raise TaskCardError(f"{field} must be a list of strings")
+    out: list[str] = []
+    for item in value:
+        text = item.strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _doc_ref(root: Path, raw: str, *, windows: bool) -> str:
+    """Check one ``docs`` entry; return its vault id, or its project-relative posix path."""
+    if _VAULT_REF.fullmatch(raw):
+        try:
+            vault.get_note(root, raw)
+        except vault.VaultError:
+            raise TaskCardError(f"doc {raw} is not a note in the vault") from None
+        return raw
+    text = raw.replace("\\", "/") if windows else raw
+    if raw.startswith(("/", "\\")) or _DRIVE.match(raw) or text.startswith("/"):
+        raise TaskCardError(f"doc must be project-relative, not absolute: {raw}")
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if ".." in parts:
+        raise TaskCardError(f"doc escapes the project root: {raw}")
+    if not parts or not parts[-1].lower().endswith(".md"):
+        raise TaskCardError(f"doc must be a .md file inside the project: {raw}")
+    if parts[0] == vault.VAULT_DIRNAME:
+        raise TaskCardError(f"vault notes are referenced by id, e.g. ADR-0001: {raw}")
+    rel = "/".join(parts)
+    base = root.resolve()
+    resolved = (base / rel).resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        raise TaskCardError(f"doc resolves outside the project root (symlink?): {raw}") from None
+    if not resolved.is_file():
+        raise TaskCardError(f"doc not found: {rel}")
+    return rel
+
+
+def doc_refs(root, docs) -> list[str]:
+    """Validate ``docs`` (vault ids or project-relative ``.md`` paths). Writes nothing."""
+    base = Path(root)
+    refs: list[str] = []
+    for raw in _raw_list(docs, "docs"):
+        ref = _doc_ref(base, raw, windows=os.name == "nt")
+        if ref not in refs:
+            refs.append(ref)
+    return refs
+
+
+def e2e_reason(e2e) -> str | None:
+    """The reason of an ``none: <reason>`` E2E value, else None.
+
+    A bare ``none`` (or ``none:`` with nothing after it) is an error: the reason is required.
+    """
+    match = _NONE_FORM.fullmatch(_flat(e2e))
+    if match is None:
+        return None
+    reason = match.group("reason").strip()
+    if match.group("colon") is None and reason:
+        return None  # "none of the buttons ..." is a scenario, not the no-E2E form
+    if not reason:
+        raise TaskCardError("e2e 'none' needs a reason: pass none: <reason>")
+    return reason
+
+
+def _e2e_text(value) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TaskCardError("e2e must be a string")
+    return _flat(value) or None
+
+
 def _task_body(goal: str, constraints: list[str], acceptance: list[str],
-               files: list[str]) -> str:
-    return "\n\n".join([
+               files: list[str], *, docs: list[str] = (), tests: list[str] = (),
+               e2e: str | None = None) -> str:
+    parts = [
         "## Goal\n\n" + goal.strip(),
         "## Constraints\n\n" + _bullets_md(constraints),
         "## Acceptance\n\n" + _bullets_md(acceptance),
         "## Files\n\n" + _bullets_md(files),
-        "## Notes\n\n_none_",
-    ])
+    ]
+    if docs:
+        parts.append("## Docs\n\n" + _bullets_md(list(docs)))
+    if tests:
+        parts.append("## Tests\n\n" + _bullets_md(list(tests)))
+    if e2e:
+        parts.append("## E2E\n\n" + e2e)
+    parts.append("## Notes\n\n_none_")
+    return "\n\n".join(parts)
 
 
 def _replace_notes(body: str, addition: str) -> str:
@@ -233,13 +344,55 @@ def _task_note(root, task_id: str) -> dict:
 # ---------------------------------------------------------------------------
 
 def _view(task_id, title, platform, role, model, effort, goal, constraints,
-          acceptance, files, decisions) -> dict:
+          acceptance, files, decisions, *, docs=(), tests=(), e2e=None) -> dict:
     return {
         "id": task_id, "title": _flat(title), "platform": str(platform or "-"),
         "role": role or "subagent", "model": model, "effort": effort,
         "goal": _flat(goal), "constraints": constraints, "acceptance": acceptance,
         "files": files, "decisions": decisions,
+        "docs": list(docs), "tests": list(tests), "e2e": e2e,
     }
+
+
+def vault_command(root, *, windows: bool | None = None) -> str:
+    """The command that runs vault.py for an agent working in the project root.
+
+    The relative ``tools/vault.py`` when the project has one, else the absolute path of the
+    vault.py next to this file (the agent's cwd is the project root, and vault.py takes its
+    root from cwd). ``python3`` on POSIX, ``python`` on Windows; the path is quoted for that shell.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    if (Path(root) / "tools" / "vault.py").is_file():
+        script = "tools/vault.py"
+    else:
+        script = str(VAULT_SCRIPT)
+        if windows:
+            if re.search(r"[\s&()^%!]", script):
+                script = f'"{script}"'
+        else:
+            script = shlex.quote(script)
+    return f"{'python' if windows else 'python3'} {script}"
+
+
+def _read_first_lines(docs: list[str], vault_cmd: str) -> list[str]:
+    return ["## Read first"] + [
+        f"- {vault_cmd} get {ref}" if _VAULT_REF.fullmatch(ref) else f"- {ref}"
+        for ref in docs
+    ]
+
+
+def _e2e_lines(e2e: str | None, role: str) -> list[str]:
+    """E2E section. Never truncated: a scenario, a no-E2E reason, or (subagents) a default."""
+    if e2e is None:
+        if role == "subagent":
+            return ["## E2E test", "Exercise the changed behaviour end to end as a user would."]
+        return []
+    reason = e2e_reason(e2e)
+    if reason is not None:
+        return ["## E2E test", f"Not required: {reason}. Do not ask for an E2E run; "
+                               f"end your reply with: E2E: not run - {reason}"]
+    return ["## E2E test", e2e]
 
 
 def _decision_lines(decisions: list[dict], max_decisions, summary_limit: int) -> list[str]:
@@ -267,26 +420,38 @@ def _file_lines(files: list[str], limit) -> list[str]:
     return out
 
 
-def _render(view: dict) -> str:
+def _render(view: dict, vault_cmd: str) -> str:
     platform = view["platform"]
+    role = view["role"]
     protocol = [
         "## Memory protocol",
-        '- More context: python tools/vault.py search "<query>" --json',
-        "- Record findings/decisions ONLY via: python tools/vault.py inbox-add"
+        "- Run these from the project root (the agent's cwd).",
+        f'- More context: {vault_cmd} search "<query>" --json',
+        f"- Record findings/decisions ONLY via: {vault_cmd} inbox-add"
         f' --agent <you> --platform {platform} --title "..." (body on stdin)',
         "- Never edit .vault/decisions or .vault/tasks directly.",
     ]
+    if role == "subagent":
+        protocol += ["## Worker rules", *WORKER_RULES]
     header = [
         f"# {view['id']} {view['title']}",
-        f"platform: {platform} · role: {view['role']} · model: {view['model'] or '-'}"
+        f"platform: {platform} · role: {role} · model: {view['model'] or '-'}"
         f" · effort: {view['effort'] or '-'}",
     ]
+    # Read first, Tests and E2E test are never degraded: if they do not fit, the card is refused.
+    required = []
+    if view["docs"]:
+        required += _read_first_lines(view["docs"], vault_cmd)
+    if view["tests"]:
+        required += ["## Tests"] + [f"- {item}" for item in view["tests"]]
+    required += _e2e_lines(view["e2e"], role)
     for summary_limit, max_decisions, files_limit, goal_limit in _STAGES:
         lines = header + ["## Goal", _cut(view["goal"], goal_limit), "## Constraints"]
         lines += [f"- {item}" for item in view["constraints"]] or ["- (none)"]
         if view["acceptance"]:
             lines.append("## Acceptance")
             lines += [f"- {item}" for item in view["acceptance"]]
+        lines += required
         lines.append("## Relevant decisions (do not contradict)")
         lines += _decision_lines(view["decisions"], max_decisions, summary_limit)
         lines.append("## Files")
@@ -296,7 +461,8 @@ def _render(view: dict) -> str:
         if len(text.encode("utf-8")) <= CARD_LIMIT:
             return text
     raise TaskCardError(
-        f"task card exceeds {CARD_LIMIT} bytes even after degradation; shorten constraints or acceptance"
+        f"task card exceeds {CARD_LIMIT} bytes even after degradation; "
+        "shorten constraints, acceptance, docs, tests or e2e"
     )
 
 
@@ -322,8 +488,11 @@ def build_card(root, task_id) -> str:
         _items(sections.get("Acceptance", [])),
         _items(sections.get("Files", [])),
         decisions,
+        docs=_items(sections.get("Docs", [])),
+        tests=_items(sections.get("Tests", [])),
+        e2e="\n".join(sections.get("E2E", [])).strip() or None,
     )
-    return _render(view)
+    return _render(view, vault_command(root))
 
 
 # ---------------------------------------------------------------------------
@@ -332,7 +501,7 @@ def build_card(root, task_id) -> str:
 
 def create_task(root, title, goal, *, platform, role="subagent", files=None,
                 constraints=None, acceptance=None, branch=None, resolve_model=True,
-                registry=None) -> dict:
+                registry=None, docs=None, tests=None, e2e=None) -> dict:
     title_s = _require_text(title, "title")
     goal_s = _require_text(goal, "goal")
     platform = _check_platform(platform)
@@ -340,6 +509,10 @@ def create_task(root, title, goal, *, platform, role="subagent", files=None,
     file_items = _str_list(files, "files")
     constraint_items = _str_list(constraints, "constraints")
     acceptance_items = _str_list(acceptance, "acceptance")
+    doc_items = doc_refs(root, docs)  # checked before anything is written
+    test_items = _str_list(tests, "tests")
+    e2e_text = _e2e_text(e2e)
+    e2e_reason(e2e_text)  # a bare "none" is refused here
 
     model = effort = None
     if resolve_model:
@@ -351,9 +524,11 @@ def create_task(root, title, goal, *, platform, role="subagent", files=None,
     decisions = _relevant_decisions(root, title_s, goal_s)
     # Size-check with the real layout before anything is written.
     _render(_view(PLACEHOLDER_ID, title_s, platform, role, model, effort, goal_s,
-                  constraint_items, acceptance_items, file_items, decisions))
+                  constraint_items, acceptance_items, file_items, decisions,
+                  docs=doc_items, tests=test_items, e2e=e2e_text), vault_command(root))
 
-    body = _task_body(goal_s, constraint_items, acceptance_items, file_items)
+    body = _task_body(goal_s, constraint_items, acceptance_items, file_items,
+                      docs=doc_items, tests=test_items, e2e=e2e_text)
     path = vault.write_note(
         root, "task", title_s, body, platform=platform, role=role, model=model,
         effort=effort, branch=branch, decisions=[d["link"] for d in decisions],
@@ -463,7 +638,7 @@ def _cmd_new(args, root):
     result = create_task(
         root, args.title, args.goal, platform=args.platform, role=args.role,
         files=args.file, constraints=args.constraint, acceptance=args.accept,
-        resolve_model=not args.no_model,
+        resolve_model=not args.no_model, docs=args.doc, tests=args.test, e2e=args.e2e,
     )
     _emit(args, result, result["card"])
 
@@ -525,6 +700,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", action="append", default=None)
     p.add_argument("--constraint", action="append", default=None)
     p.add_argument("--accept", action="append", default=None)
+    p.add_argument("--doc", action="append", default=None,
+                   help="vault id (ADR-0001) or project-relative .md path the worker reads first")
+    p.add_argument("--test", action="append", default=None,
+                   help="a test the worker writes and runs (repeatable)")
+    p.add_argument("--e2e", default=None,
+                   help="end-to-end scenario the worker runs as a user would, or none: <reason>")
     p.add_argument("--no-model", dest="no_model", action="store_true",
                    help="skip model registry resolution")
     p.set_defaults(func=_cmd_new)

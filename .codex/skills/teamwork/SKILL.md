@@ -1,9 +1,13 @@
 ---
 name: teamwork
-description: Native Codex Teamwork coordination with the universal Auto-Orchestrator CLI. Use for non-trivial coding work that benefits from native subagents, persistent project memory, verified requirements contracts and explicit sequential IDE handoffs.
+description: Native Codex Teamwork coordination with the universal Auto-Orchestrator CLI. Opt-in only, when the user asks for Teamwork: managed native subagent teams with persistent project memory, verified requirements contracts and explicit sequential IDE handoffs. The default workflow is the two-role flow in auto-orchestrator.
 ---
 
 # Teamwork in Codex
+
+Opt-in only. Use this skill when the user asks for Teamwork or managed native
+subagent teams. The default workflow is the two-role flow (Lead and Worker) in
+`.agents/skills/auto-orchestrator/SKILL.md`; do not start Teamwork by default.
 
 Codex is the parent session. It owns its subagents, sandbox, approvals and
 permissions. Teamwork in Codex is **native execution**: the universal CLI writes
@@ -71,7 +75,8 @@ Codex, and never start an external orchestrator process.
 
 - Use Codex's native subagent tools and the definitions in `.codex/agents/`.
 - Choose `auto_planner`, `auto_implementer`, `auto_tester` and `auto_reviewer`
-  by scope, not as a fixed roster.
+  by scope, not as a fixed roster. These managed roles are used only in an
+  opted-in Teamwork run; the default workflow uses Workers with one task each.
 - At most three concurrent subagents by default.
 - Give each subagent a bounded objective, exact read/write scope, dependencies,
   acceptance checks and result format.

@@ -8,8 +8,8 @@ stdlib Python and runs on macOS, Linux and Windows.
 
 - **Models**: `models.toml` at two scopes. Global is `~/.auto-orchestrator/models.toml`;
   project is `<project>/.auto-orchestrator/models.toml` and overrides global per
-  platform and role. Roles are `orchestrator` and `subagent`, each with a `model`
-  and optional `effort`.
+  platform and role. Roles are `orchestrator` (the Lead) and `subagent` (the Worker),
+  each with a `model` and optional `effort`.
 - **Verification and dispatch gate**: `tools/model_registry.py check` validates
   each configured model against the platform's own list and writes
   `models.lock.json`. `resolve()` returns a model only when its lock entry is
@@ -51,7 +51,8 @@ Choices are dynamic. Change them at any time, from any entry point:
 |---|---|---|
 | Terminal wizard | `python3.11 tools/model_setup.py --root . --platform codex` | Numbered list; blank keeps the current value, `-` clears it. Asks the scope when `--root` is given. Needs a terminal. |
 | Show state | `python3.11 tools/model_setup.py --root . --show` | Effective config and lock status. Read-only. |
-| Script or IDE | `python3.11 tools/model_setup.py --root . --scope project --set claude.subagent=haiku:medium` | Works without a terminal. Invalid values are refused and nothing is written. |
+| Script or IDE | `python3.11 tools/model_setup.py --root . --scope project --set <platform>.<role>=<model>[:<effort>]` | Works without a terminal. Invalid values are refused and nothing is written. |
+| Dashboard | `python3.11 tools/dashboard.py --root . --open`, then the **Models** screen | Picks the Lead (`orchestrator`) and Worker (`subagent`) model and effort per platform, for all projects or one project. Saving writes the same `models.toml`. Read-only in `--demo` mode. |
 | OpenCode | `/models` (`.opencode/commands/models.md`) | Runs `--show`, then `--set` after you confirm. |
 | Skill | `models` (`.agents/skills/models/SKILL.md`) | Same flow for Codex, Cursor and Antigravity. |
 | Installer | `install.py --models-set codex.subagent=gpt-6-luna:max` | Writes the project `models.toml` before rendering. The wizard runs after install on a terminal unless `--skip-models`. |
@@ -103,10 +104,20 @@ statuses are `todo, doing, blocked, done`.
 
 ## Task cards (2 KB)
 
-`task_card.py` renders each subagent card to at most 2048 UTF-8 bytes. The card
-holds the goal, constraints, acceptance checks, the model and effort, relevant
-decision summaries and the file list. It points at `vault.py search` for more
-context instead of pasting a memory dump. If a card does not fit, the renderer
+`task_card.py` renders each Worker card to at most 2048 UTF-8 bytes. Each Worker
+task gets one card with: the goal, the Markdown files to read first (`--doc`, a
+project-relative path or a vault id such as `ADR-0003`), constraints, acceptance
+checks (`--accept`), the tests to run (`--test`, repeatable), exactly one E2E
+scenario (`--e2e "<scenario>"`, or `none: <reason>` for docs or read-only work),
+the model and effort, relevant decision summaries and the file list. The card
+has an `E2E test` section (a generic default when `--e2e` is omitted) and
+`Read first`, `Tests` and `Worker rules` sections when they apply. The Worker runs
+the tests and the E2E scenario itself and reports `E2E: passed`,
+`E2E: failed - <reason>` or `E2E: not run - <reason>`. For tasks delegated through
+the MCP `delegate` tool, the gateway marks the card `done` only with E2E `passed`
+or `not_required`, otherwise `blocked`. `task_card.py finish` records the status
+you pass and does not check E2E. The card points at `vault.py search`
+for more context instead of pasting a memory dump. If a card does not fit, the renderer
 shortens the goal and lists fewer decisions and files, then raises an error if
 it still exceeds the limit.
 
@@ -157,7 +168,7 @@ python3.11 tools/doctor.py --models --root /path/to/project --strict
 
 # 5. Use the vault
 python3.11 tools/vault.py search "auth decision" --root /path/to/project
-python3.11 tools/vault.py inbox-add --agent reviewer --body "Finding ..." --root /path/to/project
+python3.11 tools/vault.py inbox-add --agent worker --body "Finding ..." --root /path/to/project
 ```
 
 `install.py --uninstall` removes installer-owned files and the managed

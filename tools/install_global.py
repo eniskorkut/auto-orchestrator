@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BEGIN = '<!-- auto-orchestrator:begin -->'
 END = '<!-- auto-orchestrator:end -->'
 GUIDANCE = """<!-- auto-orchestrator:begin -->
-For non-trivial coding tasks consult the installed auto-orchestrator skill. Delegate independent work to native subagents automatically (max three), protect shared files, and verify integrated results. Trivial tasks use one agent. Never invent model execution, tests, or human time savings.
+For non-trivial coding tasks consult the installed auto-orchestrator skill and use its two-role workflow: the Lead (orchestrator) reads the project Markdown, explores and splits the job; each Worker (subagent) does ONE task with its related Markdown files, acceptance criteria, tests and one E2E scenario, and ends with `E2E: passed`, `E2E: failed - <reason>` or `E2E: not run - <reason>`. No separate reviewer or explorer agents by default. Run Workers in parallel only on disjoint files (max three). Protect shared files and verify integrated results. Trivial tasks use one agent. Never invent model execution, tests, or human time savings.
 <!-- auto-orchestrator:end -->"""
 MANIFEST = 'auto-orchestrator-global-manifest.json'
 V71_MODULES = ('project_registry.py', 'event_stream.py', 'event_model.py',

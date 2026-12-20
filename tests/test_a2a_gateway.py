@@ -103,6 +103,12 @@ def root_ids(gw: Gateway) -> list[str]:
     return [skill["id"] for skill in gw.root_card()["skills"]]
 
 
+def passing_reply(text: str) -> dict:
+    """A completed run whose reply ends with a passing E2E line (subagent tasks need one)."""
+    return {"error": None, "stop_reason": "end_turn", "text": f"{text}\nE2E: passed",
+            "exit_code": 0, "warnings": []}
+
+
 class FakeExecutor:
     """Records calls. Optionally blocks on ``gate`` or returns ``next_result``."""
 
@@ -339,11 +345,13 @@ class GatewaySecurityTests(GatewayTestCase):
 class GatewayTaskTests(GatewayTestCase):
     def test_send_nonblocking_completes_with_artifact_and_vault_card(self):
         self.start()
+        self.executor.next_result = passing_reply("fake result for codex.subagent")
         task = self.client.send("codex.subagent", "fix the parser", metadata={"files": ["src/parse.py"]})
         self.assertIn(task["status"]["state"], (proto.TASK_STATE_SUBMITTED, proto.TASK_STATE_WORKING,
                                                 proto.TASK_STATE_COMPLETED))
         final = self.wait_state(task["id"], proto.TASK_STATE_COMPLETED)
-        self.assertEqual(final["artifacts"][0]["parts"][0]["text"], "fake result for codex.subagent")
+        self.assertEqual(final["artifacts"][0]["parts"][0]["text"], "fake result for codex.subagent\nE2E: passed")
+        self.assertEqual(final["metadata"]["e2e"], {"status": "passed", "detail": ""})
         self.assertEqual(final["history"][0]["parts"][0]["text"], "fix the parser")
         prompt = self.executor.calls[0]["prompt"]
         self.assertIn("fix the parser", prompt)
@@ -884,6 +892,7 @@ class GatewayPermissionTests(GatewayTestCase):
 
     def test_completed_without_warnings_has_no_status_message(self):
         self.start()
+        self.executor.next_result = passing_reply("clean result")
         task = self.client.send("codex.subagent", "clean job", blocking=True)
         self.assertEqual(task["status"]["state"], proto.TASK_STATE_COMPLETED)
         self.assertNotIn("message", task["status"])
@@ -1294,6 +1303,208 @@ class GatewayApprovalAgentTests(GatewayTestCase):
                 break
             time.sleep(0.05)
         self.assertEqual(busy, [], "an ACP worker thread stayed blocked on the approval")
+
+
+class E2ELineParserTests(unittest.TestCase):
+    def test_last_matching_line_wins_and_markup_is_ignored(self):
+        self.assertEqual(gw_mod.parse_e2e_line("E2E: failed - old\nwork\nE2E: passed"), ("passed", ""))
+        self.assertEqual(gw_mod.parse_e2e_line("E2E: passed\nthanks for reading"), ("passed", ""))
+        self.assertEqual(gw_mod.parse_e2e_line("**E2E: passed**"), ("passed", ""))
+        self.assertEqual(gw_mod.parse_e2e_line("  `E2E: failed - login 500`  "), ("failed", "login 500"))
+        self.assertEqual(gw_mod.parse_e2e_line("- E2E : PASSED"), ("passed", ""))
+        self.assertEqual(gw_mod.parse_e2e_line("> E2E: Not  Run - no browser"), ("not_run", "no browser"))
+
+    def test_dash_variants_and_missing_reason(self):
+        self.assertEqual(gw_mod.parse_e2e_line("E2E: failed \u2013 en dash"), ("failed", "en dash"))
+        self.assertEqual(gw_mod.parse_e2e_line("E2E: failed \u2014 em dash"), ("failed", "em dash"))
+        self.assertEqual(gw_mod.parse_e2e_line("E2E: failed"), ("failed", "no reason given"))
+        self.assertEqual(gw_mod.parse_e2e_line("E2E: not run."), ("not_run", "no reason given"))
+
+    def test_no_line_and_look_alikes_are_none(self):
+        self.assertIsNone(gw_mod.parse_e2e_line(""))
+        self.assertIsNone(gw_mod.parse_e2e_line("all tests passed"))
+        self.assertIsNone(gw_mod.parse_e2e_line("E2E: passedish"))
+        self.assertIsNone(gw_mod.parse_e2e_line("E2E: maybe"))
+
+    def test_detail_is_bounded_to_one_short_line(self):
+        status, detail = gw_mod.parse_e2e_line("E2E: failed - " + "x" * 900)
+        self.assertEqual(status, "failed")
+        self.assertLessEqual(len(detail), gw_mod.E2E_DETAIL_LIMIT)
+        self.assertTrue(detail.endswith("..."))
+
+    def test_verdict_for_none_scenario_and_scenario(self):
+        self.assertEqual(gw_mod.e2e_verdict("", "none: no UI here"),
+                         {"status": "not_required", "detail": "no UI here"})
+        self.assertEqual(gw_mod.e2e_verdict("E2E: not run - no browser", "none: no UI here"),
+                         {"status": "not_required", "detail": "no UI here"})
+        self.assertEqual(gw_mod.e2e_verdict("E2E: failed - boom", "none: no UI here"),
+                         {"status": "failed", "detail": "boom"})
+        self.assertEqual(gw_mod.e2e_verdict("", "Click login"),
+                         {"status": "not_reported", "detail": "the reply has no E2E line"})
+        self.assertEqual(gw_mod.e2e_verdict("E2E: not run - no browser", "Click login"),
+                         {"status": "not_run", "detail": "no browser"})
+        self.assertEqual(gw_mod.e2e_verdict("E2E: passed", None), {"status": "passed", "detail": ""})
+
+
+class GatewayE2ETests(GatewayTestCase):
+    """metadata.docs / tests / acceptance / e2e reach the card; the E2E line decides the vault status."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "notes.md").write_text("# notes\n", encoding="utf-8")
+
+    def orchestrator_row(self) -> None:
+        self.registry.rows.append({"platform": "codex", "role": "orchestrator", "model": "codex-o1",
+                                   "effort": None, "status": "verified"})
+
+    def send_subagent(self, reply: str, e2e: str | None = "Log in as a user", **metadata) -> dict:
+        self.start()
+        self.executor.next_result = {**passing_reply("x"), "text": reply}
+        meta = {"docs": ["docs/notes.md"], "tests": ["python3 -m unittest"], "acceptance": ["Login works"]}
+        meta.update(metadata)
+        if e2e is not None:
+            meta["e2e"] = e2e
+        return self.client.send("codex.subagent", "fix login", metadata=meta, blocking=True)
+
+    def vault_status(self, task: dict) -> str:
+        return vault.get_note(self.root, task["metadata"]["vaultTaskId"])["meta"]["status"]
+
+    def test_card_and_prompt_carry_docs_tests_acceptance_and_e2e(self):
+        task = self.send_subagent("done\nE2E: passed")
+        self.assertEqual(task["status"]["state"], proto.TASK_STATE_COMPLETED)
+        prompt = self.executor.calls[-1]["prompt"]
+        self.assertIn("## Read first\n- docs/notes.md", prompt)
+        self.assertIn("## Tests\n- python3 -m unittest", prompt)
+        self.assertIn("## E2E test\nLog in as a user", prompt)
+        self.assertIn("Login works", prompt)
+        self.assertIn("## Worker rules", prompt)
+        self.assertTrue(prompt.rstrip().endswith("E2E: not run - <reason>"))
+        note = vault.get_note(self.root, task["metadata"]["vaultTaskId"])
+        self.assertIn("## Docs\n\n- docs/notes.md", note["body"])
+        self.assertIn("## E2E\n\nLog in as a user", note["body"])
+        self.assertEqual(task["metadata"]["e2e"], {"status": "passed", "detail": ""})
+        self.assertEqual(self.vault_status(task), "done")
+
+    def test_each_reply_status_sets_state_metadata_and_vault_status(self):
+        cases = [
+            ("done\nE2E: passed", "passed", "", "done"),
+            ("done\n**E2E: passed**", "passed", "", "done"),
+            ("done\nE2E: failed - login returns 500", "failed", "login returns 500", "blocked"),
+            ("done\n`E2E: failed \u2014 em dash`", "failed", "em dash", "blocked"),
+            ("done\nE2E: not run \u2013 no browser here", "not_run", "no browser here", "blocked"),
+            ("done, no check run", "not_reported", "the reply has no E2E line", "blocked"),
+        ]
+        self.start()
+        for reply, status, detail, vault_status in cases:
+            with self.subTest(reply=reply):
+                self.executor.next_result = {**passing_reply("x"), "text": reply}
+                task = self.client.send("codex.subagent", "fix login",
+                                        metadata={"e2e": "Log in as a user"}, blocking=True)
+                self.assertEqual(task["status"]["state"], proto.TASK_STATE_COMPLETED)
+                self.assertEqual(task["metadata"]["e2e"], {"status": status, "detail": detail})
+                self.assertEqual(self.vault_status(task), vault_status)
+                message = task["status"].get("message", {}).get("parts", [{}])[0].get("text", "")
+                if vault_status == "blocked":
+                    self.assertTrue(message.startswith("WARNING: E2E "), message)
+                    self.assertIn(status.replace("_", " "), message)
+                    note = vault.get_note(self.root, task["metadata"]["vaultTaskId"])["body"]
+                    self.assertIn(f"**blocked:** E2E {status.replace('_', ' ')}: {detail}", note)
+                else:
+                    self.assertNotIn("WARNING", message)
+
+    def test_blocked_card_summary_begins_with_the_e2e_problem(self):
+        self.start()
+        self.executor.next_result = {**passing_reply("x"), "text": "done\nE2E: failed - boom"}
+        task = self.client.send("codex.subagent", "fix login", metadata={"e2e": "Log in"}, blocking=True)
+        body = vault.get_note(self.root, task["metadata"]["vaultTaskId"])["body"]
+        self.assertIn("**blocked:** E2E failed: boom. Reply: done E2E: failed - boom", body)
+
+    def test_none_scenario_is_not_required_and_done_without_a_line(self):
+        self.start()
+        self.executor.next_result = {**passing_reply("x"), "text": "pure refactor, nothing to run"}
+        task = self.client.send("codex.subagent", "rename a helper",
+                                metadata={"e2e": "none: refactor with no user-visible change"}, blocking=True)
+        self.assertEqual(task["metadata"]["e2e"], {"status": "not_required",
+                                                   "detail": "refactor with no user-visible change"})
+        self.assertEqual(self.vault_status(task), "done")
+        self.assertNotIn("WARNING", str(task["status"].get("message", "")))
+        prompt = self.executor.calls[-1]["prompt"]
+        self.assertIn("Not required: refactor with no user-visible change", prompt)
+        self.assertNotIn("Exercise the changed behaviour", prompt)
+
+    def test_none_scenario_with_a_failed_check_is_blocked(self):
+        self.start()
+        self.executor.next_result = {**passing_reply("x"), "text": "E2E: failed - crash on start"}
+        task = self.client.send("codex.subagent", "rename a helper",
+                                metadata={"e2e": "none: refactor"}, blocking=True)
+        self.assertEqual(task["metadata"]["e2e"]["status"], "failed")
+        self.assertEqual(self.vault_status(task), "blocked")
+
+    def test_subagent_without_e2e_gets_the_default_scenario(self):
+        self.start()
+        self.executor.next_result = passing_reply("ok")
+        task = self.client.send("codex.subagent", "small fix", blocking=True)
+        self.assertIn("Exercise the changed behaviour end to end as a user would", self.executor.calls[-1]["prompt"])
+        self.assertEqual(task["metadata"]["e2e"]["status"], "passed")  # the reply's own line decides
+        self.assertEqual(self.vault_status(task), "done")
+
+    def test_orchestrator_tasks_keep_todays_behaviour(self):
+        self.orchestrator_row()
+        self.start()
+        self.executor.next_result = {**passing_reply("plan ready"), "text": "plan ready"}
+        task = self.client.send("codex.orchestrator", "plan the release", metadata={"e2e": "Run the plan"},
+                                blocking=True)
+        self.assertEqual(task["status"]["state"], proto.TASK_STATE_COMPLETED)
+        self.assertNotIn("e2e", task["metadata"])
+        self.assertEqual(self.vault_status(task), "done")
+        prompt = self.executor.calls[-1]["prompt"]
+        self.assertIn("## E2E test\nRun the plan", prompt)
+        self.assertNotIn("## Worker rules", prompt)
+
+    def test_invalid_metadata_is_invalid_params_and_creates_nothing(self):
+        self.start()
+        bad = [
+            {"docs": "docs/notes.md"},  # a string is not a list
+            {"docs": [7]},
+            {"docs": ["/etc/passwd.md"]},
+            {"docs": ["../outside.md"]},
+            {"docs": ["docs/missing.md"]},
+            {"docs": ["docs/notes.txt"]},
+            {"tests": [None]},
+            {"acceptance": "one"},
+            {"e2e": 5},
+            {"e2e": "none"},
+            {"e2e": "none:  "},
+            {"docs": ["ADR-9999"]},
+        ]
+        for metadata in bad:
+            with self.subTest(metadata=metadata):
+                with self.assertRaises(A2AError) as ctx:
+                    self.client.send("codex.subagent", "fix", metadata=metadata)
+                self.assertEqual(ctx.exception.code, -32602)
+        listed = self.client._rpc("codex.subagent", "ListTasks", {})
+        self.assertEqual(listed["totalSize"], 0)
+        self.assertEqual(vault.list_notes(self.root, kind="task"), [])
+
+    def test_a_doc_path_that_escapes_through_a_symlink_is_refused(self):
+        outside = self.home.parent / "outside-notes.md"  # inside the test's temp dir, outside the project
+        outside.write_text("secret\n", encoding="utf-8")
+        try:
+            (self.root / "docs" / "link.md").symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not available here")
+        self.start()
+        with self.assertRaises(A2AError) as ctx:
+            self.client.send("codex.subagent", "fix", metadata={"docs": ["docs/link.md"]})
+        self.assertEqual(ctx.exception.code, -32602)
+
+    def test_warning_goes_to_status_message_for_a_failed_check(self):
+        self.start()
+        self.executor.next_result = {**passing_reply("x"), "text": "E2E: failed - nope"}
+        task = self.client.send("codex.subagent", "fix", metadata={"e2e": "Log in"}, blocking=True)
+        self.assertEqual(task["status"]["state"], proto.TASK_STATE_COMPLETED)
+        self.assertIn("nope", task["status"]["message"]["parts"][0]["text"])
 
 
 def fake_agent_argv() -> list[str]:

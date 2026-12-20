@@ -1,5 +1,5 @@
 ---
-description: Show or change orchestrator and subagent models per platform
+description: Show or change the Lead (orchestrator) and Worker (subagent) models per platform
 agent: build
 subtask: false
 ---
@@ -38,7 +38,9 @@ have validated it as `platform.role=model[:effort]` against the list below.
 
 5. The interactive wizard needs a terminal. Tell the user to run
    `python3.11 tools/model_setup.py --root . --platform <platform>` in their own
-   terminal if they prefer it. Do not try to drive it from here.
+   terminal if they prefer it, or to use the dashboard Models screen
+   (`python3.11 tools/dashboard.py --root . --open`). Do not try to drive either
+   from here.
 
 6. Run `python3.11 tools/model_setup.py --root . --show` again and report the
    result.

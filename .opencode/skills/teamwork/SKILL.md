@@ -1,9 +1,13 @@
 ---
 name: teamwork
-description: OpenCode Teamwork entry that keeps /teamwork and /grill-me as the chat commands, separates managed OpenCode execution from native plans, and exposes owner/fence handoffs without claiming a second provider.
+description: Opt-in OpenCode Teamwork entry (use only when the user asks for Teamwork) that keeps /teamwork and /grill-me as the chat commands, separates managed OpenCode execution from native plans, and exposes owner/fence handoffs without claiming a second provider.
 ---
 
 # Teamwork in OpenCode
+
+Opt-in only: use this skill when the user asks for Teamwork. The default
+workflow is the two-role flow (Lead and Worker) in
+`.agents/skills/auto-orchestrator/SKILL.md`; do not start Teamwork by default.
 
 The project commands `/teamwork` and `/grill-me` remain the entry points. This
 skill is the longer-lived contract they reference; it does not replace them and

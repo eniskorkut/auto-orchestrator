@@ -31,6 +31,7 @@ PY = "/usr/bin/python3.11"
 EXPECTED_TOOLS = {"list_agents", "delegate", "task_status", "cancel_task", "vault_search",
                   "vault_note", "inbox_add", "models_status"}
 GATEWAY_HINT = "start: python tools/a2a_gateway.py serve --root"
+E2E = "Open the app and use the changed screen as a user would"  # delegate to a subagent needs one
 
 ROWS = [
     {"platform": "codex", "role": "subagent", "model": "codex-m1", "effort": "low", "status": "verified"},
@@ -208,7 +209,7 @@ class BridgeWithoutGatewayTests(unittest.TestCase):
         return self.bridge.call_tool(name, arguments)
 
     def test_gateway_backed_tools_report_start_hint_when_down(self):
-        cases = [("list_agents", {}), ("delegate", {"to": "codex.subagent", "goal": "x"}),
+        cases = [("list_agents", {}), ("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "x"}),
                  ("task_status", {"to": "codex.subagent", "task_id": "t1"}),
                  ("cancel_task", {"to": "codex.subagent", "task_id": "t1"})]
         for name, arguments in cases:
@@ -219,11 +220,11 @@ class BridgeWithoutGatewayTests(unittest.TestCase):
     def test_delegate_validation_errors(self):
         bad = [
             {"to": "codex", "goal": "x"},
-            {"to": "codex.subagent", "goal": "   "},
-            {"to": "codex.subagent", "goal": "x", "wait_seconds": 601},
-            {"to": "codex.subagent", "goal": "x", "wait": "yes"},
-            {"to": "codex.subagent", "goal": "x", "files": ["a"] * 51},
-            {"to": "codex.subagent", "goal": "x", "wait_seconds": True},
+            {"to": "codex.subagent", "e2e": E2E, "goal": "   "},
+            {"to": "codex.subagent", "e2e": E2E, "goal": "x", "wait_seconds": 601},
+            {"to": "codex.subagent", "e2e": E2E, "goal": "x", "wait": "yes"},
+            {"to": "codex.subagent", "e2e": E2E, "goal": "x", "files": ["a"] * 51},
+            {"to": "codex.subagent", "e2e": E2E, "goal": "x", "wait_seconds": True},
         ]
         for arguments in bad:
             result = self.bridge.call_tool("delegate", arguments)
@@ -232,7 +233,7 @@ class BridgeWithoutGatewayTests(unittest.TestCase):
 
     def test_invalid_depth_env_is_a_tool_error(self):
         bridge = mb.Bridge(self.root, self.home, env={"AO_A2A_DEPTH": "deep"})
-        result = bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "x"})
+        result = bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "x"})
         self.assertTrue(result["isError"])
         self.assertIn("AO_A2A_DEPTH", text_of(result))
 
@@ -318,7 +319,7 @@ class GatewayBackedTests(unittest.TestCase):
         self.assertNotIn("claude.subagent", text)
 
     def test_delegate_without_wait_returns_task_and_propagates_depth(self):
-        result = self.bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "say hi",
+        result = self.bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "say hi",
                                                     "files": ["a.py"]})
         self.assertFalse(result["isError"])
         task_id = result["structuredContent"]["taskId"]
@@ -329,7 +330,7 @@ class GatewayBackedTests(unittest.TestCase):
 
     def test_delegate_wait_returns_final_text_and_state(self):
         bridge = self.make_bridge(depth="1", real_time=True)
-        result = bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "say hi",
+        result = bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "say hi",
                                                "wait": True, "wait_seconds": 60})
         self.assertFalse(result["isError"])
         self.assertEqual(result["structuredContent"]["state"], "TASK_STATE_COMPLETED")
@@ -338,7 +339,7 @@ class GatewayBackedTests(unittest.TestCase):
 
     def test_delegate_passes_model_and_effort_to_executor(self):
         bridge = self.make_bridge(depth="1", real_time=True)
-        result = bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "x",
+        result = bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "x",
                                                "wait": True, "model": "codex-x", "effort": "high"})
         self.assertFalse(result["isError"])
         self.assertEqual(self.executor.calls[-1]["model"], "codex-x")
@@ -346,7 +347,7 @@ class GatewayBackedTests(unittest.TestCase):
 
     def test_wait_timeout_polls_with_capped_backoff_and_reports_unfinished(self):
         self.executor.gate = threading.Event()
-        result = self.bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "slow",
+        result = self.bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "slow",
                                                     "wait": True, "wait_seconds": 3})
         self.assertFalse(result["isError"])
         self.assertIn("not finished after 3s", text_of(result))
@@ -355,7 +356,7 @@ class GatewayBackedTests(unittest.TestCase):
         self.executor.gate.set()
 
     def test_task_status_reports_state_and_result(self):
-        task_id = self.bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "x"})[
+        task_id = self.bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "x"})[
             "structuredContent"]["taskId"]
         self.wait_done(task_id)
         result = self.bridge.call_tool("task_status", {"to": "codex.subagent", "task_id": task_id})
@@ -365,7 +366,7 @@ class GatewayBackedTests(unittest.TestCase):
 
     def test_cancel_running_task_then_cancel_again_is_error(self):
         self.executor.gate = threading.Event()
-        task_id = self.bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "x"})[
+        task_id = self.bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "x"})[
             "structuredContent"]["taskId"]
         self.assertTrue(wait_until(lambda: len(self.executor.calls) >= 1))
         cancelled = self.bridge.call_tool("cancel_task", {"to": "codex.subagent", "task_id": task_id})
@@ -379,12 +380,12 @@ class GatewayBackedTests(unittest.TestCase):
         missing = self.bridge.call_tool("task_status", {"to": "codex.subagent", "task_id": "nope"})
         self.assertTrue(missing["isError"])
         self.assertIn("-32001", text_of(missing))
-        unpublished = self.bridge.call_tool("delegate", {"to": "claude.subagent", "goal": "x"})
+        unpublished = self.bridge.call_tool("delegate", {"to": "claude.subagent", "e2e": E2E, "goal": "x"})
         self.assertTrue(unpublished["isError"])
 
     def test_depth_above_gateway_limit_is_refused(self):
         bridge = self.make_bridge(depth="3")
-        result = bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "x"})
+        result = bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "x"})
         self.assertTrue(result["isError"])
         self.assertIn("exceeds", text_of(result))
 
@@ -585,7 +586,7 @@ class BridgeApprovalTests(unittest.TestCase):
     def test_wait_keeps_going_through_input_required_until_approved(self):
         outcome: dict = {}
         worker = threading.Thread(target=lambda: outcome.update(self.bridge.call_tool(
-            "delegate", {"to": "codex.subagent", "goal": "run the suite", "wait": True, "wait_seconds": 20})),
+            "delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "run the suite", "wait": True, "wait_seconds": 20})),
             daemon=True)
         worker.start()
         self.assertTrue(wait_until(lambda: len(self.pending()) == 1), "no approval was requested")
@@ -601,7 +602,7 @@ class BridgeApprovalTests(unittest.TestCase):
         self.assertIn("approved=True", text_of(outcome))
 
     def test_wait_deadline_while_waiting_says_a_human_must_approve(self):
-        result = self.bridge.call_tool("delegate", {"to": "codex.subagent", "goal": "run the suite",
+        result = self.bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "run the suite",
                                                     "wait": True, "wait_seconds": 1})
         self.assertFalse(result["isError"])
         data = result["structuredContent"]

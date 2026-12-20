@@ -144,6 +144,17 @@ discovers the gateway from that file and returns a `start:` hint when it is miss
 truncated to 4000 characters with a `truncated` flag. Tool failures are returned as
 results with `isError: true`, not as JSON-RPC errors.
 
+`delegate` sends one Worker task (`to` = `<platform>.subagent`) with `goal`, `files`,
+and the brief fields `docs` (Markdown the Worker reads first), `acceptance`,
+`tests` (lists) and `e2e` (one E2E scenario, string). `e2e` is required for
+`<platform>.subagent`; `none: <reason>` is allowed for docs or read-only work. The
+string is limited to 600 characters, and a bare `none` without a reason is refused.
+While the task runs, its result shows `E2E: pending`.
+The result reports the E2E status: `passed`, `failed`, `not_run` (the task ended
+without an E2E verdict), `not_reported` (the reply has no E2E line and the scenario
+is not `none`) or `not_required` (`none: <reason>`). The gateway sets the linked
+vault card to `done` only with `passed` or `not_required`, otherwise `blocked`.
+
 `delegate` with `wait=true` keeps polling through `TASK_STATE_INPUT_REQUIRED` until the task finishes or
 `wait_seconds` passes. A task that is waiting for approval is reported with its state, the status text
 (what is waited for) and a note that a human must approve or deny it in the dashboard. `task_status`

@@ -4,7 +4,7 @@
   const I18n = window.AOI18n || null;
   const Office = window.AOOffice || null;
   const LEGACY_PROJECT = '__default__';
-  const TABS = ['office', 'runs', 'board', 'workspaces', 'method'];
+  const TABS = ['office', 'runs', 'board', 'workspaces', 'models', 'method'];
   const RUN_DISPLAY_LIMIT = 250;
   const AGENT_DISPLAY_LIMIT = 120;
   const MUTATION_DISPLAY_LIMIT = 250;
@@ -111,6 +111,19 @@
       results: new Map(),
       resolved: new Map(),
       returnFocus: null,
+    },
+    models: {
+      overview: null,
+      projectId: null,
+      error: null,
+      loading: false,
+      token: 0,
+      csrf: null,
+      scope: 'global',
+      catalogs: new Map(),
+      drafts: new Map(),
+      results: new Map(),
+      saving: new Set(),
     },
   };
 
@@ -543,6 +556,7 @@
       renderAll();
       renderOffice();
       renderInspector({ focus: false });
+      renderModels();
     }
     applyMotion(state.reducedMotion, { persist: false });
   }
@@ -3800,6 +3814,7 @@
     }
     if (next === 'board') renderBoard();
     if (next === 'workspaces') renderWorkspaces();
+    if (next === 'models') openModels();
     if (next === 'office') renderOffice();
     syncSettingsControls();
   }
@@ -4450,6 +4465,359 @@
     renderApprovalNotice();
   }
 
+  /* ── Models: Lead and Worker choice per platform, saved through the local model registry ── */
+  // Server text is inserted with textContent only. Values are bounded by the server.
+  const MODEL_PLATFORMS = ['codex', 'opencode', 'claude', 'antigravity', 'cursor'];
+  const MODEL_ROLES = ['orchestrator', 'subagent'];
+  const MODEL_LABELS = { codex: 'Codex', opencode: 'OpenCode', claude: 'Claude Code', antigravity: 'Antigravity', cursor: 'Cursor' };
+  const MODEL_LIST_STATES = ['ok', 'static', 'demo'];
+  const MODEL_STATUSES = ['verified', 'unverified', 'invalid', 'unset', 'stale'];
+
+  function modelKey(platform, role) {
+    return `${platform}.${role}`;
+  }
+
+  function modelDraftKey(scope, platform, role) {
+    const projectId = state.models.overview?.project?.project_id || '';
+    return `${projectId}|${scope}|${modelKey(platform, role)}`;
+  }
+
+  function modelRowFor(overview, scope, platform, role) {
+    const rows = overview?.scopes?.[scope];
+    if (!Array.isArray(rows)) return null;
+    return rows.find((row) => row && row.platform === platform && row.role === role) || null;
+  }
+
+  /* The saved value for this scope: project scope reads the override, global reads the raw global entry. */
+  function modelSaved(row, scope) {
+    if (!row) return { model: '', effort: '' };
+    if (scope === 'project') {
+      return { model: row.override?.model || '', effort: row.override?.effort || '' };
+    }
+    return { model: row.model || '', effort: row.effort || '' };
+  }
+
+  function modelFind(models, id) {
+    return (models || []).find((item) => item && item.id === id) || null;
+  }
+
+  /* Efforts follow the chosen model. A fixed or unlisted effort is shown as a hint and not offered. */
+  function modelEffortChoices(found, model) {
+    if (!model) return { efforts: [], hint: null };
+    if (!found) return { efforts: [], hint: 'models.effortUnknown' };
+    if (found.fixed_effort) return { efforts: [], hint: 'models.effortFixed' };
+    if (!Array.isArray(found.efforts)) return { efforts: [], hint: 'models.effortUnknown' };
+    if (!found.efforts.length) return { efforts: [], hint: 'models.effortNone' };
+    return { efforts: found.efforts, hint: null };
+  }
+
+  function modelErrorText(error) {
+    const status = errorStatus(error);
+    if (status === 403) return t('models.error.forbidden');
+    if (status === 503) return t('models.error.unavailable');
+    if (status === 0) return error?.message || t('models.error.network');
+    if (status && status < 500 && error?.message) return visibleText(error.message);
+    return t('models.error.generic');
+  }
+
+  function announceModels(message) {
+    const node = $('#screen-reader-status');
+    if (node) node.textContent = message;
+  }
+
+  function modelRoleBox(platform, role, overview, scope, catalog, usable) {
+    const models = state.models;
+    const id = `model-${platform}-${role}`;
+    const key = modelKey(platform, role);
+    const editable = overview.editable === true;
+    const busy = models.saving.has(key);
+    const row = modelRowFor(overview, scope, platform, role);
+    const saved = modelSaved(row, scope);
+    const draftKey = modelDraftKey(scope, platform, role);
+    const draft = models.drafts.get(draftKey) || saved;
+    const dirty = draft.model !== saved.model || draft.effort !== saved.effort;
+    const catalogModels = usable ? (catalog.data.models || []) : [];
+    const found = modelFind(catalogModels, draft.model);
+    const status = MODEL_STATUSES.includes(row?.status) ? row.status : 'unset';
+    const current = saved.model ? (modelFind(catalogModels, saved.model)?.display || saved.model) : null;
+    const source = scope === 'project'
+      ? (row?.override ? t('models.source.project') : (row?.model ? t('models.source.inherited') : t('models.source.none')))
+      : (row?.model ? t('models.source.global') : t('models.source.none'));
+    const readOnly = h('div', { class: 'model-current' },
+      h('span', { class: 'model-badge', dataset: { status }, text: t(`models.status.${status}`) }),
+      h('strong', { class: 'model-value', text: current ? `${visibleText(current)}${saved.effort ? ` · ${saved.effort}` : ''}` : t('models.notSet') }),
+      h('span', { class: 'model-source', text: source }));
+    const reason = row?.reason ? h('p', { class: 'model-reason', text: visibleText(row.reason) }) : null;
+    const result = models.results.get(key);
+    const resultNode = h('p', { class: 'model-result', id: `${id}-result`, dataset: { tone: result?.tone || '' }, text: result?.text || '' });
+    if (!usable) {
+      return h('fieldset', { class: 'model-role', id, dataset: { role, status } },
+        h('legend', { class: 'sr-only', text: t(`models.role.${role}`) }),
+        h('div', { class: 'model-role-legend' },
+          h('span', { class: 'model-role-name', text: t(`models.role.${role}`) }),
+          h('span', { class: 'model-role-hint', text: t(`models.role.${role}Hint`) })),
+        readOnly, reason, resultNode);
+    }
+
+    const modelOptions = [h('option', { value: '', text: scope === 'project' ? t('models.modelInherit') : t('models.modelDefault') })];
+    for (const item of catalogModels) {
+      modelOptions.push(h('option', { value: item.id, text: visibleText(item.display || item.id) }));
+    }
+    if (draft.model && !found) {
+      modelOptions.push(h('option', { value: draft.model, text: `${visibleText(draft.model)} (${t('models.notListed')})` }));
+    }
+    const modelSelect = h('select', {
+      id: `${id}-model`,
+      class: 'model-select',
+      disabled: !editable || busy,
+      'aria-describedby': `${id}-hint`,
+      onchange: (event) => onModelDraft(platform, role, scope, catalogModels, event.target.value),
+    }, modelOptions);
+    modelSelect.value = draft.model;
+
+    const choices = modelEffortChoices(found, draft.model);
+    const effortOptions = [h('option', { value: '', text: t('models.effortDefault') })];
+    for (const effort of choices.efforts) effortOptions.push(h('option', { value: effort, text: effort }));
+    const effortSelect = h('select', {
+      id: `${id}-effort`,
+      class: 'model-select',
+      disabled: !editable || busy || !draft.model || Boolean(choices.hint),
+      'aria-describedby': `${id}-hint`,
+      onchange: (event) => {
+        models.drafts.set(draftKey, { model: draft.model, effort: event.target.value });
+        models.results.delete(key);
+        renderModels();
+      },
+    }, effortOptions);
+    effortSelect.value = choices.hint ? '' : draft.effort;
+
+    let hintText = '';
+    if (choices.hint) hintText = t(choices.hint);
+    else if (!draft.model) hintText = scope === 'project' ? t('models.inheritHint') : t('models.pickModel');
+    const saveButton = h('button', {
+      id: `${id}-save`,
+      class: 'btn btn-primary model-save',
+      type: 'button',
+      disabled: !editable || busy || !dirty,
+      onclick: () => saveModelChoice(platform, role, scope),
+    }, busy ? t('models.saving') : t('models.save'));
+
+    return h('fieldset', { class: 'model-role', id, dataset: { role, status } },
+      h('legend', { class: 'sr-only', text: t(`models.role.${role}`) }),
+      h('div', { class: 'model-role-legend' },
+        h('span', { class: 'model-role-name', text: t(`models.role.${role}`) }),
+        h('span', { class: 'model-role-hint', text: t(`models.role.${role}Hint`) })),
+      readOnly,
+      reason,
+      h('div', { class: 'model-fields' },
+        h('div', { class: 'model-field' },
+          h('label', { class: 'model-field-label', for: `${id}-model`, text: t('models.model') }), modelSelect),
+        h('div', { class: 'model-field' },
+          h('label', { class: 'model-field-label', for: `${id}-effort`, text: t('models.effort') }), effortSelect)),
+      h('p', { class: 'model-hint', id: `${id}-hint`, text: hintText }),
+      h('div', { class: 'model-actions' },
+        dirty ? h('span', { class: 'model-dirty', text: t('models.dirty') }) : null,
+        saveButton),
+      resultNode);
+  }
+
+  function onModelDraft(platform, role, scope, catalogModels, value) {
+    const models = state.models;
+    const draftKey = modelDraftKey(scope, platform, role);
+    const previous = models.drafts.get(draftKey) || { model: '', effort: '' };
+    const found = modelFind(catalogModels, value);
+    const choices = modelEffortChoices(found, value);
+    const keep = previous.effort && choices.efforts.includes(previous.effort) ? previous.effort : '';
+    models.drafts.set(draftKey, { model: value, effort: keep });
+    models.results.delete(modelKey(platform, role));
+    renderModels();
+  }
+
+  function modelCard(platform, overview, scope) {
+    const models = state.models;
+    const cardId = `model-card-${platform}`;
+    const catalog = models.catalogs.get(platform) || { state: 'idle', data: null };
+    const loading = catalog.state === 'loading' || catalog.state === 'idle';
+    const usable = catalog.state === 'ready' && MODEL_LIST_STATES.includes(catalog.data?.status);
+    let note = '';
+    if (loading) note = t('models.loadingCatalog');
+    else if (catalog.state === 'error') note = t('models.error.catalog');
+    else if (usable) note = visibleText(catalog.data.detail || '');
+    else note = visibleText(catalog.data?.detail || '') || t('models.unavailable');
+    const refresh = h('button', {
+      id: `${cardId}-refresh`,
+      class: 'btn',
+      type: 'button',
+      disabled: loading,
+      onclick: () => loadModelCatalog(platform, { refresh: true }),
+    }, t('models.catalogRefresh'));
+    return h('section', {
+      class: 'model-card',
+      id: cardId,
+      dataset: { platform, listState: loading ? 'loading' : (usable ? 'ready' : 'unavailable') },
+      'aria-labelledby': `${cardId}-title`,
+      'aria-busy': String(loading),
+    },
+      h('header', { class: 'model-card-head' },
+        h('div', { class: 'model-card-title' },
+          h('h2', { id: `${cardId}-title`, class: 'model-platform', text: MODEL_LABELS[platform] || platform }),
+          h('p', { id: `${cardId}-note`, class: 'model-note', text: note })),
+        refresh),
+      h('div', { class: 'model-roles' },
+        MODEL_ROLES.map((role) => modelRoleBox(platform, role, overview, scope, catalog, usable))));
+  }
+
+  function renderModelsNotice() {
+    const node = $('#models-notice');
+    const text = $('#models-notice-text');
+    if (!node || !text) return;
+    const models = state.models;
+    let message = '';
+    let tone = 'notice-warn';
+    if (models.error) {
+      message = t('models.error.load');
+      tone = 'notice-bad';
+    } else if (models.overview?.demo) {
+      message = t('models.demoNotice');
+    }
+    text.textContent = message;
+    node.classList.toggle('hidden', !message);
+    node.classList.toggle('notice-warn', tone === 'notice-warn');
+    node.classList.toggle('notice-bad', tone === 'notice-bad');
+  }
+
+  function renderModels() {
+    const list = $('#models-list');
+    if (!list) return;
+    const models = state.models;
+    const focusId = list.contains(document.activeElement) ? document.activeElement.id : '';
+    renderModelsNotice();
+    clear(list);
+    const overview = models.overview;
+    if (!overview) {
+      list.setAttribute('aria-busy', String(models.loading));
+      list.append(h('p', { class: 'models-empty', text: models.error ? t('models.error.load') : t('models.loading') }));
+      return;
+    }
+    const scope = models.scope === 'project' && overview.project ? 'project' : 'global';
+    list.setAttribute('aria-busy', 'false');
+    for (const platform of MODEL_PLATFORMS) list.append(modelCard(platform, overview, scope));
+    if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
+  }
+
+  function applyModelsOverview(payload) {
+    const models = state.models;
+    if (!payload || typeof payload !== 'object' || !payload.scopes || typeof payload.scopes !== 'object') {
+      throw new Error(t('errors.invalidResponse'));
+    }
+    models.overview = payload;
+    models.projectId = state.projectId;
+    if (typeof payload.csrf === 'string' && payload.csrf) models.csrf = payload.csrf;
+    const scopeSelect = $('#models-scope');
+    if (scopeSelect && !payload.project && models.scope === 'project') {
+      models.scope = 'global';
+      scopeSelect.value = 'global';
+    }
+  }
+
+  async function loadModels(options = {}) {
+    const models = state.models;
+    if (!state.projectId) return;
+    if (models.loading && !options.force) return;
+    const token = models.token + 1;
+    models.token = token;
+    models.loading = true;
+    if (!models.overview) renderModels();
+    try {
+      const result = await requestJSON(`/api/models?project=${encodeURIComponent(state.projectId)}`, { timeout: 9000 });
+      if (token !== models.token) return;
+      applyModelsOverview(result.data);
+      models.error = null;
+    } catch (error) {
+      if (token !== models.token) return;
+      models.error = error;
+    }
+    models.loading = false;
+    renderModels();
+  }
+
+  /* One CLI list per platform. A list that is not usable is shown as its detail text, never as a broken selector. */
+  async function loadModelCatalog(platform, options = {}) {
+    const models = state.models;
+    const current = models.catalogs.get(platform);
+    if (!options.refresh && current && (current.state === 'loading' || current.state === 'ready')) return;
+    models.catalogs.set(platform, { state: 'loading', data: current?.data || null });
+    renderModels();
+    try {
+      const suffix = options.refresh ? '?refresh=1' : '';
+      const result = await requestJSON(`/api/models/${encodeURIComponent(platform)}${suffix}`, { timeout: 30000 });
+      models.catalogs.set(platform, { state: 'ready', data: result.data || {} });
+    } catch (error) {
+      models.catalogs.set(platform, { state: 'error', data: null, error });
+    }
+    renderModels();
+  }
+
+  async function saveModelChoice(platform, role, scope) {
+    const models = state.models;
+    const overview = models.overview;
+    const key = modelKey(platform, role);
+    const draftKey = modelDraftKey(scope, platform, role);
+    if (!overview || overview.editable !== true || models.saving.has(key)) return;
+    const draft = models.drafts.get(draftKey);
+    if (!draft) return;
+    const body = {
+      scope,
+      platform,
+      role,
+      model: draft.model || null,
+      effort: draft.model && draft.effort ? draft.effort : null,
+    };
+    if (scope === 'project') body.project = overview.project?.project_id;
+    models.saving.add(key);
+    models.results.delete(key);
+    renderModels();
+    try {
+      const result = await requestJSON('/api/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-AO-CSRF': models.csrf || state.approvals.csrf || '' },
+        body: JSON.stringify(body),
+        timeout: 60000,
+      });
+      models.saving.delete(key);
+      models.drafts.delete(draftKey);
+      const warning = typeof result.data?.warning === 'string' && result.data.warning ? result.data.warning : '';
+      if (warning) {
+        models.results.set(key, { tone: 'warn', text: t('models.savedWarning', { reason: visibleText(warning) }) });
+      } else {
+        models.results.set(key, { tone: 'ok', text: body.model ? t('models.saved') : t('models.removed') });
+      }
+      announceModels(body.model ? t('models.announceSaved') : t('models.announceRemoved'));
+      await loadModels({ force: true });
+    } catch (error) {
+      models.saving.delete(key);
+      models.results.set(key, { tone: 'bad', text: modelErrorText(error) });
+      renderModels();
+      if (errorStatus(error) === 403) loadModels({ force: true });
+    }
+  }
+
+  function openModels() {
+    const models = state.models;
+    if (models.projectId !== state.projectId) {
+      models.overview = null;
+      models.projectId = null;
+      models.error = null;
+      models.drafts.clear();
+      models.results.clear();
+    }
+    const scopeSelect = $('#models-scope');
+    if (scopeSelect) scopeSelect.value = models.scope;
+    loadModels({ force: true });
+    for (const platform of MODEL_PLATFORMS) loadModelCatalog(platform);
+    renderModels();
+  }
+
   /* ── Event wiring and boot ─────────────────────────────────────────────── */
   function applyRoute(route) {
     if (!state.ready) return;
@@ -4523,6 +4891,11 @@
     });
     $('#approvals-toggle')?.addEventListener('click', () => openApprovals(!state.approvals.open));
     $('#approvals-close')?.addEventListener('click', () => openApprovals(false));
+    $('#models-scope')?.addEventListener('change', (event) => {
+      state.models.scope = event.target.value === 'project' ? 'project' : 'global';
+      state.models.results.clear();
+      renderModels();
+    });
     $('#project-select')?.addEventListener('change', (event) => {
       const projectId = event.target.value;
       if (!projectId) {

@@ -2,9 +2,9 @@
 
 > V7.2 adds a continuous Canvas 2D Virtual Office, room filters and a layout editor on top of this console; V7.1 added the project registry and Global Overview. See [MULTIPROJECT.md](MULTIPROJECT.md) and [VIRTUAL_OFFICE.md](VIRTUAL_OFFICE.md). The single-project behavior below remains available and backward compatible.
 
-The Auto-Orchestrator dashboard is a local web view over the evidence your native IDE sessions already leave on disk. It joins run JSONL, Supervisor SQLite state and managed-worktree manifests into one inspection surface, while keeping claims, observations and missing evidence visibly separate. The evidence views are read-only. The one write is an allow or deny decision on a pending agent permission request (see [Permission requests](#permission-requests)).
+The Auto-Orchestrator dashboard is a local web view over the evidence your native IDE sessions already leave on disk. It joins run JSONL, Supervisor SQLite state and managed-worktree manifests into one inspection surface, while keeping claims, observations and missing evidence visibly separate. The evidence views are read-only. There are two writes: an allow or deny decision on a pending agent permission request (see [Permission requests](#permission-requests)), and a Lead or Worker model choice on the Models screen (see [Models](#models)).
 
-It is deliberately **not** a control plane. The dashboard never starts or stops an agent, claims or completes a task, merges a worktree, or replaces `perf.py`, the Supervisor or `benchmark.py`. It only reads and displays local records, apart from the permission decision.
+It is deliberately **not** a control plane. The dashboard never starts or stops an agent, claims or completes a task, merges a worktree, or replaces `perf.py`, the Supervisor or `benchmark.py`. It only reads and displays local records, apart from those two writes.
 
 ![Evidence console demo: verified run, native agent timeline, overlap bands and evidence chain](assets/dashboard-demo.png)
 
@@ -106,6 +106,16 @@ A recorded task state is not by itself proof that an agent ran or that tests pas
 This tab lists only worktrees with Auto-Orchestrator manifests, not every Git worktree. Each card shows the task, branch, short base commit and path. When the directory exists, a read-only `git status --porcelain` supplies the changed-file count; a missing path is flagged for manual reconciliation.
 
 **Clean is a worktree status, not a tested merge.** The console never merges, cleans or deletes a branch. Integration still requires the main agent's review and tests.
+
+### Models
+
+The Models tab chooses the **Lead** (`orchestrator`) and **Worker** (`subagent`) model and effort for each platform. The Lead plans, hands out work and decides; the Worker does one task and tests it. The **Apply to** selector chooses *All projects* (global) or *This project*; a project choice replaces the global choice for that project only. Saving writes the same `models.toml` as `tools/model_setup.py`, and the change applies from the next dispatch. Nothing is sent to a model from this screen. The model list of one platform is read from its CLI only when it is requested (cached for 60 seconds). In `--demo` mode the screen is read-only and a save returns `403`.
+
+Routes:
+
+- `GET /api/models` with optional `?project=<id>`: the Lead and Worker choice for every platform in the all-projects scope, plus the project scope when `project` is given. The response includes the CSRF token and an `editable` flag (`false` in demo mode).
+- `GET /api/models/<platform>` with optional `?refresh=1`: that CLI's model list. `refresh=1` forces a new read. An unknown platform returns `404`.
+- `POST /api/models`: body `{"scope": "global" | "project", "project": "<id>", "platform", "role": "orchestrator" | "subagent", "model": <string> | null, "effort": null | <effort>}`. The `project` key is required only for the project scope. `model: null` removes the choice, and an effort needs a model. A model that the CLI does not list is refused with `400`; an unknown project returns `404`; demo mode returns `403`.
 
 ### Method
 
@@ -210,7 +220,7 @@ The dashboard reads the gateway state from the home directory the gateway wrote 
 The dashboard is local by construction:
 
 - **Loopback only.** It binds to `127.0.0.1`; there is no host option. It is not reachable from another machine by design. Requests with an unexpected `Host`/`Origin`/`Sec-Fetch-Site` are rejected to reduce DNS-rebinding and cross-site browser reads.
-- **Narrow write surface.** Evidence routes are `GET`. The only write is `POST /api/approvals/<id>` with `{"decision": "allow" | "deny"}`. It requires an `Origin` equal to the dashboard origin, an `X-AO-CSRF` token generated at each start, `Content-Type: application/json`, a body of at most 1 KiB and an id matching `[A-Za-z0-9_-]{1,128}`. Rejected requests never reach the gateway. Every other `POST`, `PUT`, `DELETE` and `PATCH` returns `405`; `HEAD` is limited to static assets.
+- **Narrow write surface.** Evidence routes are `GET`. There are two writes: `POST /api/approvals/<id>` with `{"decision": "allow" | "deny"}`, and `POST /api/models` for a Lead or Worker model choice (see [Models](#models)). Both require an `Origin` equal to the dashboard origin, an `X-AO-CSRF` token generated at each start, `Content-Type: application/json`, a body of at most 1 KiB and an id matching `[A-Za-z0-9_-]{1,128}`; the approval body is at most 1 KiB and the model body at most 2 KiB. Rejected requests never reach the gateway. Every other `POST`, `PUT`, `DELETE` and `PATCH` returns `405`; `HEAD` is limited to static assets.
 - **Gateway token.** The bearer token is read from the gateway token file for each call. It is never returned, logged or echoed in an error. The gateway is never followed to another host or redirected.
 - **Run ID validation.** Run IDs are checked against a strict pattern. Encoded traversal and invalid IDs return `404` rather than touching arbitrary paths.
 - **Symlink resistance.** Symlinked run logs, assets, policy files, the Supervisor database and worktree manifests are rejected or skipped. The SQLite database is opened with a read-only URI.

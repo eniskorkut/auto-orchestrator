@@ -3,6 +3,10 @@ description: Start or control Auto-Orchestrator Teamwork from this chat
 agent: build
 subtask: false
 ---
+Opt-in: run this command only when the user asks for Teamwork. The default
+workflow is the two-role flow (Lead and Worker) in
+`.agents/skills/auto-orchestrator/SKILL.md`; do not start Teamwork by default.
+
 The user invoked `/teamwork` with these arguments:
 
 $ARGUMENTS

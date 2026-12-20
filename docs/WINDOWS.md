@@ -69,7 +69,7 @@ Sihirbaz sorduğunda:
 
 1. **IDE'ler:** kurulu olanları seçin.
 2. **Vault:** evet deyin. Merkezi Obsidian klasörü isteğe bağlıdır.
-3. **Modeller:** her platform için orkestratör ve alt ajan modelini seçin. Sonradan değiştirebilirsiniz.
+3. **Modeller:** her platform için Yönetici (orchestrator) ve İşçi (subagent) modelini seçin. Sonradan değiştirebilirsiniz; dashboard'daki Modeller ekranı da aynı ayarı yazar.
 4. **MCP kaydı:** ajanların birbirine görev vermesi için gerekir. Evet derseniz IDE ayarlarınıza yazılır.
 5. **Geçit:** hayır deyin. Bölüm 6'da ayrı pencerede açacağız, böylece hataları görürsünüz.
 
@@ -169,8 +169,13 @@ codex
 `status` çıktısında seçtiğiniz ajanlar görünmeli. Codex'e şunu yazın (MCP kaydını yapmış olmanız gerekir):
 
 ```
-auto-orchestrator MCP sunucusundaki delegate aracıyla codex.subagent ajanına şu görevi ver ve bitmesini bekle:
-"Write ok to a file named ao-onay.txt in my home folder with a shell command. If the sandbox blocks it, request approval."
+auto-orchestrator MCP sunucusundaki delegate aracıyla codex.subagent ajanına şu görevi ver ve bitmesini bekle. `e2e` alanı zorunludur:
+
+`goal`: "Write ok to a file named ao-onay.txt in my home folder with a shell command. If the sandbox blocks it, request approval."
+
+`e2e`: "Open ao-onay.txt in my home folder and confirm that it contains ok."
+
+Sonuçta `E2E: passed` ya da `E2E: failed - <neden>` satırı görünmelidir.
 ```
 
 Beklenen: istek dashboard'da görünür. **İzin ver** derseniz dosya kullanıcı klasörünüzde oluşur ve görev tamamlanır. Aynı görevi tekrar verip **Reddet** derseniz komut çalışmaz. 300 saniye cevap vermezseniz istek reddedilir.
