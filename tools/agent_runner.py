@@ -22,10 +22,16 @@ environment. A cancelled run returns ``stop_reason == "cancelled"``.
 
 ``permission_mode`` (``read``, ``edit`` default, ``full``; see
 :func:`tools.acp_client.make_permission_policy`) gates the ACP permission requests. It is
-a request-level gate only: agents that never ask permission are not restricted by it, and
-the CLI transport does not enforce it (a warning says so). Requests the mode cannot decide
-alone go to the optional ``approver`` (ACP only); without one they are denied. Every denial is
-listed in ``result["permission_denials"]``; a denial with no text makes the run an error.
+a request-level gate only: agents that never ask permission are not restricted by it. Codex is
+limited by its own sandbox on both transports: over ACP (the default when ``npx`` exists; the
+adapter is fetched from npm on first use) the adapter is started in ``read-only`` or
+``workspace-write`` mode, and a session that does not report that mode is refused before the prompt.
+``edit`` writes inside the project and a private temp dir; anything outside, and network access,
+asks on the approval screen. On the CLI transport the same limits apply without questions
+(``read``: read-only; ``edit``: workspace-write plus the temp dir; ``full``: the user's own Codex
+settings, with a warning). Other CLIs do not enforce the mode (a warning says so). Requests the mode
+cannot decide alone go to the optional ``approver`` (ACP only); without one they are denied. Every
+denial is listed in ``result["permission_denials"]``; a denial with no text makes the run an error.
 
 Errors from the agent process (launch failure, timeout, protocol error, nonzero
 exit) are returned in ``result["error"]``. Configuration errors (unknown platform,
@@ -36,6 +42,7 @@ CLI: ``python tools/agent_runner.py --platform opencode --role subagent --root .
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import inspect
@@ -75,6 +82,12 @@ OPENCODE_PERMISSION = {"edit": "ask", "bash": "ask", "external_directory": "ask"
 CLI_KILL_GRACE_SECONDS = 5.0  # SIGTERM to SIGKILL for a cancelled or timed-out CLI process
 CANCEL_POLL_SECONDS = 0.1
 CANCELLED = "cancelled"
+# stop_reason when the adapter ended a turn after a permission denial although nobody cancelled.
+DENIED = "denied"
+# Codex sandbox per permission mode for the Codex ACP adapter (its INITIAL_AGENT_MODE values).
+CODEX_ACP_MODE = {"read": "read-only", "edit": "workspace-write"}
+CODEX_CONFIG_ENV = "CODEX_CONFIG"
+CODEX_SCRATCH_PREFIX = "ao-codex-"
 
 
 # ----- opencode isolation -----------------------------------------------------
@@ -221,8 +234,25 @@ def isolated_opencode_env(home=None, *, source_config=None) -> dict:
 
 
 
-def cli_command(platform: str, model: str, effort: str | None, prompt: str) -> list[str]:
-    """Exact one-shot CLI argv for ``platform``. Raises ValueError for unknown platforms."""
+def _codex_sandbox_args(permission_mode: str) -> list[str]:
+    """Codex sandbox flags for ``permission_mode``; ``full`` adds none (the user's own Codex settings apply)."""
+    if permission_mode == "read":
+        return ["--sandbox", "read-only", "-c", "approval_policy=never"]
+    if permission_mode == "edit":
+        return ["--sandbox", "workspace-write", "-c", "approval_policy=never",
+                "-c", "sandbox_workspace_write.exclude_slash_tmp=true"]
+    if permission_mode == "full":
+        return []
+    raise ValueError(f"permission_mode must be one of {', '.join(PERMISSION_MODES)}; got {permission_mode!r}")
+
+
+def cli_command(platform: str, model: str, effort: str | None, prompt: str,
+                permission_mode: str = DEFAULT_PERMISSION_MODE) -> list[str]:
+    """Exact one-shot CLI argv for ``platform``. Raises ValueError for unknown platforms.
+
+    ``permission_mode`` only affects codex (its sandbox flags, see :func:`_codex_sandbox_args`);
+    the other platforms ignore it.
+    """
     if platform == "claude":
         argv = ["claude", "-p", prompt, "--output-format", "json", "--model", model]
         if effort:
@@ -232,7 +262,7 @@ def cli_command(platform: str, model: str, effort: str | None, prompt: str) -> l
         argv = ["codex", "exec", "--json", "-m", model]
         if effort:
             argv += ["-c", f"model_reasoning_effort={effort}"]
-        return argv + [prompt]
+        return argv + _codex_sandbox_args(permission_mode) + [prompt]
     if platform == "opencode":
         return ["opencode", "run", "--format", "json", "--model", model, prompt]
     if platform == "antigravity":
@@ -295,10 +325,12 @@ def resolve_plan(
     registry=None,
     model: str | None = None,
     effort: str | None = None,
+    permission_mode: str = DEFAULT_PERMISSION_MODE,
 ) -> dict:
     """Resolve model, transport and launch argv without running anything."""
     if transport not in TRANSPORTS:
         raise ValueError(f"transport must be one of {', '.join(TRANSPORTS)}")
+    _validate_permission_mode(permission_mode)
     registry = registry if registry is not None else _default_registry()
     model, effort, model_source = _resolve_model(
         platform, role, root=root, registry=registry, model=model, effort=effort)
@@ -311,7 +343,7 @@ def resolve_plan(
         chosen = "acp"
     else:
         chosen = "cli"
-    argv = acp_argv if chosen == "acp" else cli_command(platform, model, effort, prompt)
+    argv = acp_argv if chosen == "acp" else cli_command(platform, model, effort, prompt, permission_mode)
     return {
         "platform": platform,
         "role": role,
@@ -364,9 +396,15 @@ def run_task(
     environment) for both transports.
 
     ``permission_mode`` is ``read``, ``edit`` (default) or ``full``. ACP applies it to every
-    permission request (``read`` also disables fs writes). The CLI transport cannot enforce it:
-    a non-default mode adds a warning and the CLI's own settings apply. Denials are listed in
-    ``permission_denials``; see :func:`_judge_turn` for how they change ``error``.
+    permission request (``read`` also disables fs writes). Codex is sandboxed on both transports
+    (see :func:`_child_env`): ``read`` is read-only and ``edit`` is workspace-write with a private
+    temp dir passed through TMPDIR/TMP/TEMP/TMPPREFIX; ``full`` keeps the user's own Codex settings.
+    Over ACP the adapter must report the requested mode after session/new, or the run stops with an
+    error before the prompt. CLI codex in ``full`` mode, and every other CLI in a non-default mode,
+    adds a warning and the CLI's own settings apply. Denials are listed in ``permission_denials``;
+    see :func:`_judge_turn` for how they change ``error``. A turn the adapter ends as "cancelled"
+    after a denial, with no cancel requested and no text, gets ``stop_reason == "denied"`` and the
+    denial error, so it is not reported as a cancel.
 
     ``approver`` (keyword only, ACP transport only; the CLI transport ignores it) is called as
     ``approver(request)`` for each permission request the mode cannot decide alone. Only a
@@ -378,7 +416,7 @@ def run_task(
     _validate_env(env)
     _validate_permission_mode(permission_mode)
     plan = resolve_plan(platform, role, prompt, root=root, transport=transport, registry=registry,
-                        model=model, effort=effort)
+                        model=model, effort=effort, permission_mode=permission_mode)
     work_dir = os.path.abspath(cwd or str(root))
     result: dict[str, Any] = {
         "platform": platform,
@@ -400,25 +438,34 @@ def run_task(
         base_env = None
         if isolate and platform == "opencode":
             base_env = isolated_opencode_env(home=isolate_home, source_config=isolate_source)
-        return _run_acp(
-            plan["argv"],
-            result,
-            prompt,
-            work_dir,
-            on_update=on_update,
-            timeout=timeout,
-            env=_merge_env(base_env, env),
-            session_timeout=session_timeout,
-            cancel_event=cancel_event,
-            permission_mode=permission_mode,
-            approver=approver,
-        )
-    if permission_mode != DEFAULT_PERMISSION_MODE:
+        sandbox_mode = CODEX_ACP_MODE.get(permission_mode) if platform == "codex" else None
+        try:
+            with _child_env(platform, permission_mode, _merge_env(base_env, env), acp=True) as child_env:
+                return _run_acp(
+                    plan["argv"],
+                    result,
+                    prompt,
+                    work_dir,
+                    on_update=on_update,
+                    timeout=timeout,
+                    env=child_env,
+                    session_timeout=session_timeout,
+                    cancel_event=cancel_event,
+                    permission_mode=permission_mode,
+                    approver=approver,
+                    sandbox_mode=sandbox_mode,
+                )
+        except _SandboxEnvError as exc:  # raised before the agent process starts
+            result["error"] = str(exc)
+            return result
+    codex_sandboxed = platform == "codex" and permission_mode in ("read", "edit")
+    if permission_mode != DEFAULT_PERMISSION_MODE and not codex_sandboxed:
         result["warnings"].append(
             "permission_mode is not enforced on the CLI transport; the CLI's own permission and sandbox settings apply"
         )
     return _run_cli(platform, plan["model"], plan["effort"], prompt, result, work_dir, timeout=timeout,
-                    runner=cli_runner, env=_merge_env(None, env), cancel_event=cancel_event)
+                    runner=cli_runner, env=_merge_env(None, env), cancel_event=cancel_event,
+                    permission_mode=permission_mode)
 
 
 def _validate_permission_mode(mode: str) -> None:
@@ -482,10 +529,33 @@ def _guard_approver(approver: Callable[[dict], bool], done: threading.Event) -> 
     return guarded
 
 
+def _sandbox_mode_problem(session: dict, expected: str) -> str | None:
+    """None when the session reports ``expected`` as its mode; otherwise the error that stops the run.
+
+    Reads ``modes.currentModeId`` and every ``configOptions`` entry whose id or category is ``mode``.
+    Nothing reported, or any reported value different, fails closed: old adapter versions and
+    managed requirements can silently fall back to the adapter's default ``agent`` mode.
+    """
+    reported: list[Any] = []
+    modes = session.get("modes")
+    if isinstance(modes, dict) and "currentModeId" in modes:
+        reported.append(modes["currentModeId"])
+    for option in session.get("configOptions") or []:
+        if (isinstance(option, dict) and (option.get("id") == "mode" or option.get("category") == "mode")
+                and "currentValue" in option):
+            reported.append(option["currentValue"])
+    if reported and all(value == expected for value in reported):
+        return None
+    shown = ", ".join(repr(value) for value in reported) or "no mode"
+    return (f"Codex ACP adapter did not apply the sandbox mode {expected!r} (session reports {shown}); "
+            "prompt not sent. Update the adapter or use --transport cli")
+
+
 def _run_acp(argv, result, prompt, work_dir, *, on_update, timeout, env=None,
              session_timeout=SESSION_NEW_TIMEOUT, cancel_event=None,
              permission_mode: str = DEFAULT_PERMISSION_MODE,
-             approver: Callable[[dict], bool] | None = None) -> dict:
+             approver: Callable[[dict], bool] | None = None,
+             sandbox_mode: str | None = None) -> dict:
     run_done = threading.Event()
     policy_approver = _guard_approver(approver, run_done) if approver is not None else None
     try:
@@ -503,6 +573,11 @@ def _run_acp(argv, result, prompt, work_dir, *, on_update, timeout, env=None,
             session = client.new_session(cwd=work_dir, timeout=session_timeout)
             session_id = session["sessionId"]
             result["session_id"] = session_id
+            if sandbox_mode is not None:
+                problem = _sandbox_mode_problem(session, sandbox_mode)
+                if problem is not None:
+                    result["error"] = problem
+                    return result
             if not client.set_model(session_id, result["model"]):
                 result["error"] = (
                     f"agent exposes no model option; model {result['model']!r} was not applied, prompt not sent"
@@ -536,15 +611,83 @@ def _run_acp(argv, result, prompt, work_dir, *, on_update, timeout, env=None,
         if result["error"] is None and result["exit_code"] not in (None, 0):
             result["error"] = f"ACP agent exited with code {result['exit_code']}"
         denials = _permission_denials(client.permission_log)
+        if result["stop_reason"] == CANCELLED and not _is_set(cancel_event) and denials and not result["text"].strip():
+            # The Codex adapter ends the turn as "cancelled" after a denial; nobody cancelled.
+            result["stop_reason"] = DENIED
         result["permission_denials"] = denials
         _judge_turn(result, denials)
         run_done.set()  # releases an approver still pending on the client's worker thread
     return result
 
 
+class _SandboxEnvError(ValueError):
+    """The codex sandbox env cannot be built (CODEX_CONFIG is not a usable JSON object). Nothing is started."""
+
+
+def _codex_config_json(env: Mapping[str, str] | None) -> str:
+    """CODEX_CONFIG for the ACP adapter: the caller's value (else os.environ) with exclude_slash_tmp merged in.
+
+    Only ``sandbox_workspace_write.exclude_slash_tmp`` is set; other keys are kept. A missing or
+    blank value counts as ``{}``. Raises :class:`_SandboxEnvError` for anything that is not a JSON object.
+    """
+    raw = (env if env is not None else os.environ).get(CODEX_CONFIG_ENV)
+    if raw is None or not raw.strip():
+        config: Any = {}
+    else:
+        try:
+            config = json.loads(raw)
+        except ValueError as exc:
+            raise _SandboxEnvError(f"{CODEX_CONFIG_ENV} is not valid JSON; codex was not started: {exc}") from exc
+    if not isinstance(config, dict):
+        raise _SandboxEnvError(f"{CODEX_CONFIG_ENV} must be a JSON object; codex was not started")
+    sandbox = config.get("sandbox_workspace_write", {})
+    if not isinstance(sandbox, dict):
+        raise _SandboxEnvError(f"{CODEX_CONFIG_ENV} sandbox_workspace_write must be a JSON object; codex was not started")
+    config["sandbox_workspace_write"] = {**sandbox, "exclude_slash_tmp": True}
+    return json.dumps(config)
+
+
+def _overlay(env: Mapping[str, str] | None, overrides: Mapping[str, str]) -> dict:
+    """``env`` (or a copy of os.environ when None) with ``overrides`` on top."""
+    merged = dict(os.environ) if env is None else dict(env)
+    merged.update(overrides)
+    return merged
+
+
+@contextlib.contextmanager
+def _child_env(platform: str, permission_mode: str, env: Mapping[str, str] | None, *, acp: bool):
+    """Yield the child env for one codex-or-other agent process (CLI or ACP). Shared by both transports.
+
+    codex in ``edit`` mode (CLI and ACP) excludes /tmp from its sandbox, so the process gets a
+    private temp dir. It is removed when the ``with`` block exits, on every path, and it outlives
+    the agent process because the caller keeps the block open around the run. Its realpath goes
+    into TMPDIR, TMP, TEMP and TMPPREFIX (zsh here-docs). For ACP codex the adapter is also set to
+    the mode's sandbox: ``INITIAL_AGENT_MODE`` (read-only or workspace-write) and, for edit,
+    ``CODEX_CONFIG``. These names override os.environ and ``env``. CLI codex read and CLI codex full,
+    codex full over ACP and every other platform yield ``env`` unchanged.
+    Raises :class:`_SandboxEnvError` before anything is started when CODEX_CONFIG is unusable.
+    """
+    if platform != "codex" or permission_mode == "full" or (not acp and permission_mode == "read"):
+        yield env
+        return
+    overrides: dict[str, str] = {}
+    if acp:
+        overrides["INITIAL_AGENT_MODE"] = CODEX_ACP_MODE[permission_mode]
+        if permission_mode == "edit":
+            overrides[CODEX_CONFIG_ENV] = _codex_config_json(env)
+    if permission_mode != "edit":
+        yield _overlay(env, overrides)
+        return
+    with tempfile.TemporaryDirectory(prefix=CODEX_SCRATCH_PREFIX, ignore_cleanup_errors=True) as tmp:
+        scratch = os.path.realpath(tmp)
+        overrides.update({"TMPDIR": scratch, "TMP": scratch, "TEMP": scratch,
+                          "TMPPREFIX": os.path.join(scratch, "zsh")})
+        yield _overlay(env, overrides)
+
+
 def _run_cli(platform, model, effort, prompt, result, work_dir, *, timeout, runner,
-             env=None, cancel_event=None) -> dict:
-    argv = cli_command(platform, model, effort, prompt)
+             env=None, cancel_event=None, permission_mode: str = DEFAULT_PERMISSION_MODE) -> dict:
+    argv = cli_command(platform, model, effort, prompt, permission_mode)
     resolved = resolve_argv(argv)
     if resolved[:2] == ["cmd.exe", "/c"]:
         result["error"] = "refusing CLI run: launcher is a .cmd/.bat wrapper and would pass the prompt through cmd.exe"
@@ -553,17 +696,19 @@ def _run_cli(platform, model, effort, prompt, result, work_dir, *, timeout, runn
         result["stop_reason"] = CANCELLED
         return result
     run = runner or _default_cli_runner
-    try:
-        completed = _call_runner(run, resolved, cwd=work_dir, timeout=timeout, env=env, cancel_event=cancel_event)
-    except FileNotFoundError:
-        result["error"] = f"CLI binary not found: {argv[0]}"
-        return result
-    except subprocess.TimeoutExpired:
-        result["error"] = f"CLI run timed out after {timeout}s"
-        return result
-    except OSError as exc:
-        result["error"] = f"CLI run failed to start: {exc}"
-        return result
+    with _child_env(platform, permission_mode, env, acp=False) as child_env:
+        try:
+            completed = _call_runner(run, resolved, cwd=work_dir, timeout=timeout, env=child_env,
+                                     cancel_event=cancel_event)
+        except FileNotFoundError:
+            result["error"] = f"CLI binary not found: {argv[0]}"
+            return result
+        except subprocess.TimeoutExpired:
+            result["error"] = f"CLI run timed out after {timeout}s"
+            return result
+        except OSError as exc:
+            result["error"] = f"CLI run failed to start: {exc}"
+            return result
     stdout = completed.stdout or ""
     parsed = _parse_cli_output(platform, stdout)
     result.update(
@@ -748,9 +893,9 @@ def _parse_cli_output(platform: str, stdout: str) -> dict:
 
 
 def describe_plan(platform, role, prompt, *, root, transport="auto", registry=None,
-                  model=None, effort=None) -> dict:
+                  model=None, effort=None, permission_mode=DEFAULT_PERMISSION_MODE) -> dict:
     return resolve_plan(platform, role, prompt, root=root, transport=transport, registry=registry,
-                        model=model, effort=effort)
+                        model=model, effort=effort, permission_mode=permission_mode)
 
 
 def main(argv=None, *, registry=None, stdout=None, cli_runner=None) -> int:
@@ -772,7 +917,9 @@ def main(argv=None, *, registry=None, stdout=None, cli_runner=None) -> int:
     parser.add_argument("--effort", default=None,
                         help="one-off effort override for this run (validated, never saved)")
     parser.add_argument("--permissions", choices=PERMISSION_MODES, default=DEFAULT_PERMISSION_MODE,
-                        help="ACP permission gate: read, edit (default) or full; not enforced on the CLI transport")
+                        help="read, edit (default) or full. Codex (ACP or CLI) runs in a read-only or "
+                             "workspace-write sandbox, full uses its own settings; ACP also gates each permission "
+                             "request. Other CLIs do not enforce it")
     parser.add_argument("--dry-run", action="store_true", help="print resolved model, transport and argv only")
     parser.add_argument("prompt")
     args = parser.parse_args(argv)
@@ -780,7 +927,8 @@ def main(argv=None, *, registry=None, stdout=None, cli_runner=None) -> int:
     try:
         if args.dry_run:
             plan = describe_plan(args.platform, args.role, args.prompt, root=args.root, transport=args.transport,
-                                 registry=registry, model=args.model, effort=args.effort)
+                                 registry=registry, model=args.model, effort=args.effort,
+                                 permission_mode=args.permissions)
             print(json.dumps(plan, indent=2, ensure_ascii=False), file=out)
             return 0
         result = run_task(

@@ -172,6 +172,8 @@ python3 tools/mcp_bridge.py register --platform all --root /yol/proje
 python3 tools/mcp_bridge.py register --platform codex --root /yol/proje --apply
 ```
 
+`doctor.py --root` ile verilen klasörde `.auto-orchestrator/install-manifest.json` varsa doctor proje kurulumunu kontrol eder (manifestteki her dosya proje içinde bulunmalı); yoksa ana (home) kurulumu kontrol eder. `--platform` verilirse her zaman ana kurulum kontrol edilir.
+
 `--platform` install.py'de tek değer alır: `codex`, `opencode`, `antigravity`, `cursor` veya `all`.
 
 ---
@@ -255,9 +257,11 @@ Onay akışı: sorulması gereken bir istek görevi "onay bekleniyor" durumuna (
 
 Bunun sınırlarını açıkça bilin:
 
-- Bu bir sandbox değildir; izin isteklerine verilen cevabı denetler ve insan onayı ekler. İzin sormayan ajanlar bundan etkilenmez. OpenCode'un varsayılan yalıtılmış ayarı `edit`, `bash` ve `external_directory` için "ask" yazar, böylece düzenlemeler ve komutlar bu geçitten geçer. Yalıtma kapalıysa kullanıcının kendi OpenCode ayarı geçerli olur.
+- Bu bir sandbox değildir; izin isteklerine verilen cevabı denetler ve insan onayı ekler. İzin sormayan ajanlar bundan etkilenmez; Codex ise kendi sandbox'ı ile ayrıca sınırlanır (aşağıdaki Codex maddelerine bakın). OpenCode'un varsayılan yalıtılmış ayarı `edit`, `bash` ve `external_directory` için "ask" yazar, böylece düzenlemeler ve komutlar bu geçitten geçer. Yalıtma kapalıysa kullanıcının kendi OpenCode ayarı geçerli olur.
 - ACP `fs/write_text_file` ile proje dışına yazma onaydan sonra da reddedilir.
-- CLI üzerinden çalışan (ACP olmayan) görevlerde izin modu ve onay uygulanmaz; varsayılan dışında bir mod verilirse uyarı eklenir.
+- Codex, `npx` kuruluysa varsayılan `auto` taşıma ile ACP üzerinden çalışır. `npx -y`, `@agentclientprotocol/codex-acp` adaptörünü ilk kullanımda npm'den indirir. Adaptör `edit` için `workspace-write`, `read` için `read-only` modunda başlar ve session/new sonrası bu modu bildirmelidir; bildirmezse görev prompt gönderilmeden başarısız olur. `edit` modunda Codex proje klasörüne ve özel bir geçici klasöre serbestçe yazar; proje dışındaki yazmalar ve ağ erişimi onay ekranına düşer. `read` modunda Codex salt okunurdur. `full` modunda Codex'in kendi ayarları geçerlidir. `npx` yoksa CLI üzerinden aynı okuma ve yazma sınırları uygulanır, ama soru sorulmaz; engellenen bir işlem Codex için doğrudan başarısız olur. Diğer CLI'lerde mod uygulanmaz; varsayılan dışında bir mod verilirse uyarı eklenir.
+- `workspace-write` modunda Codex `.git` dizinine yazamaz, yani commit yapamaz. Ancak proje içindeki dosyalar, örneğin `.vault/` notları, bu sınırdan korunmaz. Yerel Windows'ta dışarı yazmanın hâlâ çalışabileceğine dair doğrulanmamış bir bildirim var ([openai/codex#34958](https://github.com/openai/codex/issues/34958)); orada sandbox'ı test etmeden buna güvenmeyin.
+- Adaptör bir izin reddinden sonra, kimse iptal etmediği hâlde turu `cancelled` ile bitirirse görev iptal sayılmaz; `agent was denied permission for: ...` hatasıyla başarısız olur.
 - Reddedilen izinler sonuçta `permission_denials` olarak listelenir. Ajan hiç metin üretmediyse görev "başarısız" olur ve hata mesajı reddedilen izni söyler; metin ürettiyse görev tamamlanır ve uyarı durum mesajında görünür.
 - Geçit belirteci (token) aynı işletim sistemi kullanıcısıyla çalışan herhangi bir süreç tarafından okunabilir; bu süreç yönetim uçlarını da çağırabilir. Belirteç yalnızca başka kullanıcıları ve uzak makineleri engeller.
 - MCP'de onaylayan bir araç yoktur; ajan kendi isteğini onaylayamaz. `delegate` ile `wait=true` kullanılırsa bekleme, görev bitene ya da `wait_seconds` dolana kadar sürer; onay bekleyen görev bu durumda "insan dashboard'dan onaylamalı" notuyla bildirilir.

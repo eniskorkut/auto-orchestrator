@@ -989,13 +989,22 @@ def inbox_list(root, status=None) -> list[dict]:
     return out
 
 
+def _inbox_file_name(text: str) -> str:
+    """Add ``.md`` unless present: search shows inbox ids without it. Dots in ids are kept."""
+    return text if text.endswith(".md") else text + ".md"
+
+
 def _resolve_inbox_item(vault: Path, ref) -> Path:
     text = str(ref)
     inbox = (vault / "inbox")
     if "/" not in text and "\\" not in text and ".." not in text:
-        candidate = inbox / text
+        if not text.strip() or text == ".":
+            raise VaultError("inbox item must be a .md file directly inside inbox/")
+        candidate = inbox / _inbox_file_name(text)
     else:
-        candidate = _inside(vault, text)
+        # A relative path (for example ``inbox/<id>``) is relative to the vault, not the cwd.
+        raw = Path(_inbox_file_name(text)).expanduser()
+        candidate = _inside(vault, raw if raw.is_absolute() else vault / raw)
     candidate = Path(candidate)
     if candidate.parent.resolve() != inbox.resolve() or candidate.suffix != ".md":
         raise VaultError("inbox item must be a .md file directly inside inbox/")

@@ -22,6 +22,7 @@ Tokens recognised inside a session/prompt text:
   ``SLOW``               after one chunk, waits for session/cancel and returns stopReason cancelled
 """
 import json
+import os
 import re
 import sys
 import time
@@ -259,7 +260,9 @@ def main() -> None:
                 continue  # never answer: simulates an agent stuck on session creation
             session_id = f"sess-{len(SESSIONS) + 1}"
             SESSIONS[session_id] = {"model": MODELS[0], "effort": "default", "cwd": params.get("cwd")}
-            reply(request_id, {"sessionId": session_id, "configOptions": config_options(session_id)})
+            # Like the Codex adapter: report the mode it was started in (INITIAL_AGENT_MODE), default "agent".
+            modes = {"currentModeId": os.environ.get("INITIAL_AGENT_MODE", "agent")}
+            reply(request_id, {"sessionId": session_id, "modes": modes, "configOptions": config_options(session_id)})
         elif method == "session/load":
             session_id = params.get("sessionId")
             SESSIONS.setdefault(session_id, {"model": MODELS[0], "cwd": params.get("cwd")})

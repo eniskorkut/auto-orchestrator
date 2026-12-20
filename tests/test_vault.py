@@ -272,6 +272,48 @@ class InboxTests(VaultTestCase):
             vault.promote(self.root, path.name)
         self.assertTrue(path.is_file())
 
+    def test_promote_and_reject_accept_id_without_md(self):
+        first = vault.inbox_add(self.root, "Use WAL mode.", agent="codex", proposed_kind="decision")
+        stem = first.name[: -len(".md")]  # what `search` shows as the id
+        created = vault.promote(self.root, stem, kind="decision")
+        self.assertTrue(created.name.startswith("ADR-0001-"))
+        self.assertTrue((self.root / ".vault" / "inbox" / ".processed" / first.name).is_file())
+
+        second = vault.inbox_add(self.root, "Not useful", agent="cursor")
+        dest = vault.reject(self.root, second.name[: -len(".md")], "duplicate")
+        self.assertEqual(dest.name, second.name)
+        self.assertEqual(dest.parent.name, ".rejected")
+
+    def test_id_without_md_as_inbox_relative_path(self):
+        path = vault.inbox_add(self.root, "Relative path form", agent="codex", proposed_kind="decision")
+        stem = path.name[: -len(".md")]
+        created = vault.promote(self.root, f"inbox/{stem}", kind="decision")
+        self.assertTrue(created.name.startswith("ADR-0001-"))
+        self.assertFalse(path.exists())
+
+    def test_ids_with_dots_get_md_appended_not_replaced(self):
+        path = vault.inbox_add(self.root, "Dotted id", agent="codex", proposed_kind="decision")
+        dotted = path.with_name("codex.v1.2-note.md")
+        path.rename(dotted)
+        created = vault.promote(self.root, "codex.v1.2-note", kind="decision")
+        self.assertTrue(created.name.startswith("ADR-0001-"))
+        self.assertTrue((self.root / ".vault" / "inbox" / ".processed" / dotted.name).is_file())
+
+    def test_bad_refs_are_still_refused(self):
+        path = vault.inbox_add(self.root, "Still pending", agent="codex", proposed_kind="decision")
+        outside = Path(self.temp.name).resolve() / "outside-id"
+        bad_refs = ["", " ", ".", "..", "../x", "../../outside", "inbox/..", "inbox/.processed/x",
+                    "inbox/.processed/x.md", "inbox/../decisions/ADR-0001", "decisions/ADR-0001",
+                    str(outside), str(outside) + ".md"]
+        for bad in bad_refs:
+            with self.assertRaises(VaultError, msg=repr(bad)):
+                vault.promote(self.root, bad, kind="decision")
+            with self.assertRaises(VaultError, msg=repr(bad)):
+                vault.reject(self.root, bad, "no")
+        self.assertTrue(path.is_file())
+        claimed = self.root / ".vault" / "inbox" / ".processing"
+        self.assertEqual(list(claimed.iterdir()) if claimed.is_dir() else [], [])
+
 
 class SearchAndIndexTests(VaultTestCase):
     def test_search_finds_by_body_word_and_kind(self):

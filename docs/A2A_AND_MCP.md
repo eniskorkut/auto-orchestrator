@@ -95,10 +95,22 @@ Limits, stated plainly:
 - This is a request-level gate with human answers, not a sandbox. Agents that never send
   permission requests are not restricted by it. OpenCode's isolated config (the default) asks for
   `edit`, `bash` and `external_directory`, so its edits and commands reach this gate. With
-  `isolate` turned off, the user's own opencode config applies and may not ask.
+  `isolate` turned off, the user's own opencode config applies and may not ask. Codex has its own
+  sandbox, described in the next limit.
 - `fs/write_text_file` outside the session cwd stays refused by the client even after an approval.
-- The CLI transport (non-ACP runs, for example codex without its ACP adapter) is not covered: no
-  approvals are asked and the mode is not enforced there. A non-default mode adds a warning.
+- Codex runs over ACP when `npx` is on PATH (the default `auto` transport). `npx -y` downloads
+  `@agentclientprotocol/codex-acp` from npm on first use. The adapter starts in `read-only` (`read`) or
+  `workspace-write` (`edit`) mode and must report that mode after session/new; if it does not, the task
+  fails before the prompt is sent. In `edit`, Codex writes freely inside the project folder and a private
+  temp folder; anything outside the project, and network access, asks on the approval screen. In `read`,
+  Codex is read-only. `full` uses the user's own Codex settings. Without `npx` the CLI transport applies
+  the same read-only and workspace-write limits, but asks nothing: a blocked action simply fails for
+  Codex. In workspace-write Codex cannot write to `.git`, so it cannot commit. Files inside the project,
+  such as `.vault/` notes, are not protected from it. On native Windows there is an unconfirmed report that
+  writes outside the project may still work ([openai/codex#34958](https://github.com/openai/codex/issues/34958)),
+  so test the sandbox there before relying on it. Other CLIs do not enforce the mode; a non-default
+  mode adds a warning. If the adapter ends a turn as cancelled after a denial, with no cancel requested,
+  the task fails with `agent was denied permission for: ...`; it is not reported as cancelled.
 - A denied request is listed in the result as `permission_denials`. If the agent then produces no
   text, the task fails with `agent was denied permission for: ...`. If it produces text, the task
   completes and the denial is in the status message.

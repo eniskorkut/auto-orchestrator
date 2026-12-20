@@ -357,6 +357,21 @@ class GatewayTaskTests(GatewayTestCase):
         self.assertEqual(task["status"]["state"], proto.TASK_STATE_COMPLETED)
         self.assertEqual(task["artifacts"][0]["parts"][0]["text"], "fake result for codex.subagent")
 
+    def test_denied_turn_fails_but_a_genuine_cancel_is_canceled(self):
+        base = {"platform": "codex", "role": "subagent", "model": "m", "effort": None, "transport": "acp",
+                "session_id": "s", "usage": None, "exit_code": 0, "warnings": [], "text": ""}
+        self.start()
+        # run_task shape for a denial the Codex adapter reported as "cancelled" (no cancel requested)
+        self.executor.next_result = dict(base, stop_reason="denied", exit_code=1, error=(
+            "agent was denied permission for: edit (write /outside)"),
+            permission_denials=[{"kind": "edit", "title": "write /outside"}])
+        denied = self.client.send("codex.subagent", "write outside", blocking=True)
+        self.assertEqual(denied["status"]["state"], proto.TASK_STATE_FAILED)
+        # run_task shape for a real cancel: stop_reason cancelled, no error
+        self.executor.next_result = dict(base, stop_reason="cancelled", error=None)
+        cancelled = self.client.send("codex.subagent", "stop me", blocking=True)
+        self.assertEqual(cancelled["status"]["state"], proto.TASK_STATE_CANCELED)
+
     def test_streaming_event_order(self):
         self.start()
         events = list(self.client.stream("codex.subagent", "stream me"))

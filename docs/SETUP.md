@@ -65,6 +65,8 @@ python3 tools/mcp_bridge.py register --platform codex --root /path/to/project --
 
 On Windows use `py -3.11 tools\...` in place of `python3 tools/...`.
 
+`doctor.py --root <project>` checks the project install when `<project>/.auto-orchestrator/install-manifest.json` exists: every file in the manifest must be present under the project. Without a manifest it checks the global home install, and prints a line saying so.
+
 ## Changing models later
 
 ```

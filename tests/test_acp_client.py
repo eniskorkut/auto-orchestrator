@@ -29,6 +29,7 @@ from tools.acp_client import (
     APPROVAL_DIFF_LIMIT,
     APPROVAL_DIFF_TEXT_LIMIT,
     APPROVAL_TEXT_LIMIT,
+    PERMISSION_MODES,
     acp_command,
     default_permission_policy,
     is_protected_path,
@@ -36,6 +37,7 @@ from tools.acp_client import (
     resolve_argv,
 )
 from tools.agent_runner import (
+    CODEX_ACP_MODE,
     _default_cli_runner,
     _judge_turn,
     _merge_env,
@@ -44,6 +46,7 @@ from tools.agent_runner import (
     isolated_opencode_env,
     main,
     parse_jsonc,
+    resolve_plan,
     run_task,
 )
 
@@ -357,11 +360,29 @@ class CliCommandTests(unittest.TestCase):
         self.assertNotIn("--effort", cli_command("claude", "M", None, "P"))
 
     def test_codex(self):
+        # full: no sandbox flags, the user's own Codex settings apply
         self.assertEqual(
-            cli_command("codex", "M", "high", "P"),
+            cli_command("codex", "M", "high", "P", "full"),
             ["codex", "exec", "--json", "-m", "M", "-c", "model_reasoning_effort=high", "P"],
         )
-        self.assertEqual(cli_command("codex", "M", None, "P"), ["codex", "exec", "--json", "-m", "M", "P"])
+        self.assertEqual(cli_command("codex", "M", None, "P", "full"), ["codex", "exec", "--json", "-m", "M", "P"])
+
+    def test_codex_sandbox_flags_per_mode(self):
+        base = ["codex", "exec", "--json", "-m", "M", "-c", "model_reasoning_effort=high"]
+        self.assertEqual(
+            cli_command("codex", "M", "high", "P", "read"),
+            base + ["--sandbox", "read-only", "-c", "approval_policy=never", "P"],
+        )
+        edit = base + ["--sandbox", "workspace-write", "-c", "approval_policy=never",
+                       "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "P"]
+        self.assertEqual(cli_command("codex", "M", "high", "P", "edit"), edit)
+        self.assertEqual(cli_command("codex", "M", "high", "P"), edit)  # edit is the default
+        with self.assertRaises(ValueError):
+            cli_command("codex", "M", None, "P", "bogus")
+
+    def test_other_platforms_ignore_permission_mode(self):
+        for platform in ("claude", "opencode", "antigravity", "cursor"):
+            self.assertEqual(cli_command(platform, "M", None, "P", "read"), cli_command(platform, "M", None, "P"))
 
     def test_opencode(self):
         self.assertEqual(
@@ -1695,6 +1716,328 @@ class ApprovalRunTaskTests(IsolatedRunCase):
                 break
             time.sleep(0.05)
         self.assertEqual(busy, [], "a pool thread stayed blocked on a pending approver")
+
+
+class CodexPermissionArgvTests(IsolatedRunCase):
+    """The codex sandbox flags reach resolve_plan, --dry-run and the real CLI run alike."""
+
+    def test_resolve_plan_and_dry_run_share_argv(self):
+        for mode in PERMISSION_MODES:
+            plan = resolve_plan("codex", "subagent", "P", root=self.tmp, transport="cli",
+                                registry=FakeRegistry(), permission_mode=mode)
+            self.assertEqual(plan["argv"], cli_command("codex", "m1", "high", "P", mode))
+        out = io.StringIO()
+        main(["--platform", "codex", "--root", self.tmp, "--transport", "cli", "--dry-run",
+              "--permissions", "read", "P"], registry=FakeRegistry(), stdout=out)
+        self.assertEqual(json.loads(out.getvalue())["argv"], cli_command("codex", "m1", "high", "P", "read"))
+
+    def test_real_run_passes_the_same_argv(self):
+        calls = []
+
+        def runner(argv, *, cwd, timeout, env=None, cancel_event=None):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        run_task("codex", "subagent", "P", root=self.tmp, transport="cli", registry=FakeRegistry(),
+                 cli_runner=runner, permission_mode="read")
+        self.assertEqual(calls, [cli_command("codex", "m1", "high", "P", "read")])
+
+    def test_warning_only_where_mode_is_not_enforced(self):
+        def runner(argv, *, cwd, timeout, env=None, cancel_event=None):
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        cases = [("codex", "read", False), ("codex", "edit", False), ("codex", "full", True),
+                 ("claude", "read", True), ("claude", "edit", False)]
+        for platform, mode, warned in cases:
+            result = run_task(platform, "subagent", "P", root=self.tmp, transport="cli",
+                              registry=FakeRegistry(), cli_runner=runner, permission_mode=mode)
+            has_warning = any("not enforced on the CLI transport" in w for w in result["warnings"])
+            self.assertEqual(has_warning, warned, (platform, mode))
+
+
+class CodexScratchTests(IsolatedRunCase):
+    """codex + edit: a private temp dir for the run, removed on every path."""
+
+    def run_codex(self, mode, runner, **kwargs):
+        return run_task("codex", "subagent", "P", root=self.tmp, transport="cli", registry=FakeRegistry(),
+                        cli_runner=runner, permission_mode=mode, **kwargs)
+
+    def test_edit_gets_private_temp_dir_removed_after_success(self):
+        seen = {}
+
+        def runner(argv, *, cwd, timeout, env=None, cancel_event=None):
+            seen["env"] = dict(env)
+            seen["existed"] = os.path.isdir(env["TMPDIR"])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        result = self.run_codex("edit", runner)
+        self.assertIsNone(result["error"])
+        self.assertTrue(seen["existed"])
+        scratch = seen["env"]["TMPDIR"]
+        self.assertEqual(seen["env"]["TMP"], scratch)
+        self.assertEqual(seen["env"]["TEMP"], scratch)
+        self.assertEqual(seen["env"]["TMPPREFIX"], os.path.join(scratch, "zsh"))
+        self.assertEqual(scratch, os.path.realpath(scratch))
+        self.assertTrue(os.path.basename(scratch).startswith("ao-codex-"))
+        self.assertIn("PATH", seen["env"])  # os.environ is the base
+        self.assertFalse(os.path.exists(scratch))
+
+    def test_temp_dir_removed_on_nonzero_exit(self):
+        seen = {}
+
+        def runner(argv, *, cwd, timeout, env=None, cancel_event=None):
+            seen["scratch"] = env["TMPDIR"]
+            return subprocess.CompletedProcess(argv, 3, "", "boom")
+
+        result = self.run_codex("edit", runner)
+        self.assertEqual(result["error"], "boom")
+        self.assertFalse(os.path.exists(seen["scratch"]))
+
+    def test_temp_dir_removed_when_runner_times_out(self):
+        seen = {}
+
+        def runner(argv, *, cwd, timeout, env=None, cancel_event=None):
+            seen["scratch"] = env["TMPDIR"]
+            self.assertTrue(os.path.isdir(seen["scratch"]))
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        result = self.run_codex("edit", runner, timeout=3)
+        self.assertIn("timed out", result["error"])
+        self.assertFalse(os.path.exists(seen["scratch"]))
+
+    def test_caller_env_kept_but_temp_names_overridden(self):
+        seen = {}
+
+        def runner(argv, *, cwd, timeout, env=None, cancel_event=None):
+            seen["env"] = dict(env)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        self.run_codex("edit", runner, env={"TMPDIR": "/caller-tmp", "AO_KEEP": "1"})
+        self.assertEqual(seen["env"]["AO_KEEP"], "1")
+        self.assertNotEqual(seen["env"]["TMPDIR"], "/caller-tmp")
+        self.assertTrue(os.path.basename(seen["env"]["TMPDIR"]).startswith("ao-codex-"))
+
+    def test_env_stays_none_for_other_modes_and_platforms(self):
+        seen = []
+
+        def runner(argv, *, cwd, timeout, env=None, cancel_event=None):
+            seen.append(env)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        for platform, mode in (("codex", "read"), ("codex", "full"), ("claude", "edit"), ("opencode", "edit")):
+            run_task(platform, "subagent", "P", root=self.tmp, transport="cli", registry=FakeRegistry(),
+                     cli_runner=runner, permission_mode=mode)
+        self.assertEqual(seen, [None, None, None, None])
+
+
+class StubACP:
+    """Stands in for ACPClient inside run_task: records env, argv and prompts; session/new answers from ``session``."""
+
+    instances: list = []
+    session: dict = {}
+    on_prompt = None  # optional callable(stub, text) -> outcome dict
+
+    def __init__(self, argv, *, cwd, env=None, on_update=None, permission_policy=None, allow_writes=True):
+        self.argv = list(argv)
+        self.env = env
+        self.returncode = 0
+        self.permission_log: list[dict] = []
+        self.applied_models: dict = {}
+        self.prompts: list[str] = []
+        self.prompt_dir_existed = None
+        type(self).instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def initialize(self):
+        return {}
+
+    def new_session(self, cwd, timeout=None):
+        return dict(type(self).session)
+
+    def set_model(self, session_id, model):
+        self.applied_models[session_id] = model
+        return True
+
+    def set_effort(self, session_id, effort):
+        return True
+
+    def cancel(self, session_id):
+        pass
+
+    def prompt(self, session_id, text, timeout=None):
+        self.prompts.append(text)
+        scratch = (self.env or {}).get("TMPDIR")
+        self.prompt_dir_existed = bool(scratch) and os.path.isdir(scratch)
+        if type(self).on_prompt is not None:
+            return type(self).on_prompt(self, text)
+        return {"stopReason": "end_turn", "text": "done", "usage": None}
+
+
+class CodexAcpSandboxTests(IsolatedRunCase):
+    """codex over ACP: sandbox env per mode, CODEX_CONFIG, session mode check, denial vs cancel."""
+
+    def setUp(self):
+        super().setUp()
+        StubACP.instances = []
+        StubACP.session = {}
+        StubACP.on_prompt = None
+        for patcher in (
+            mock.patch("tools.agent_runner.ACPClient", StubACP),
+            mock.patch("tools.agent_runner.acp_command", side_effect=lambda platform, **kw: ["stub-acp", platform]),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_codex(self, mode, session=None, platform="codex", **kwargs):
+        if session is None:
+            session = {"sessionId": "sess-1", "modes": {"currentModeId": CODEX_ACP_MODE.get(mode, "agent")}}
+        StubACP.session = session
+        return run_task(platform, "subagent", "P", root=self.tmp, registry=FakeRegistry(),
+                        permission_mode=mode, **kwargs)
+
+    def test_edit_env_and_temp_dir_gone_after_success(self):
+        result = self.run_codex("edit")
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["transport"], "acp")
+        stub = StubACP.instances[0]
+        self.assertEqual(stub.env["INITIAL_AGENT_MODE"], "workspace-write")
+        config = json.loads(stub.env["CODEX_CONFIG"])
+        self.assertIs(config["sandbox_workspace_write"]["exclude_slash_tmp"], True)
+        scratch = stub.env["TMPDIR"]
+        self.assertTrue(os.path.basename(scratch).startswith("ao-codex-"))
+        self.assertEqual(scratch, os.path.realpath(scratch))
+        self.assertEqual(stub.env["TMP"], scratch)
+        self.assertEqual(stub.env["TEMP"], scratch)
+        self.assertEqual(stub.env["TMPPREFIX"], os.path.join(scratch, "zsh"))
+        self.assertTrue(stub.prompt_dir_existed)
+        self.assertEqual(stub.prompts, ["P"])
+        self.assertFalse(os.path.exists(scratch))
+
+    def test_read_is_read_only_and_has_no_temp_dir(self):
+        result = self.run_codex("read")
+        self.assertIsNone(result["error"])
+        stub = StubACP.instances[0]
+        self.assertEqual(stub.env["INITIAL_AGENT_MODE"], "read-only")
+        self.assertEqual(stub.env.get("TMPDIR"), os.environ.get("TMPDIR"))
+        self.assertEqual(stub.env.get("CODEX_CONFIG"), os.environ.get("CODEX_CONFIG"))
+        self.assertEqual(stub.prompts, ["P"])
+
+    def test_full_leaves_env_unchanged(self):
+        result = self.run_codex("full")
+        self.assertIsNone(result["error"])
+        self.assertIsNone(StubACP.instances[0].env)
+        self.assertEqual(StubACP.instances[0].prompts, ["P"])
+
+    def test_caller_codex_config_is_merged_not_replaced(self):
+        caller = json.dumps({"model": "x",
+                             "sandbox_workspace_write": {"writable_roots": ["extra"], "exclude_slash_tmp": False}})
+        self.run_codex("edit", env={"CODEX_CONFIG": caller})
+        config = json.loads(StubACP.instances[0].env["CODEX_CONFIG"])
+        self.assertEqual(config["model"], "x")
+        self.assertEqual(config["sandbox_workspace_write"], {"writable_roots": ["extra"], "exclude_slash_tmp": True})
+
+    def test_codex_config_from_os_environ_when_caller_has_none(self):
+        with mock.patch.dict(os.environ, {"CODEX_CONFIG": json.dumps({"keep": 1})}):
+            self.run_codex("edit")
+        config = json.loads(StubACP.instances[0].env["CODEX_CONFIG"])
+        self.assertEqual(config["keep"], 1)
+        self.assertIs(config["sandbox_workspace_write"]["exclude_slash_tmp"], True)
+
+    def test_invalid_codex_config_is_an_error_and_nothing_starts(self):
+        for raw in ("[1, 2]", "not json", json.dumps({"sandbox_workspace_write": "x"})):
+            StubACP.instances = []
+            result = self.run_codex("edit", env={"CODEX_CONFIG": raw})
+            self.assertIn("CODEX_CONFIG", result["error"], raw)
+            self.assertEqual(StubACP.instances, [], raw)
+
+    def test_temp_dir_gone_after_agent_error_and_after_cancel(self):
+        def crash(stub, text):
+            raise ACPError("agent crashed")
+
+        StubACP.on_prompt = crash
+        result = self.run_codex("edit")
+        self.assertEqual(result["error"], "agent crashed")
+        self.assertFalse(os.path.exists(StubACP.instances[0].env["TMPDIR"]))
+
+        cancel = threading.Event()
+
+        def cancelled(stub, text):
+            cancel.set()
+            return {"stopReason": "cancelled", "text": "", "usage": None}
+
+        StubACP.on_prompt = cancelled
+        StubACP.instances = []
+        result = self.run_codex("edit", cancel_event=cancel)
+        self.assertEqual(result["stop_reason"], "cancelled")
+        self.assertIsNone(result["error"])
+        self.assertFalse(os.path.exists(StubACP.instances[0].env["TMPDIR"]))
+
+    def test_mode_mismatch_or_missing_mode_never_sends_the_prompt(self):
+        cases = [
+            {"sessionId": "sess-1", "modes": {"currentModeId": "agent"}},
+            {"sessionId": "sess-1"},
+            {"sessionId": "sess-1", "configOptions": [{"id": "mode", "category": "mode", "currentValue": "agent"}]},
+            {"sessionId": "sess-1", "modes": {"currentModeId": "workspace-write"},
+             "configOptions": [{"id": "mode", "currentValue": "read-only"}]},
+        ]
+        for session in cases:
+            StubACP.instances = []
+            result = self.run_codex("edit", session=session)
+            self.assertIn("did not apply the sandbox mode 'workspace-write'", result["error"], session)
+            self.assertEqual(StubACP.instances[0].prompts, [], session)
+            self.assertFalse(os.path.exists(StubACP.instances[0].env["TMPDIR"]))
+
+    def test_config_option_reporting_the_mode_is_accepted(self):
+        session = {"sessionId": "sess-1",
+                   "configOptions": [{"id": "mode", "category": "mode", "currentValue": "workspace-write"}]}
+        result = self.run_codex("edit", session=session)
+        self.assertIsNone(result["error"])
+        self.assertEqual(StubACP.instances[0].prompts, ["P"])
+
+    def test_denied_turn_ended_as_cancelled_is_an_error_not_a_cancel(self):
+        def denied(stub, text):
+            stub.permission_log.append({"optionKind": "reject_once", "outcome": "selected",
+                                        "toolKind": "edit", "title": "write /outside"})
+            return {"stopReason": "cancelled", "text": "", "usage": None}
+
+        StubACP.on_prompt = denied
+        result = self.run_codex("edit")
+        self.assertEqual(result["stop_reason"], "denied")
+        self.assertEqual(result["error"], "agent was denied permission for: edit (write /outside)")
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(len(result["permission_denials"]), 1)
+
+    def test_genuine_cancel_with_a_denial_stays_cancelled(self):
+        cancel = threading.Event()
+
+        def cancelled(stub, text):
+            stub.permission_log.append({"optionKind": "reject_once", "outcome": "selected",
+                                        "toolKind": "edit", "title": "write /outside"})
+            cancel.set()
+            return {"stopReason": "cancelled", "text": "", "usage": None}
+
+        StubACP.on_prompt = cancelled
+        result = self.run_codex("edit", cancel_event=cancel)
+        self.assertEqual(result["stop_reason"], "cancelled")
+        self.assertIsNone(result["error"])
+
+    def test_cancelled_without_denial_or_cancel_is_unchanged(self):
+        StubACP.on_prompt = lambda stub, text: {"stopReason": "cancelled", "text": "", "usage": None}
+        result = self.run_codex("edit")
+        self.assertEqual(result["stop_reason"], "cancelled")
+        self.assertIsNone(result["error"])
+
+    def test_other_platforms_over_acp_keep_env_none(self):
+        for platform in ("opencode", "claude"):
+            StubACP.instances = []
+            result = self.run_codex("edit", platform=platform, isolate=False)
+            self.assertIsNone(result["error"], platform)
+            self.assertIsNone(StubACP.instances[0].env, platform)
 
 
 if __name__ == "__main__":
