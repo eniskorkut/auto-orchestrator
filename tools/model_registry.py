@@ -60,6 +60,7 @@ _MISSING_DETAIL = {
     "opencode": "opencode CLI not found on PATH; install OpenCode, then re-run model_setup",
     "cursor": "Cursor Agent CLI (agent) not found on PATH; install it and run `agent login`, then re-run model_setup",
     "antigravity": "Antigravity CLI (agy) not found on PATH; install the Antigravity CLI and sign in with your Google account, then re-run model_setup",
+    "claude": "claude CLI not found on PATH; install Claude Code, then re-run model_setup (aliases are listed but not verified until then)",
 }
 _AUTH_DETAIL = {
     "cursor": "Cursor Agent is not signed in; run `agent login`, then re-run model_setup",
@@ -455,15 +456,20 @@ def _parse_agy(out: str) -> list:
 
 
 def _claude_catalog(which, run) -> dict:
+    """Claude Code has no model list, so the documented aliases are the catalog.
+
+    Without the CLI the aliases are still listed (so they can be chosen), but the
+    status is ``missing``: classify keeps every entry unverified until it is installed.
+    """
     path = which("claude")
-    version = _probe_version(run, str(path)) if path else None
-    detail = "documented aliases only (Claude Code has no model-list command)"
-    if not path:
-        detail += "; claude CLI is not installed on PATH"
     models = [
         _model(alias, alias, list(_CLAUDE_EFFORTS), None, False)
         for alias in _CLAUDE_ALIASES
     ]
+    if not path:
+        return _result("claude", "missing", models, "static", None, _MISSING_DETAIL["claude"])
+    version = _probe_version(run, str(path))
+    detail = "documented aliases only (Claude Code has no model-list command); sign-in not checked"
     return _result("claude", "static", models, "static", version, detail)
 
 
@@ -548,7 +554,8 @@ def classify(entry: dict, catalog: dict) -> tuple:
     model = entry.get("model") or ""
     effort = entry.get("effort")
 
-    if catalog_status in ("missing", "auth_required", "error"):
+    # Claude's aliases are known without its CLI, so only its "missing" case goes on to the alias checks.
+    if catalog_status in ("auth_required", "error") or (catalog_status == "missing" and platform != "claude"):
         return "unverified", catalog.get("detail") or f"{platform} models could not be listed"
 
     if platform == "opencode" and "#" in model and not model.split("#", 1)[1]:
@@ -577,8 +584,10 @@ def classify(entry: dict, catalog: dict) -> tuple:
         if efforts is None:
             return "verified", f"effort not checkable on {platform}"
 
+    if catalog_status == "missing":  # claude only: the alias is known, the CLI is not installed
+        return "unverified", catalog.get("detail") or f"{platform} CLI not found on PATH"
     if catalog_status == "static":
-        return "verified", "validated against documented aliases (no CLI list)"
+        return "verified", "validated against documented aliases (no CLI list; sign-in not checked)"
     return "verified", f"listed by {platform} CLI"
 
 
@@ -676,16 +685,20 @@ def resolve(platform, role, root=None, home=None, *, auto_check=True, runner=Non
     """
     _check_platform(platform)
     _check_role(role)
+    which = which or shutil.which
     config = load_config(root=root, home=home)
     entry = config.get(platform, {}).get(role)
     if entry is None:
         raise ModelConfigError(f"{platform}.{role} is not configured; run model_setup")
 
     record = _lock_record(_read_lock(lock_path(root=root, home=home)), platform, role)
+    # A claude lock entry can say verified after the CLI was removed: look at PATH on every dispatch.
+    cli_gone = platform == "claude" and not which("claude")
     needs_check = (
         record is None
         or _lock_mismatch(record, entry) is not None
         or record.get("status") != "verified"
+        or cli_gone
     )
     if needs_check and auto_check:
         check(root=root, home=home, runner=runner, which=which, platforms=[platform])
@@ -699,6 +712,10 @@ def resolve(platform, role, root=None, home=None, *, auto_check=True, runner=Non
     if record.get("status") != "verified":
         raise ModelConfigError(
             f"platform not verified; run model_setup ({platform}.{role}: {record.get('reason') or record.get('status')})"
+        )
+    if cli_gone:
+        raise ModelConfigError(
+            f"platform not verified; run model_setup ({platform}.{role}: {_MISSING_DETAIL['claude']})"
         )
     return {"model": entry["model"], "effort": entry["effort"], "status": "verified"}
 

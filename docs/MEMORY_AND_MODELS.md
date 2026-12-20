@@ -32,9 +32,16 @@ stdlib Python and runs on macOS, Linux and Windows.
 | opencode | `opencode models` | Provider/model ids (`provider/model`) |
 | cursor | `agent models` | Needs `agent login` first |
 | antigravity | `agy models` | Needs sign-in with the Google account linked to Antigravity |
-| claude | static aliases | `default`, `best`, `sonnet`, `opus`, `haiku`, `claude-*-5-5`, `[1m]` variants |
+| claude | documented aliases (no list command) | `default`, `best`, `sonnet`, `opus`, `haiku`, `claude-*-5-5`, `[1m]` variants |
 
 `model_registry list <platform>` prints the list. It spends no model tokens.
+
+Claude has no model-list command, so its aliases are the documented list. With the
+`claude` CLI on PATH they are verified against that list; sign-in is not checked. Without
+the CLI the aliases are still listed and can be saved, but they stay `unverified`, are not
+dispatched and are not published by the A2A gateway until the CLI is installed. A
+`claude` role that was verified and whose CLI is later removed is refused at the next
+dispatch, and the gateway stops publishing it at its next re-check.
 
 ## Changing models later
 

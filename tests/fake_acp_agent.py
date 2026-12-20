@@ -6,6 +6,9 @@ Usage: ``python fake_acp_agent.py [mode]``
   mode ``nomodel`` session/new advertises no model config option
   mode ``noeffort`` session/new advertises no thought_level (effort) config option
   mode ``nosession`` initialize works, session/new never gets an answer
+  mode ``claude``  like the Claude ACP adapter: starts in ``auto`` and approves its own tool calls
+                   (no session/request_permission) while in ``auto``; a mode config option accepts
+                   the switch to ``default`` and the answer reports it
 
 Tokens recognised inside a session/prompt text:
   ``READ <abs path>``    fs/read_text_file; reports ``READ:<content>`` or ``READERR:<code>:<msg>``
@@ -20,6 +23,9 @@ Tokens recognised inside a session/prompt text:
                          reject_once and reject_always. Reports ``PERM_RESULT:<json>`` only when
                          allowed (or ``speak``), so a denied run ends with empty text.
   ``SLOW``               after one chunk, waits for session/cancel and returns stopReason cancelled
+
+In mode ``claude`` a ``PERMREQ`` prompt sent while the session is in ``auto`` reports ``AUTO_APPROVED``
+and sends no permission request.
 """
 import json
 import os
@@ -37,6 +43,7 @@ PERMISSION_OPTIONS = [
 MODE = sys.argv[1] if len(sys.argv) > 1 else "normal"
 MODELS = ["m1", "m2"]
 EFFORTS = ["low", "high", "max", "default"]
+MODE_VALUES = ["agent", "auto", "default", "read-only", "workspace-write"]
 SESSIONS: dict[str, dict] = {}
 CANCELLED: set[str] = set()
 _request_counter = 1000
@@ -101,6 +108,12 @@ def await_cancel(session_id: str) -> None:
         note_cancel(message)
 
 
+def initial_mode() -> str:
+    if MODE == "claude":
+        return "auto"
+    return os.environ.get("INITIAL_AGENT_MODE", "agent")  # codex: the sandbox mode it was started in
+
+
 def config_options(session_id: str) -> list:
     if MODE == "nomodel":
         return []
@@ -123,6 +136,17 @@ def config_options(session_id: str) -> list:
                 "type": "select",
                 "currentValue": SESSIONS[session_id].get("effort", "default"),
                 "options": [{"value": value} for value in EFFORTS],
+            }
+        )
+    if MODE == "claude":
+        options.append(
+            {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": SESSIONS[session_id]["mode"],
+                "options": [{"value": value} for value in MODE_VALUES],
             }
         )
     return options
@@ -194,6 +218,10 @@ def handle_prompt(request_id, params: dict) -> None:
     marker = text.find("PERMREQ ")
     if marker >= 0:  # only the leading JSON object is the spec; any text after it is ignored
         spec, _ = json.JSONDecoder().raw_decode(text, marker + len("PERMREQ "))
+        if SESSIONS.get(session_id, {}).get("mode") == "auto":
+            chunk(session_id, "AUTO_APPROVED")  # the adapter approves its own call; the client is never asked
+            reply(request_id, {"stopReason": "end_turn"})
+            return
         permission_turn(request_id, session_id, spec)
         return
     chunk(session_id, "chunk-1 ")
@@ -259,19 +287,22 @@ def main() -> None:
             if MODE == "nosession":
                 continue  # never answer: simulates an agent stuck on session creation
             session_id = f"sess-{len(SESSIONS) + 1}"
-            SESSIONS[session_id] = {"model": MODELS[0], "effort": "default", "cwd": params.get("cwd")}
+            SESSIONS[session_id] = {"model": MODELS[0], "effort": "default", "cwd": params.get("cwd"),
+                                    "mode": initial_mode()}
             # Like the Codex adapter: report the mode it was started in (INITIAL_AGENT_MODE), default "agent".
-            modes = {"currentModeId": os.environ.get("INITIAL_AGENT_MODE", "agent")}
+            modes = {"currentModeId": SESSIONS[session_id]["mode"]}
             reply(request_id, {"sessionId": session_id, "modes": modes, "configOptions": config_options(session_id)})
         elif method == "session/load":
             session_id = params.get("sessionId")
-            SESSIONS.setdefault(session_id, {"model": MODELS[0], "cwd": params.get("cwd")})
+            SESSIONS.setdefault(session_id, {"model": MODELS[0], "cwd": params.get("cwd"), "mode": initial_mode()})
             reply(request_id, {"configOptions": config_options(session_id)})
         elif method == "session/set_config_option":
             session_id = params.get("sessionId")
             config_id = params.get("configId")
             value = params.get("value")
             allowed = {"model": MODELS, "effort": EFFORTS if MODE != "noeffort" else []}
+            if MODE == "claude":
+                allowed["mode"] = MODE_VALUES
             if session_id not in SESSIONS or config_id not in allowed or value not in allowed[config_id]:
                 reply(request_id, error={"code": -32602, "message": "invalid config option"})
             else:

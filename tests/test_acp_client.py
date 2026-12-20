@@ -1831,11 +1831,16 @@ class CodexScratchTests(IsolatedRunCase):
 
 
 class StubACP:
-    """Stands in for ACPClient inside run_task: records env, argv and prompts; session/new answers from ``session``."""
+    """Stands in for ACPClient inside run_task: records env, argv, prompts and ordered calls.
+
+    session/new answers from ``session``; set_config answers with ``set_config_reply(stub, config_id, value)``
+    when that is set, else echoes the value back as the option's currentValue.
+    """
 
     instances: list = []
     session: dict = {}
     on_prompt = None  # optional callable(stub, text) -> outcome dict
+    set_config_reply = None  # optional callable(stub, config_id, value) -> dict (may raise ACPError)
 
     def __init__(self, argv, *, cwd, env=None, on_update=None, permission_policy=None, allow_writes=True):
         self.argv = list(argv)
@@ -1845,6 +1850,7 @@ class StubACP:
         self.applied_models: dict = {}
         self.prompts: list[str] = []
         self.prompt_dir_existed = None
+        self.events: list = []  # ("model", v) | ("effort", v) | ("config", id, v) | ("prompt", text)
         type(self).instances.append(self)
 
     def __enter__(self):
@@ -1860,17 +1866,26 @@ class StubACP:
         return dict(type(self).session)
 
     def set_model(self, session_id, model):
+        self.events.append(("model", model))
         self.applied_models[session_id] = model
         return True
 
     def set_effort(self, session_id, effort):
+        self.events.append(("effort", effort))
         return True
+
+    def set_config(self, session_id, config_id, value):
+        self.events.append(("config", config_id, value))
+        if type(self).set_config_reply is not None:
+            return type(self).set_config_reply(self, config_id, value)
+        return {"configOptions": [{"id": config_id, "currentValue": value}]}
 
     def cancel(self, session_id):
         pass
 
     def prompt(self, session_id, text, timeout=None):
         self.prompts.append(text)
+        self.events.append(("prompt", text))
         scratch = (self.env or {}).get("TMPDIR")
         self.prompt_dir_existed = bool(scratch) and os.path.isdir(scratch)
         if type(self).on_prompt is not None:
@@ -2038,6 +2053,124 @@ class CodexAcpSandboxTests(IsolatedRunCase):
             result = self.run_codex("edit", platform=platform, isolate=False)
             self.assertIsNone(result["error"], platform)
             self.assertIsNone(StubACP.instances[0].env, platform)
+
+
+class ClaudeAcpModeTests(IsolatedRunCase):
+    """claude over ACP: switched to manual ("default") mode after model and effort, before the prompt."""
+
+    def setUp(self):
+        super().setUp()
+        StubACP.instances = []
+        StubACP.session = {"sessionId": "sess-1", "modes": {"currentModeId": "auto"}}
+        StubACP.on_prompt = None
+        StubACP.set_config_reply = None
+        for patcher in (
+            mock.patch("tools.agent_runner.ACPClient", StubACP),
+            mock.patch("tools.agent_runner.acp_command", side_effect=lambda platform, **kw: ["stub-acp", platform]),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_task_stub(self, platform, mode, effort="high", **kwargs):
+        return run_task(platform, "subagent", "P", root=self.tmp, registry=FakeRegistry(effort=effort),
+                        permission_mode=mode, **kwargs)
+
+    def test_switched_after_model_and_effort_and_before_prompt_in_every_mode(self):
+        for mode in ("read", "edit", "full"):
+            StubACP.instances = []
+            result = self.run_task_stub("claude", mode)
+            self.assertIsNone(result["error"], mode)
+            self.assertEqual(result["transport"], "acp", mode)
+            self.assertEqual(StubACP.instances[0].events, [
+                ("model", "m1"), ("effort", "high"), ("config", "mode", "default"), ("prompt", "P"),
+            ], mode)
+            self.assertEqual(StubACP.instances[0].prompts, ["P"], mode)
+
+    def test_switch_follows_model_when_no_effort_is_requested(self):
+        result = self.run_task_stub("claude", "edit", effort=None)
+        self.assertIsNone(result["error"])
+        self.assertEqual(StubACP.instances[0].events, [
+            ("model", "m1"), ("config", "mode", "default"), ("prompt", "P"),
+        ])
+
+    def test_set_config_error_means_no_prompt(self):
+        def refused(stub, config_id, value):
+            raise ACPError("unknown config option")
+
+        StubACP.set_config_reply = refused
+        result = self.run_task_stub("claude", "edit")
+        self.assertIn("Claude ACP adapter did not switch to manual permission mode", result["error"])
+        self.assertIn("unknown config option", result["error"])
+        self.assertIn("prompt not sent", result["error"])
+        self.assertEqual(StubACP.instances[0].prompts, [])
+
+    def test_answer_not_reporting_default_means_no_prompt(self):
+        replies = [
+            {"configOptions": []},
+            {"configOptions": [{"id": "mode", "category": "mode", "currentValue": "auto"}]},
+            {"configOptions": [{"id": "mode", "currentValue": "acceptEdits"}, {"id": "model", "currentValue": "m1"}]},
+            {"modes": {"currentModeId": "auto"}},
+            {},
+        ]
+        for reply in replies:
+            StubACP.instances = []
+            StubACP.set_config_reply = lambda stub, config_id, value, reply=reply: dict(reply)
+            result = self.run_task_stub("claude", "full")
+            self.assertIn("did not switch to manual permission mode", result["error"], reply)
+            self.assertIn("prompt not sent", result["error"], reply)
+            self.assertEqual(StubACP.instances[0].prompts, [], reply)
+
+    def test_answer_reporting_default_is_accepted(self):
+        StubACP.set_config_reply = lambda stub, config_id, value: {
+            "configOptions": [{"id": "mode", "category": "mode", "currentValue": "default"}]}
+        result = self.run_task_stub("claude", "edit")
+        self.assertIsNone(result["error"])
+        self.assertEqual(StubACP.instances[0].prompts, ["P"])
+
+    def test_codex_opencode_antigravity_never_switch_the_mode(self):
+        for platform in ("codex", "opencode", "antigravity"):
+            StubACP.instances = []
+            StubACP.session = {"sessionId": "sess-1", "modes": {"currentModeId": CODEX_ACP_MODE["edit"]}}
+            result = self.run_task_stub(platform, "edit", isolate=False)
+            self.assertEqual(result["transport"], "acp", platform)
+            self.assertIsNone(result["error"], platform)
+            self.assertEqual(StubACP.instances[0].prompts, ["P"], platform)
+            self.assertNotIn("config", [event[0] for event in StubACP.instances[0].events], platform)
+
+
+class ClaudeAcpFakeAgentTests(IsolatedRunCase):
+    """The fake agent in ``claude`` mode starts in auto; the switch makes its requests reach the policy."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = os.path.realpath(tempfile.mkdtemp(prefix="acp-claude-out-"))
+        self.addCleanup(shutil.rmtree, self.outside, ignore_errors=True)
+
+    def run_claude(self, prompt, mode):
+        with mock.patch.dict(acp_client.AGENT_COMMANDS, {"claude": fake_argv("claude")}):
+            return run_task("claude", "subagent", prompt, root=self.tmp, registry=FakeRegistry(), permission_mode=mode)
+
+    def test_outside_edit_is_asked_and_denied_in_every_mode(self):
+        target = os.path.join(self.outside, "x.txt")
+        prompt = "PERMREQ " + json.dumps({"kind": "edit", "paths": [target], "rawPath": target})
+        for mode in ("read", "edit", "full"):
+            result = self.run_claude(prompt, mode)
+            self.assertNotIn("AUTO_APPROVED", result["text"], mode)
+            self.assertEqual(len(result["permission_denials"]), 1, mode)
+
+    def test_inside_edit_is_allowed_by_the_policy_in_edit_mode(self):
+        target = os.path.join(self.tmp, "inside.txt")
+        prompt = "PERMREQ " + json.dumps({"kind": "edit", "paths": [target], "rawPath": target})
+        result = self.run_claude(prompt, "edit")
+        self.assertIsNone(result["error"])
+        self.assertIn("PERM_RESULT:", result["text"])
+        self.assertNotIn("AUTO_APPROVED", result["text"])
+        self.assertEqual(result["permission_denials"], [])
+
+    def test_plain_prompt_completes_after_the_switch(self):
+        result = self.run_claude("hello", "edit")
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["text"], "chunk-1 chunk-2")
 
 
 if __name__ == "__main__":

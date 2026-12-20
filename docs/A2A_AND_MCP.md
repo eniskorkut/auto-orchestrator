@@ -111,6 +111,13 @@ Limits, stated plainly:
   there as well ([openai/codex#34958](https://github.com/openai/codex/issues/34958), closed); test it with [WINDOWS.md](WINDOWS.md), section 5. Other CLIs do not enforce the mode; a non-default
   mode adds a warning. If the adapter ends a turn as cancelled after a denial, with no cancel requested,
   the task fails with `agent was denied permission for: ...`; it is not reported as cancelled.
+- Claude runs over ACP when `npx` is on PATH. The adapter starts in its `auto` mode, where Claude approves
+  its own tool calls and never asks this gate. After the model and effort are set, the task switches the
+  session to manual (`default`) mode and checks that the adapter reports it; if the switch fails or is not
+  reported, the task fails before the prompt is sent. Even in manual mode Claude Code runs read-only commands
+  without asking, and it still honours `permissions.allow` rules in the user's or the project's Claude
+  settings, so this is a request gate, not a sandbox. The Claude CLI transport (`claude -p`) refuses edits and
+  commands because nobody can answer, so it is of little use for coding tasks.
 - A denied request is listed in the result as `permission_denials`. If the agent then produces no
   text, the task fails with `agent was denied permission for: ...`. If it produces text, the task
   completes and the denial is in the status message.

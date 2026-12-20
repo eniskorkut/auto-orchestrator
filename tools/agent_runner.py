@@ -5,7 +5,8 @@
 ``tools.model_registry.resolve`` and then runs the task over one of:
 
 * ACP (``tools.acp_client.ACPClient``): initialize -> session/new -> set the
-  model config option -> set the effort option (if any) -> session/prompt.
+  model config option -> set the effort option (if any) -> for ``claude`` set the
+  manual permission mode -> session/prompt.
   Model not applied means no prompt is sent. An effort option the agent does not
   offer is reported in ``result["warnings"]``, not treated as an error.
   For ``opencode`` the ACP child gets an isolated config (see
@@ -32,6 +33,12 @@ asks on the approval screen. On the CLI transport the same limits apply without 
 settings, with a warning). Other CLIs do not enforce the mode (a warning says so). Requests the mode
 cannot decide alone go to the optional ``approver`` (ACP only); without one they are denied. Every
 denial is listed in ``result["permission_denials"]``; a denial with no text makes the run an error.
+Claude over ACP starts in its ``auto`` mode, where it approves its own tool calls and never asks the
+client, so the run switches it to manual (``default``) after the model and effort are set and before
+the prompt. A switch that is refused or not reported stops the run before the prompt. Even in manual
+mode Claude Code runs read-only commands without asking and honours allow rules from the user's or the
+project's Claude settings (``permissions.allow``): this is a request gate, not a sandbox. The Claude
+CLI transport refuses edits and commands because nobody can answer, so it is of little use for coding tasks.
 
 Errors from the agent process (launch failure, timeout, protocol error, nonzero
 exit) are returned in ``result["error"]``. Configuration errors (unknown platform,
@@ -86,6 +93,10 @@ CANCELLED = "cancelled"
 DENIED = "denied"
 # Codex sandbox per permission mode for the Codex ACP adapter (its INITIAL_AGENT_MODE values).
 CODEX_ACP_MODE = {"read": "read-only", "edit": "workspace-write"}
+# Claude ACP adapter mode for every permission mode. Its default "auto" approves its own tool calls
+# and never sends session/request_permission, which bypasses the permission policy; "default" (Manual) sends them.
+CLAUDE_ACP_MODE = "default"
+CLAUDE_MODE_CONFIG_ID = "mode"
 CODEX_CONFIG_ENV = "CODEX_CONFIG"
 CODEX_SCRATCH_PREFIX = "ao-codex-"
 
@@ -400,7 +411,10 @@ def run_task(
     (see :func:`_child_env`): ``read`` is read-only and ``edit`` is workspace-write with a private
     temp dir passed through TMPDIR/TMP/TEMP/TMPPREFIX; ``full`` keeps the user's own Codex settings.
     Over ACP the adapter must report the requested mode after session/new, or the run stops with an
-    error before the prompt. CLI codex in ``full`` mode, and every other CLI in a non-default mode,
+    error before the prompt. Over ACP a Claude session is switched to manual (``default``) mode after the
+    model and effort are set and before the prompt, in every permission mode, so the permission policy sees
+    its requests; a switch that is refused or not reported stops the run before the prompt.
+    CLI codex in ``full`` mode, and every other CLI in a non-default mode,
     adds a warning and the CLI's own settings apply. Denials are listed in ``permission_denials``;
     see :func:`_judge_turn` for how they change ``error``. A turn the adapter ends as "cancelled"
     after a denial, with no cancel requested and no text, gets ``stop_reason == "denied"`` and the
@@ -439,6 +453,7 @@ def run_task(
         if isolate and platform == "opencode":
             base_env = isolated_opencode_env(home=isolate_home, source_config=isolate_source)
         sandbox_mode = CODEX_ACP_MODE.get(permission_mode) if platform == "codex" else None
+        manual_mode = CLAUDE_ACP_MODE if platform == "claude" else None
         try:
             with _child_env(platform, permission_mode, _merge_env(base_env, env), acp=True) as child_env:
                 return _run_acp(
@@ -454,6 +469,7 @@ def run_task(
                     permission_mode=permission_mode,
                     approver=approver,
                     sandbox_mode=sandbox_mode,
+                    manual_mode=manual_mode,
                 )
         except _SandboxEnvError as exc:  # raised before the agent process starts
             result["error"] = str(exc)
@@ -529,12 +545,13 @@ def _guard_approver(approver: Callable[[dict], bool], done: threading.Event) -> 
     return guarded
 
 
-def _sandbox_mode_problem(session: dict, expected: str) -> str | None:
+def _mode_problem(session: dict, expected: str, message: str, hint: str = "") -> str | None:
     """None when the session reports ``expected`` as its mode; otherwise the error that stops the run.
 
-    Reads ``modes.currentModeId`` and every ``configOptions`` entry whose id or category is ``mode``.
-    Nothing reported, or any reported value different, fails closed: old adapter versions and
-    managed requirements can silently fall back to the adapter's default ``agent`` mode.
+    ``session`` is a session/new or set_config_option answer. Reads ``modes.currentModeId`` and every
+    ``configOptions`` entry whose id or category is ``mode``. Nothing reported, or any reported value
+    different, fails closed: old adapter versions and managed requirements can silently fall back to
+    the adapter's default mode. The error is ``message``, what was reported, then ``hint``.
     """
     reported: list[Any] = []
     modes = session.get("modes")
@@ -547,15 +564,33 @@ def _sandbox_mode_problem(session: dict, expected: str) -> str | None:
     if reported and all(value == expected for value in reported):
         return None
     shown = ", ".join(repr(value) for value in reported) or "no mode"
-    return (f"Codex ACP adapter did not apply the sandbox mode {expected!r} (session reports {shown}); "
-            "prompt not sent. Update the adapter or use --transport cli")
+    return f"{message} (session reports {shown}); prompt not sent{hint}"
+
+
+def _sandbox_mode_problem(session: dict, expected: str) -> str | None:
+    """Codex: the sandbox ``expected`` must be reported after session/new (see :func:`_mode_problem`)."""
+    return _mode_problem(session, expected, f"Codex ACP adapter did not apply the sandbox mode {expected!r}",
+                         hint=". Update the adapter or use --transport cli")
+
+
+def _manual_mode_problem(client: ACPClient, session_id: str, mode: str) -> str | None:
+    """Claude: switch the session to ``mode`` (manual permissions) and check the answer reports it.
+
+    A refused set_config, or an answer that does not report ``mode``, stops the run before the prompt.
+    """
+    message = "Claude ACP adapter did not switch to manual permission mode"
+    try:
+        response = client.set_config(session_id, CLAUDE_MODE_CONFIG_ID, mode)
+    except ACPError as exc:
+        return f"{message} ({exc}); prompt not sent"
+    return _mode_problem(response, mode, message)
 
 
 def _run_acp(argv, result, prompt, work_dir, *, on_update, timeout, env=None,
              session_timeout=SESSION_NEW_TIMEOUT, cancel_event=None,
              permission_mode: str = DEFAULT_PERMISSION_MODE,
              approver: Callable[[dict], bool] | None = None,
-             sandbox_mode: str | None = None) -> dict:
+             sandbox_mode: str | None = None, manual_mode: str | None = None) -> dict:
     run_done = threading.Event()
     policy_approver = _guard_approver(approver, run_done) if approver is not None else None
     try:
@@ -595,6 +630,11 @@ def _run_acp(argv, result, prompt, work_dir, *, on_update, timeout, env=None,
             if _is_set(cancel_event):
                 result["stop_reason"] = CANCELLED
                 return result
+            if manual_mode is not None:
+                problem = _manual_mode_problem(client, session_id, manual_mode)
+                if problem is not None:
+                    result["error"] = problem
+                    return result
             watch = _CancelWatch(cancel_event, lambda: client.cancel(session_id))
             try:
                 outcome = client.prompt(session_id, prompt, timeout=timeout)
@@ -919,7 +959,7 @@ def main(argv=None, *, registry=None, stdout=None, cli_runner=None) -> int:
     parser.add_argument("--permissions", choices=PERMISSION_MODES, default=DEFAULT_PERMISSION_MODE,
                         help="read, edit (default) or full. Codex (ACP or CLI) runs in a read-only or "
                              "workspace-write sandbox, full uses its own settings; ACP also gates each permission "
-                             "request. Other CLIs do not enforce it")
+                             "request (Claude ACP is switched to manual mode for this). Other CLIs do not enforce it")
     parser.add_argument("--dry-run", action="store_true", help="print resolved model, transport and argv only")
     parser.add_argument("prompt")
     args = parser.parse_args(argv)

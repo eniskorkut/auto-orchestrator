@@ -62,7 +62,7 @@ Henüz tam kanıtlanmamış (Windows dahil): canlı IDE uçtan uca testi, OpenCo
 | Python 3.11 veya üstü | `py -3.11` (python.org) | `python3.11` veya `python3` (python.org ya da `brew install python@3.11`) | Zorunlu. Sihirbaz sürümü kontrol eder. |
 | git | git-scm.com | `xcode-select --install` ya da brew | Önerilir; sihirbaz eksikse uyarır. |
 | En az bir IDE CLI'si | Codex, OpenCode, Antigravity (`agy`), Cursor (`agent`) | aynısı | Sihirbaz hangisinin kurulu olduğunu gösterir. |
-| Claude Code (`claude`) | isteğe bağlı | isteğe bağlı | Yalnızca takma ad (alias) listesi kullanılır; model listesi komutu yok. |
+| Claude Code (`claude`) | isteğe bağlı | isteğe bağlı | Model listesi komutu yok; takma adlar (alias) kullanılır. CLI kurulu değilse takma adlar seçilebilir ama doğrulanmış sayılmaz ve kurulana kadar kullanılmaz. |
 
 Her CLI'nin kurulum komutunu sihirbaz sizin işletim sisteminize göre yazdırır. **Sihirbaz hiçbir şeyi kendisi indirmez veya kurmaz.** Komutları siz çalıştırırsınız.
 
@@ -262,6 +262,7 @@ Bunun sınırlarını açıkça bilin:
 - Codex, `npx` kuruluysa varsayılan `auto` taşıma ile ACP üzerinden çalışır. `npx -y`, `@agentclientprotocol/codex-acp` adaptörünü ilk kullanımda npm'den indirir. Adaptör `edit` için `workspace-write`, `read` için `read-only` modunda başlar ve session/new sonrası bu modu bildirmelidir; bildirmezse görev prompt gönderilmeden başarısız olur. `edit` modunda Codex proje klasörüne ve özel bir geçici klasöre serbestçe yazar; proje dışındaki yazmalar ve ağ erişimi onay ekranına düşer. `read` modunda Codex salt okunurdur. `full` modunda Codex'in kendi ayarları geçerlidir. `npx` yoksa CLI üzerinden aynı okuma ve yazma sınırları uygulanır, ama soru sorulmaz; engellenen bir işlem Codex için doğrudan başarısız olur. Diğer CLI'lerde mod uygulanmaz; varsayılan dışında bir mod verilirse uyarı eklenir.
 - `workspace-write` modunda Codex `.git` dizinine yazamaz, yani commit yapamaz. Ancak proje içindeki dosyalar, örneğin `.vault/` notları, bu sınırdan korunmaz. Bu sınır Windows'ta henüz denenmedi. Eski bir Codex sürümünde `workspace-write` modunun Windows'ta proje içine de yazamadığı bildirilmişti ([openai/codex#34958](https://github.com/openai/codex/issues/34958), kapalı). Kendi makinenizde [WINDOWS.md](WINDOWS.md) Bölüm 5 ile deneyin.
 - Adaptör bir izin reddinden sonra, kimse iptal etmediği hâlde turu `cancelled` ile bitirirse görev iptal sayılmaz; `agent was denied permission for: ...` hatasıyla başarısız olur.
+- Claude, `npx` kuruluysa ACP üzerinden çalışır. Adaptör `auto` modunda başlar ve bu modda Claude kendi araç çağrılarını onaylar, izin geçidine hiç sormaz. Model ve efor ayarlandıktan sonra görev oturumu manuel (`default`) moda alır ve adaptörün bunu bildirdiğini denetler; geçiş başarısız olur veya bildirilmezse prompt gönderilmeden görev başarısız olur. Manuel modda bile Claude Code salt okunur komutları sormadan çalıştırır ve kullanıcının ya da projenin Claude ayarlarındaki `permissions.allow` kurallarına uyar. Bu bir izin geçididir, sandbox değildir. Claude CLI taşıması (`claude -p`) düzenleme ve komutları reddeder, çünkü cevap verecek kimse yoktur; kodlama görevleri için pek kullanışlı değildir.
 - Reddedilen izinler sonuçta `permission_denials` olarak listelenir. Ajan hiç metin üretmediyse görev "başarısız" olur ve hata mesajı reddedilen izni söyler; metin ürettiyse görev tamamlanır ve uyarı durum mesajında görünür.
 - Geçit belirteci (token) aynı işletim sistemi kullanıcısıyla çalışan herhangi bir süreç tarafından okunabilir; bu süreç yönetim uçlarını da çağırabilir. Belirteç yalnızca başka kullanıcıları ve uzak makineleri engeller.
 - MCP'de onaylayan bir araç yoktur; ajan kendi isteğini onaylayamaz. `delegate` ile `wait=true` kullanılırsa bekleme, görev bitene ya da `wait_seconds` dolana kadar sürer; onay bekleyen görev bu durumda "insan dashboard'dan onaylamalı" notuyla bildirilir.
@@ -293,7 +294,7 @@ python3 tools/mcp_bridge.py unregister --platform cursor --root /yol/proje --app
 - **OpenCode global config:** dokümanlarda yalnızca `~/.config/opencode` yazar. Windows'ta `%APPDATA%\opencode` yolu **doğrulanmadı**. Global kurulum sonucu bu klasöre yazılmadıysa `opencode` ile yapılandırma yolunu kontrol edin.
 - **Cursor:** `agent login` olmadan model listesi alınamaz.
 - **Antigravity (`agy`) Windows kurulumu:** sihirbazdaki PowerShell komutu Google'ın resmî sayfasında yazılı olan komuttur; yine de kurmadan önce sayfadan doğrulayın.
-- **Claude CLI:** isteğe bağlıdır. Kurulu değilse yalnızca `claude` takma adları listelenir.
+- **Claude CLI:** isteğe bağlıdır. Kurulu değilse `claude` takma adları listelenir ve kaydedilebilir, ancak CLI kurulana kadar "unverified" kalır ve kullanılmaz. CLI kuruluyken takma adlar doğrulanır; oturum açıklığı kontrol edilmez.
 - **Geçit:** Windows'ta arka plan başlatma kodu yazıldı ama tam olarak test edilmedi. Bölüm 10'daki listeyle doğrulayın.
 
 ### Troubleshooting

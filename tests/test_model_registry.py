@@ -290,14 +290,32 @@ class CatalogParsingTests(ConfigTestBase):
         self.assertIn("agy", catalog["detail"])
 
 
-    def test_claude_static_aliases_verified(self):
+    def test_claude_missing_lists_aliases_but_none_is_verified(self):
         catalog = registry.list_models("claude", runner=FakeRunner(), which=make_which({}))
-        self.assertEqual(catalog["status"], "static")
+        self.assertEqual(catalog["status"], "missing")
         self.assertIsNone(catalog["cli_version"])
-        self.assertIn("not installed", catalog["detail"])
+        self.assertIn("claude CLI not found on PATH", catalog["detail"])
+        self.assertIn("haiku", [item["id"] for item in catalog["models"]])
+        status, reason = registry.classify({"model": "haiku", "effort": "medium"}, catalog)
+        self.assertEqual(status, "unverified")
+        self.assertIn("claude CLI not found on PATH", reason)
+        status, _ = registry.classify({"model": "claude-haiku-5-5", "effort": "ultra"}, catalog)
+        self.assertEqual(status, "invalid")
+        status, reason = registry.classify({"model": "claude-haiku-9", "effort": None}, catalog)
+        self.assertEqual(status, "invalid")
+        self.assertIn("not offered by claude", reason)
+
+    def test_claude_installed_aliases_verified_without_sign_in_check(self):
+        runner = FakeRunner({("claude", ("--version",)): (0, "2.1.0 (Claude Code)\n", "")})
+        catalog = registry.list_models("claude", runner=runner,
+                                       which=make_which({"claude": "/usr/local/bin/claude"}))
+        self.assertEqual(catalog["status"], "static")
+        self.assertEqual(catalog["cli_version"], "2.1.0")
+        self.assertIn("sign-in not checked", catalog["detail"])
+        self.assertEqual(runner.calls[0][0], ["/usr/local/bin/claude", "--version"])
         status, reason = registry.classify({"model": "haiku", "effort": "medium"}, catalog)
         self.assertEqual(status, "verified")
-        self.assertIn("documented aliases", reason)
+        self.assertEqual(reason, "validated against documented aliases (no CLI list; sign-in not checked)")
         status, _ = registry.classify({"model": "claude-haiku-5-5", "effort": "ultra"}, catalog)
         self.assertEqual(status, "invalid")
 
@@ -529,7 +547,111 @@ class CheckResolveTests(ConfigTestBase):
             "gpt-6-luna")
 
 
+CLAUDE_PATH = "/usr/local/bin/claude"
+
+
+def claude_runner():
+    return FakeRunner({("claude", ("--version",)): (0, "2.1.0 (Claude Code)\n", "")})
+
+
+class ClaudeCliPresenceTests(ConfigTestBase):
+    """A claude lock entry follows whether the CLI is on PATH; `which` is always injected."""
+
+    def setUp(self):
+        super().setUp()
+        registry.write_scope(registry.global_config_path(self.home),
+                             {"claude": {"subagent": {"model": "haiku", "effort": "medium"}}})
+
+    def resolve(self, which, auto_check=True):
+        return registry.resolve("claude", "subagent", home=self.home, runner=claude_runner(),
+                                which=which, auto_check=auto_check)
+
+    def lock_status(self):
+        lock = json.loads(registry.lock_path(home=self.home).read_text(encoding="utf-8"))
+        return lock["claude"]["subagent"]["status"]
+
+    def test_cli_missing_at_check_is_unverified_and_refused(self):
+        registry.check(home=self.home, runner=FakeRunner(), which=make_which({}))
+        self.assertEqual(self.lock_status(), "unverified")
+        with self.assertRaisesRegex(registry.ModelConfigError, "platform not verified.*claude CLI not found"):
+            self.resolve(make_which({}), auto_check=False)
+
+    def test_cli_installed_after_unverified_check_is_verified_at_next_dispatch(self):
+        registry.check(home=self.home, runner=FakeRunner(), which=make_which({}))
+        with self.assertRaisesRegex(registry.ModelConfigError, "claude CLI not found"):
+            self.resolve(make_which({}))
+        resolved = self.resolve(make_which({"claude": CLAUDE_PATH}))
+        self.assertEqual(resolved, {"model": "haiku", "effort": "medium", "status": "verified"})
+        self.assertEqual(self.lock_status(), "verified")
+
+    def test_cli_removed_after_verified_check_is_refused_at_dispatch(self):
+        registry.check(home=self.home, runner=claude_runner(), which=make_which({"claude": CLAUDE_PATH}))
+        self.assertEqual(self.lock_status(), "verified")
+        self.assertEqual(self.resolve(make_which({"claude": CLAUDE_PATH}), auto_check=False)["status"],
+                         "verified")
+        with self.assertRaisesRegex(registry.ModelConfigError, "claude CLI not found"):
+            self.resolve(make_which({}), auto_check=False)
+        self.assertEqual(self.lock_status(), "verified")  # no check ran, so the lock was not rewritten
+        with self.assertRaisesRegex(registry.ModelConfigError, "claude CLI not found"):
+            self.resolve(make_which({}))
+        self.assertEqual(self.lock_status(), "unverified")  # the dispatch check rewrote it
+
+    def test_old_lock_entry_verified_without_cli_is_corrected_on_dispatch(self):
+        path = registry.lock_path(home=self.home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"claude": {"subagent": {
+            "model": "haiku", "effort": "medium", "status": "verified", "display": "haiku",
+            "reason": "validated against documented aliases (no CLI list)", "cli_version": None,
+            "checked_at": "2026-01-01T00:00:00+00:00",
+        }}}), encoding="utf-8")
+        with self.assertRaisesRegex(registry.ModelConfigError, "claude CLI not found"):
+            self.resolve(make_which({}))
+        self.assertEqual(self.lock_status(), "unverified")
+
+    def test_status_rows_show_the_last_check_until_rechecked(self):
+        registry.check(home=self.home, runner=claude_runner(), which=make_which({"claude": CLAUDE_PATH}))
+        row = next(r for r in registry.status_rows(home=self.home)
+                   if r["platform"] == "claude" and r["role"] == "subagent")
+        self.assertEqual(row["status"], "verified")  # read-only: no PATH lookup, the lock is shown as written
+
+
 class CliTests(ConfigTestBase):
+    def test_claude_alias_can_be_chosen_without_cli_but_stays_unusable(self):
+        code, out, _ = quiet(model_setup.main, [
+            "--set", "claude.subagent=haiku:medium", "--home", str(self.home), "--scope", "global"],
+            runner=FakeRunner(), which=make_which({}))
+        self.assertEqual(code, 0)
+        self.assertIn("claude.subagent saved as unverified", out)
+        self.assertEqual(registry.load_config(home=self.home)["claude"]["subagent"]["model"], "haiku")
+
+        code, _, err = quiet(model_setup.main, [
+            "--set", "claude.subagent=claude-haiku-9", "--home", str(self.home), "--scope", "global"],
+            runner=FakeRunner(), which=make_which({}))
+        self.assertEqual(code, 2)
+        self.assertIn("not offered by claude", err)
+        self.assertEqual(registry.load_config(home=self.home)["claude"]["subagent"]["model"], "haiku")
+
+        code, out, _ = quiet(model_setup.main, ["--check", "--json", "--home", str(self.home)],
+                             runner=FakeRunner(), which=make_which({}))
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["claude"]["subagent"]["status"], "unverified")
+
+        code, out, _ = quiet(registry.main, ["list", "claude"], runner=FakeRunner(), which=make_which({}))
+        self.assertEqual(code, 1)
+        self.assertIn("claude: missing", out)
+        self.assertIn("haiku", out)
+
+    def test_wizard_can_choose_a_claude_alias_without_cli(self):
+        answers = iter(["haiku", "medium", "", "y"])  # model, effort, subagent skipped, save
+        code, out, _ = quiet(model_setup.main, ["--home", str(self.home), "--platform", "claude"],
+                             runner=FakeRunner(), which=make_which({}),
+                             input_fn=lambda prompt="": next(answers))
+        self.assertEqual(code, 1)  # saved, but unverified until the CLI is installed
+        self.assertIn("note: claude CLI not found on PATH", out)
+        config = registry.load_config(home=self.home)
+        self.assertEqual(config["claude"]["orchestrator"], {"model": "haiku", "effort": "medium", "scope": "global"})
+        self.assertNotIn("subagent", config["claude"])
+
     def test_check_exit_codes(self):
         registry.write_scope(registry.global_config_path(self.home),
                              {"codex": {"subagent": {"model": "gpt-6-luna", "effort": "max"}}})

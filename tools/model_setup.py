@@ -155,7 +155,7 @@ def _describe(index: int, item: dict) -> str:
 def _print_catalog(platform: str, catalog: dict) -> None:
     emit("")
     emit(f"== {platform}: {catalog['status']} - {catalog['detail']}")
-    if catalog["status"] in ("ok", "static"):
+    if catalog["models"]:  # claude without its CLI lists the aliases too (they stay unverified)
         for index, item in enumerate(catalog["models"], start=1):
             emit(_describe(index, item))
     else:

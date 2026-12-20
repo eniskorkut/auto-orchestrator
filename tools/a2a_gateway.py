@@ -39,7 +39,8 @@ INPUT_REQUIRED; a stream stays open until the task is terminal.
 
 Model re-checks: publication follows the model_registry lock. An agent that is stale (config changed
 or never checked in this project), unverified (CLI missing or not signed in) is re-checked by calling
-``registry.recheck(platform)`` (a no-op when the registry has no such method). ``start()`` runs these
+``registry.recheck(platform)`` (a no-op when the registry has no such method). A published claude agent
+is re-checked too, because its CLI can be removed after its lock entry was written. ``start()`` runs these
 checks before serving. Later, the root card serves the last known state and the check runs in a
 background thread, while agent cards and JSON-RPC calls wait briefly for it. A platform is checked
 at most once per ``recheck_interval`` seconds and never twice at once; checks run outside the request
@@ -164,6 +165,14 @@ def agent_availability(root, home=None) -> list[dict]:
 
 
 _RECHECK_AVAILABILITY = ("stale", "unverified")
+# A published claude lock entry can outlive its CLI, so these platforms are re-checked while published too.
+_CLI_PRESENCE_PLATFORMS = ("claude",)
+
+
+def _needs_recheck(row: dict) -> bool:
+    if availability_of(row) in _RECHECK_AVAILABILITY:
+        return True
+    return availability_of(row) == "published" and row.get("platform") in _CLI_PRESENCE_PLATFORMS
 
 
 def _write_secret(path: Path, text: str) -> None:
@@ -362,7 +371,7 @@ class Gateway:
 
     @staticmethod
     def _platforms_to_recheck(rows: dict[str, dict]) -> set[str]:
-        return {row["platform"] for row in rows.values() if availability_of(row) in _RECHECK_AVAILABILITY}
+        return {row["platform"] for row in rows.values() if _needs_recheck(row)}
 
     def _schedule_recheck(self, platforms, *, wait: float = 0.0) -> None:
         """Start a background re-check for each platform that is not throttled or already running.
@@ -412,7 +421,7 @@ class Gateway:
         """The agent's registry row; a stale or unverified platform is re-checked first."""
         rows = self._rows()
         row = rows.get(agent_id)
-        if row is not None and availability_of(row) in _RECHECK_AVAILABILITY:
+        if row is not None and _needs_recheck(row):
             self._schedule_recheck({row["platform"]}, wait=wait)
             if wait > 0:
                 rows = self._rows()

@@ -15,11 +15,13 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from tools import a2a_gateway as gw_mod
 from tools import a2a_protocol as proto
 from tools import acp_client
+from tools import model_registry as registry
 from tools import vault
 from tools.a2a_gateway import Gateway
 from tools.a2a_protocol import A2AClient, A2AError
@@ -747,6 +749,89 @@ class RecheckTests(GatewayTestCase):
         with mock.patch.object(gw_mod.model_registry, "status_rows", return_value=rows):
             self.assertEqual(gw_mod.main(["status", "--json", "--home", str(self.home)], out=out), 1)
         self.assertEqual(len(json.loads(out.getvalue())["agents"]), 4)
+
+
+class InjectedRegistry:
+    """tools.model_registry bound to one root and home, with an injected `which` and CLI runner."""
+
+    def __init__(self, root, home, which, runner):
+        self.root, self.home, self.which, self.runner = root, home, which, runner
+
+    def status_rows(self):
+        return registry.status_rows(root=self.root, home=self.home)
+
+    def resolve(self, platform, role, root=None):
+        return registry.resolve(platform, role, root=self.root, home=self.home,
+                                runner=self.runner, which=self.which)
+
+    def recheck(self, platform):
+        registry.check(root=self.root, home=self.home, runner=self.runner, which=self.which,
+                       platforms=[platform])
+
+
+class ClaudeCliGatewayTests(GatewayTestCase):
+    """claude.subagent is published only while its CLI is on PATH (`path` is the injected PATH)."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = {"claude": None}
+        registry.write_scope(registry.global_config_path(self.home),
+                             {"claude": {"subagent": {"model": "haiku", "effort": "medium"}}})
+
+    def claude_registry(self):
+        def runner(argv, timeout):
+            return SimpleNamespace(returncode=0, stdout="2.1.0 (Claude Code)\n", stderr="")
+        return InjectedRegistry(self.root, self.home, lambda name: self.path.get(name), runner)
+
+    def test_cli_missing_is_not_published_and_resolve_refuses(self):
+        self.registry = self.claude_registry()
+        gw = self.start(registry=self.registry, recheck_interval=0)
+        self.assertNotIn("claude.subagent", root_ids(gw))
+        with self.assertRaises(A2AError) as ctx:
+            self.client.send("claude.subagent", "hello")
+        self.assertEqual(ctx.exception.code, -32602)
+        with self.assertRaisesRegex(registry.ModelConfigError, "claude CLI not found on PATH"):
+            self.registry.resolve("claude", "subagent")
+
+    def test_cli_present_is_published_and_resolves(self):
+        self.path["claude"] = "/usr/local/bin/claude"
+        self.registry = self.claude_registry()
+        gw = self.start(registry=self.registry, recheck_interval=0)
+        self.assertIn("claude.subagent", root_ids(gw))
+        self.assertEqual(self.registry.resolve("claude", "subagent")["status"], "verified")
+
+    def test_cli_installed_later_is_published_on_a_later_recheck(self):
+        self.registry = self.claude_registry()
+        gw = self.start(registry=self.registry, recheck_interval=0)
+        self.assertNotIn("claude.subagent", root_ids(gw))
+        self.path["claude"] = "/usr/local/bin/claude"
+        self.assertTrue(wait_for(lambda: "claude.subagent" in root_ids(gw)),
+                        "claude.subagent was not published after the CLI was installed")
+
+    def test_cli_removed_later_is_unpublished_and_refused(self):
+        self.path["claude"] = "/usr/local/bin/claude"
+        self.registry = self.claude_registry()
+        gw = self.start(registry=self.registry, recheck_interval=0)
+        self.assertIn("claude.subagent", root_ids(gw))
+        self.path["claude"] = None
+        self.assertTrue(wait_for(lambda: "claude.subagent" not in root_ids(gw)),
+                        "claude.subagent stayed published after the CLI was removed")
+        with self.assertRaisesRegex(registry.ModelConfigError, "claude CLI not found on PATH"):
+            self.registry.resolve("claude", "subagent")
+
+    def test_old_verified_lock_without_cli_is_corrected_at_start(self):
+        lock = registry.lock_path(home=self.home)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(json.dumps({"claude": {"subagent": {
+            "model": "haiku", "effort": "medium", "status": "verified", "display": "haiku",
+            "reason": "validated against documented aliases (no CLI list)", "cli_version": None,
+            "checked_at": "2026-01-01T00:00:00+00:00",
+        }}}), encoding="utf-8")
+        self.registry = self.claude_registry()
+        gw = self.start(registry=self.registry)
+        self.assertNotIn("claude.subagent", root_ids(gw))
+        self.assertEqual(json.loads(lock.read_text(encoding="utf-8"))["claude"]["subagent"]["status"],
+                         "unverified")
 
 
 class GatewayPermissionTests(GatewayTestCase):
