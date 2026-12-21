@@ -64,6 +64,8 @@ class DocReferenceTests(WorkerCardTestCase):
     def test_backslashes_are_separators_only_on_windows(self):
         self.write_doc("docs/notes.md")
         self.assertEqual(tc._doc_ref(self.root, "docs\\notes.md", windows=True), "docs/notes.md")
+        if os.name == "nt":
+            self.skipTest("the OS itself treats a backslash as a separator, so no POSIX-named file exists")
         with self.assertRaises(tc.TaskCardError) as ctx:
             tc._doc_ref(self.root, "docs\\notes.md", windows=False)  # a POSIX file name, not found
         self.assertIn("not found", str(ctx.exception))
@@ -369,9 +371,11 @@ class VaultCommandTests(WorkerCardTestCase):
         self.assertTrue(tc.VAULT_SCRIPT.is_file())
 
     def test_paths_with_spaces_are_quoted_for_each_shell(self):
-        with mock.patch.object(tc, "VAULT_SCRIPT", Path("/opt/my tools/vault.py")):
-            self.assertEqual(tc.vault_command(self.root, windows=False), "python3 '/opt/my tools/vault.py'")
-            self.assertEqual(tc.vault_command(self.root, windows=True), 'python "/opt/my tools/vault.py"')
+        script = Path("/opt/my tools/vault.py")
+        shown = str(script)  # the host spells it with its own separators (backslashes on Windows)
+        with mock.patch.object(tc, "VAULT_SCRIPT", script):
+            self.assertEqual(tc.vault_command(self.root, windows=False), f"python3 '{shown}'")
+            self.assertEqual(tc.vault_command(self.root, windows=True), f'python "{shown}"')
 
     def test_default_interpreter_follows_the_host_os(self):
         expected = "python" if os.name == "nt" else "python3"

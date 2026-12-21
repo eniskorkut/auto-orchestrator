@@ -2,7 +2,9 @@
 
 Bu belge, projeyi bir Windows makinede sıfırdan kurmak ve gerçekten çalıştığını denemek için yapılacakları sırayla anlatır. Komutları **PowerShell**'de çalıştırın. Ayrıntılı açıklamalar: [KURULUM.md](KURULUM.md).
 
-**Şu anki durum:** Ana akış (Codex, MCP, geçit, onay, vault) macOS'ta gerçek ajanlarla denendi. Onay ekranı ve Codex sınırı Windows'ta henüz denenmedi. Bölüm 5 ve 6 bunu kontrol etmek içindir.
+**Şu anki durum:** Ana akış (Codex, MCP, geçit, onay, vault) macOS'ta gerçek ajanlarla denendi. Codex yolu Windows 11'de de denendi (Codex 0.175.0, Python 3.14): sihirbaz (boşluklu klasör dahil), model doğrulama, vault junction, MCP kaydı, geçit, Codex sınırı (Test A `True`, B ve C `False`) ve dashboard onay ekranı (izin ver, reddet, yanlış CSRF `403`) çalıştı. OpenCode, Antigravity, Cursor ve Claude CLI'leri Windows'ta gerçek bir ajanla henüz denenmedi; yalnızca sahte CLI'lı birim testleri var.
+
+Windows'a özel notlar: Python 3.11 kurulu olmak zorunda değil, 3.11 veya üstü yeter (sihirbaz kurulu sürümü yazar). Symlink yetkisi yoksa (Geliştirici Modu kapalı) vault junction kullanır ve symlink gerektiren birkaç test atlanır. npm ile kurulan `codex.cmd` gibi sarmalayıcılar doğrudan çalıştırılmaz; Node.js kurulu olmalıdır.
 
 ---
 

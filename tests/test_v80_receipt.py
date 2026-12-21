@@ -42,7 +42,10 @@ class ReceiptSecurityTests(unittest.TestCase):
             self.assertEqual(key.stat().st_mode & 0o777, 0o600)
         backup = self.root / "key.backup"
         key.rename(backup)
-        key.symlink_to(backup)
+        try:
+            key.symlink_to(backup)
+        except OSError as exc:  # Windows without Developer Mode / admin
+            self.skipTest(f"symlinks unavailable: {exc}")
         with self.assertRaises(verification_receipt.ReceiptError):
             verification_receipt.read(self.root, "vr_0123456789abcdef")
 

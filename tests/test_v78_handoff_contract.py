@@ -359,7 +359,10 @@ class SnapshotSafetyTests(HandoffContractTestBase):
         backup = self.root / "snapshot-backup.json"
         backup.write_bytes(original)
         path.unlink()
-        path.symlink_to(backup)
+        try:
+            path.symlink_to(backup)
+        except OSError as exc:  # Windows without Developer Mode / admin
+            self.skipTest(f"symlinks unavailable: {exc}")
         result = handoff.accept(self.root, handoff_id, digest, "codex")
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(result["reasons"][0]["code"], "snapshot_rejected")

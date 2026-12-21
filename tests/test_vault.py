@@ -634,7 +634,8 @@ class CliOptionPlacementTests(VaultTestCase):
         self.assertIn("path", js("memory", "--root", root, "--json"))
         central = str(self.temp_path("central-json"))
         link = js("link-central", central, "--root", root, "--home", str(self.home), "--json")
-        self.assertEqual(link["method"], "symlink")
+        # Windows without symlink rights falls back to a directory junction (documented).
+        self.assertIn(link["method"], ("symlink", "junction") if os.name == "nt" else ("symlink",))
         self.assertIn("path", js("update", "ADR-0001", "--root", root, "--json", "--status",
                                  "accepted"))
         self.assertIn("path", js("supersede", "ADR-0001", "--root", root, "--json",

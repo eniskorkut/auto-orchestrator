@@ -859,7 +859,6 @@ class Gateway:
             rec = self._tasks[task_id]
             if rec["state"] != proto.TASK_STATE_SUBMITTED:
                 return
-            self._set_state_locked(rec, proto.TASK_STATE_WORKING)
         depth_line = (f"A2A delegation depth {rec['depth']} of max {self.max_depth}; "
                       "do not delegate further than this depth")
         try:
@@ -878,6 +877,10 @@ class Gateway:
             if rec["state"] == proto.TASK_STATE_CANCELED:  # canceled while the card was being created
                 self._vault_finish(rec, vault_id, "blocked", "canceled")
                 return
+            # WORKING only once the vault card exists: a client that sees WORKING (and cancels)
+            # always finds vaultTaskId, and cancel() closes the card under the same lock. Card
+            # creation is slow enough on Windows for the old order to race.
+            self._set_state_locked(rec, proto.TASK_STATE_WORKING)
 
         box: dict[str, Any] = {}
         approver = (lambda request: self._request_approval(task_id, request)) if self.approval_timeout > 0 else None
@@ -1078,6 +1081,14 @@ class Gateway:
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     gateway: Gateway
+
+    def handle_error(self, request, client_address):
+        # A client that drops its connection (readiness probes, keep-alive close) makes Windows
+        # raise WinError 10054; that is not a gateway fault, so keep the log free of tracebacks.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class _Handler(BaseHTTPRequestHandler):

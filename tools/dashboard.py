@@ -91,6 +91,7 @@ ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 # Approval ids are gateway-issued; anything outside this set never reaches a URL.
 APPROVAL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 APPROVAL_ROUTE = re.compile(r"/api/approvals/([^/]*)")
+REJECTED_BODY_DRAIN_LIMIT = 64 * 1024  # largest body read just to deliver a rejection (see _drain_small_body)
 APPROVAL_DECISIONS = ("allow", "deny")
 APPROVAL_REASONS = ("command", "delete", "outside_project", "other")
 APPROVAL_BODY_LIMIT = 1024
@@ -4035,7 +4036,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._headers(HTTPStatus.NOT_MODIFIED, "application/json; charset=utf-8", None,
                       vary=True, etag=etag)
 
+    _body_read = False
+
+    def _drain_small_body(self):
+        """Read a small request body that a rejection never looked at.
+
+        The connection is closed after a rejected write. On Windows, closing a socket that still
+        holds unread request bytes sends a reset, and the client then loses the 403/405 reply
+        (WinError 10053/10054 instead of a status). A bounded read keeps the reply deliverable
+        without trusting the body: oversized or chunked bodies are still never read.
+        """
+        if self._body_read or self.command not in ("POST", "PUT", "PATCH", "DELETE"):
+            return
+        self._body_read = True
+        if self.headers.get("Transfer-Encoding") is not None:
+            return
+        text = (self.headers.get("Content-Length") or "").strip()
+        if not re.fullmatch(r"[0-9]{1,6}", text) or not 0 < int(text) <= REJECTED_BODY_DRAIN_LIMIT:
+            return
+        try:
+            self.rfile.read(int(text))
+        except OSError:
+            pass
+
     def _error(self, status, message):
+        self._drain_small_body()
         self._json({"error": message}, status)
 
     def _asset(self, filename, content_type, *, body=True):
@@ -4342,6 +4367,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _read_json_body(self, length: int):
         """Return ``(True, value)`` for a parsed JSON body, else send the error and return ``(False, None)``."""
+        self._body_read = True
         raw = self.rfile.read(length)
         if len(raw) != length:
             self._error(HTTPStatus.BAD_REQUEST, "Incomplete request body")

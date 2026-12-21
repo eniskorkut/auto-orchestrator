@@ -991,6 +991,10 @@ def _default_runner(argv, timeout):
         argv,
         capture_output=True,
         text=True,
+        # CLIs (Codex, OpenCode, ...) print UTF-8; without this, Windows decodes with the
+        # ANSI code page (e.g. cp1254) and the reader thread crashes on non-ASCII bytes.
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         stdin=subprocess.DEVNULL,
         env=_clean_probe_env(),

@@ -520,7 +520,9 @@ class RunnerExecutionTests(unittest.TestCase):
         # Worktree creation for the second task can take a few seconds on a
         # loaded machine. The agent window must outlive that startup jitter so
         # the assertion measures concurrency, not scheduler startup latency.
-        adapter = DelayedFakeAdapter(duration=2.0)
+        # On Windows the second `git worktree add` alone took ~1.9 s, so 2 s left
+        # only ~0.1 s of overlap; 5 s keeps a clear margin on every OS.
+        adapter = DelayedFakeAdapter(duration=5.0)
         runner = TeamworkRunner(self.root, parallel_plan("parallel-test"),
                                 adapter=adapter, max_seconds=60)
         self.addCleanup(runner.close)

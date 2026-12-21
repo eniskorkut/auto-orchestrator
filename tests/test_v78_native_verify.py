@@ -22,7 +22,9 @@ from tools import native_dispatch
 
 REQUEST = ("Add a short contributor note to the README and one small unit "
            "test. Keep the change documentation-only.")
-COMMAND = "python3 -m unittest tests.test_writer"
+# Windows has no python3 (or only the Store stub, exit 9009); the command must run on every OS.
+PY = "python" if os.name == "nt" else "python3"
+COMMAND = f"{PY} -m unittest tests.test_writer"
 
 
 class NativeVerifyTests(unittest.TestCase):
@@ -320,7 +322,7 @@ class NativeVerifyTests(unittest.TestCase):
         result = self.cli(
             "codex", "native-verify", "--run-id", "run-verify-1",
             "--task-id", "build",
-            "--verification-command", "python3 -m unittest tests.test_ok",
+            "--verification-command", f"{PY} -m unittest tests.test_ok",
             "--results-file", "results.xml", "--results-format", "junit")
         self.assertFalse(result["verified_completion"])
         self.assertEqual(result["status"], "results_missing")
@@ -331,7 +333,7 @@ class NativeVerifyTests(unittest.TestCase):
         result = self.cli(
             "codex", "native-verify", "--run-id", "run-verify-1",
             "--task-id", "build", "--verification-command",
-            "python3 -m unittest tests.test_fail")
+            f"{PY} -m unittest tests.test_fail")
         self.assertEqual(result["exit_code"], 1)
         self.assertFalse(result["verified_completion"])
         self.assertEqual(result["status"], "command_failed")
@@ -341,7 +343,7 @@ class NativeVerifyTests(unittest.TestCase):
         result = self.cli(
             "codex", "native-verify", "--run-id", "run-verify-1",
             "--task-id", "build",
-            "--verification-command", "python3 -m unittest tests.test_ok",
+            "--verification-command", f"{PY} -m unittest tests.test_ok",
             "--results-file", "results.xml")
         self.assertFalse(result["verified_completion"])
         self.assertEqual(result["status"], "results_missing")
@@ -373,7 +375,7 @@ class NativeVerifyTests(unittest.TestCase):
         result = self.cli(
             "codex", "native-verify", "--run-id", "run-verify-1",
             "--task-id", "build", "--verification-command",
-            "python3 -m unittest tests.test_writer_empty",
+            f"{PY} -m unittest tests.test_writer_empty",
             "--results-file", "results.xml", "--results-format", "junit")
         self.assertFalse(result["verified_completion"])
         self.assertEqual(result["status"], "results_missing")
@@ -458,7 +460,7 @@ class NativeVerifyTests(unittest.TestCase):
             "codex", "native-verify", "--run-id", "run-verify-1",
             "--task-id", "build",
             "--verification-command",
-            "python3 -m unittest tests.test_writer_bad",
+            f"{PY} -m unittest tests.test_writer_bad",
             "--results-file", "results.xml", "--results-format", "junit")
         self.assertEqual(code, 0)
         # The command exits 0 but the structured evidence reports a failure;

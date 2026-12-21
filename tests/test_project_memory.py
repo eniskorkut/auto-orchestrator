@@ -65,7 +65,10 @@ class ProjectMemoryTests(unittest.TestCase):
             root = Path(temp) / "project"
             state = root / ".auto-orchestrator"
             state.mkdir(parents=True)
-            (state / "memory.sqlite3").symlink_to(outside)
+            try:
+                (state / "memory.sqlite3").symlink_to(outside)
+            except OSError as exc:  # Windows without Developer Mode / admin
+                self.skipTest(f"symlinks unavailable: {exc}")
             with self.assertRaises(MemoryError):
                 ProjectMemory(root)
 

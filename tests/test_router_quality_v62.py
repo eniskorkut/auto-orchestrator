@@ -104,7 +104,10 @@ class RouterDiscoveryV62Tests(unittest.TestCase):
         real = self.home / "real" / "delta"
         self.write_skill(self.home / "real", "delta", "Deploy docker containers")
         (self.home / ".claude" / "skills").mkdir(parents=True)
-        os.symlink(real, self.home / ".claude" / "skills" / "delta")
+        try:
+            os.symlink(real, self.home / ".claude" / "skills" / "delta")
+        except OSError as exc:  # Windows without Developer Mode / admin
+            self.skipTest(f"symlinks unavailable: {exc}")
         found = {x["name"]: x for x in discover(project, home=self.home)}
         self.assertEqual(found["alpha"]["description"], "Build backend API validation services.")
         self.assertEqual(found["beta"]["description"], "Create React components")
@@ -129,7 +132,10 @@ class RouterDiscoveryV62Tests(unittest.TestCase):
         outside = self.base / "outside" / "evil"
         self.write_skill(outside.parent, "evil", "Backend API endpoints")
         (project / ".agents" / "skills").mkdir(parents=True)
-        os.symlink(outside, project / ".agents/skills/evil")
+        try:
+            os.symlink(outside, project / ".agents/skills/evil")
+        except OSError as exc:  # Windows without Developer Mode / admin
+            self.skipTest(f"symlinks unavailable: {exc}")
         self.assertNotIn("evil", [x["name"] for x in discover(project, home=self.home)])
 
 

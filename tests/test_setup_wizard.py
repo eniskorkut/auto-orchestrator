@@ -29,7 +29,7 @@ CODEX_JSON = json.dumps({"models": [
         "supported_reasoning_levels": [{"effort": e} for e in ("low", "medium", "high")],
     },
 ]})
-FAKE_WHICH_MAP = {"git": "/fake/bin/git", "codex": "/fake/bin/codex"}
+FAKE_WHICH_MAP = {"git": "/fake/bin/git", "codex": "/fake/bin/codex", "py": "/fake/bin/py"}
 
 
 def _cp(argv, code, out="", err=""):
@@ -141,6 +141,17 @@ class PlanAndEnvironmentTests(WizardTestCase):
         self.assertIn('"' + str(self.root.resolve()) + '"', text)
         self.assertIn("py -3.11 tools\\doctor.py --models", text)
         self.assertIn("OS: windows (os.name=nt", text)
+
+    def test_windows_hints_follow_running_python_version(self):
+        code, text, rec = self.run_wizard("--dry-run", "--yes", os_name="nt", sys_platform="win32",
+                                          version=(3, 14, 1))
+        self.assertEqual(code, 0, text)
+        self.assertIn("py -3.14 tools\\doctor.py --models", text)
+        self.assertNotIn("py -3.11 tools", text)
+
+    def test_windows_hints_without_py_launcher_use_python(self):
+        ctx = SimpleNamespace(family="windows", python_version=(3, 12, 0), which=lambda name: None)
+        self.assertEqual(wiz.python_parts(ctx), ["python"])
 
     def test_show_cmd_quotes_per_os(self):
         posix = wiz.show_cmd(["python3", "/a b/x.py", "--root", "/a b"], "posix")

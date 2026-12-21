@@ -65,7 +65,10 @@ class ProjectIdentityTests(unittest.TestCase):
             outside = Path(temp) / "outside"
             root.mkdir()
             outside.mkdir()
-            (root / ".auto-orchestrator").symlink_to(outside, target_is_directory=True)
+            try:
+                (root / ".auto-orchestrator").symlink_to(outside, target_is_directory=True)
+            except OSError as exc:  # Windows without Developer Mode / admin
+                self.skipTest(f"symlinks unavailable: {exc}")
             with self.assertRaises(ProjectIdentityError):
                 ensure_project_identity(root)
             self.assertEqual(list(outside.iterdir()), [])

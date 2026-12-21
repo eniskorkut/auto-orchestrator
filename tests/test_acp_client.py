@@ -1718,7 +1718,22 @@ class ApprovalRunTaskTests(IsolatedRunCase):
         self.assertEqual(busy, [], "a pool thread stayed blocked on a pending approver")
 
 
-class CodexPermissionArgvTests(IsolatedRunCase):
+class FakeLauncherCase(IsolatedRunCase):
+    """These tests hand run_task a fake cli_runner, so the CLI binary must not be looked up.
+
+    On a machine whose real ``codex`` is an npm ``.cmd`` wrapper (typical on Windows) the lookup
+    resolves to ``cmd.exe /c ...`` and run_task refuses the run on purpose; that refusal is its own
+    behaviour and is not what these tests are about.
+    """
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("tools.agent_runner.resolve_argv", side_effect=lambda argv: list(argv))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class CodexPermissionArgvTests(FakeLauncherCase):
     """The codex sandbox flags reach resolve_plan, --dry-run and the real CLI run alike."""
 
     def test_resolve_plan_and_dry_run_share_argv(self):
@@ -1755,7 +1770,7 @@ class CodexPermissionArgvTests(IsolatedRunCase):
             self.assertEqual(has_warning, warned, (platform, mode))
 
 
-class CodexScratchTests(IsolatedRunCase):
+class CodexScratchTests(FakeLauncherCase):
     """codex + edit: a private temp dir for the run, removed on every path."""
 
     def run_codex(self, mode, runner, **kwargs):

@@ -168,8 +168,18 @@ def show_cmd(argv, os_name: str) -> str:
 
 
 def python_parts(ctx: Context) -> list[str]:
-    """How a user types the interpreter in a terminal on this OS."""
-    return ["py", "-3.11"] if ctx.family == "windows" else ["python3"]
+    """How a user types the interpreter in a terminal on this OS.
+
+    On Windows the launcher is pinned to the version running this wizard (already checked to be
+    3.11+): a hard-coded ``py -3.11`` fails on machines that only have, say, Python 3.14. Without
+    the ``py`` launcher, ``python`` is what setup.ps1 itself fell back to.
+    """
+    if ctx.family != "windows":
+        return ["python3"]
+    if not ctx.which("py"):
+        return ["python"]
+    major, minor = ctx.python_version[:2]
+    return ["py", f"-{major}.{minor}"]
 
 
 def rel_tool(ctx: Context, name: str) -> str:
