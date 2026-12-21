@@ -336,6 +336,20 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(seen, [["cmd.exe", "/c", "C:\\Users\\u\\cursor-agent\\agent.CMD", "--help"]])
         self.assertIn("acp", text)
 
+    def test_set_model_falls_back_to_bare_name_without_effort_suffix(self):
+        client = ACPClient.__new__(ACPClient)
+        client._config_options = {"s": [{"id": "model", "category": "model", "options": [
+            {"value": "grok-4.7[context=256k,reasoning_effort=high]"}, {"value": "gemini-helium"}]}]}
+        client.applied_models = {}
+        client._pending_lock = threading.Lock()
+        sent = []
+        client.set_config = lambda sid, cid, value: sent.append((cid, value)) or {}
+        for name in ("grok-4.7-medium", "grok-4.7-high-fast", "grok-4.7"):
+            self.assertTrue(client.set_model("s", name))
+        self.assertEqual(sent, [("model", "grok-4.7[context=256k,reasoning_effort=high]")] * 3)
+        with self.assertRaises(ACPError):
+            client.set_model("s", "nope-medium")
+
     def test_cursor_requires_acp_in_help(self):
         found = lambda name: "/bin/agent"  # noqa: E731
         no_sub = lambda binary, sub: "Usage: agent [options] [command]"  # noqa: E731  unknown subcommand = top help

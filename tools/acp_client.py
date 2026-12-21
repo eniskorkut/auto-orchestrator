@@ -506,6 +506,7 @@ class ACPClient:
         self._exit_reason: str | None = None
         self._stdin_closed = False
         self._closed = False
+        self.forced_stop = False  # True once close() had to terminate/kill the agent itself
         popen_kwargs: dict[str, Any] = {}
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -588,6 +589,7 @@ class ACPClient:
                 pass
 
     def _signal_group(self, *, kill: bool) -> None:
+        self.forced_stop = True
         if os.name != "nt":
             sig = getattr(signal, "SIGKILL", signal.SIGTERM) if kill else signal.SIGTERM
             try:
@@ -688,7 +690,19 @@ class ACPClient:
         candidates = [model]
         if "#" in model:
             candidates.append(model.split("#", 1)[0])
+        # Cursor's CLI names carry the effort (grok-4.7-medium, grok-4.7-high-fast) while its ACP
+        # lists the bare model (grok-4.7) with effort/fast as separate options.
+        bare = re.sub(r"(-(low|medium|high|xhigh|max))?(-fast)?$", "", model.split("#", 1)[0])
+        if bare and bare not in candidates:
+            candidates.append(bare)
         chosen = next((c for c in candidates if c in allowed), None)
+        if chosen is None:
+            # Cursor lists values as `grok-4.7[context=256k,reasoning_effort=high]`; match the name
+            # before the bracket and apply the value exactly as the agent listed it.
+            for c in candidates:
+                chosen = next((a for a in allowed if a.split("[", 1)[0] == c), None)
+                if chosen is not None:
+                    break
         if chosen is None:
             raise ACPError(
                 f"model {model!r} is not offered by the agent (tried {', '.join(repr(c) for c in candidates)}); "

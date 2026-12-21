@@ -648,7 +648,9 @@ def _run_acp(argv, result, prompt, work_dir, *, on_update, timeout, env=None,
         result["error"] = str(exc)
     finally:
         result["exit_code"] = client.returncode
-        if result["error"] is None and result["exit_code"] not in (None, 0):
+        # A non-zero code after our own terminate/kill on close is not an agent failure.
+        if (result["error"] is None and result["exit_code"] not in (None, 0)
+                and not getattr(client, "forced_stop", False)):
             result["error"] = f"ACP agent exited with code {result['exit_code']}"
         denials = _permission_denials(client.permission_log)
         if result["stop_reason"] == CANCELLED and not _is_set(cancel_event) and denials and not result["text"].strip():
