@@ -117,9 +117,12 @@ def resolve_argv(argv, *, os_name: str | None = None, which: Callable | None = N
 
 
 def _default_help_probe(binary: str) -> str:
+    # `--help` carries no prompt, so a Windows .cmd launcher (Cursor's agent.cmd, npm shims) may
+    # go through cmd.exe here; CreateProcess cannot start a .cmd directly and the probe would
+    # wrongly report "no acp command".
     try:
         done = subprocess.run(
-            [binary, "--help"],
+            resolve_argv([binary, "--help"]),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -133,11 +136,30 @@ def _default_help_probe(binary: str) -> str:
     return (done.stdout or "") + (done.stderr or "")
 
 
+def _default_subcommand_help_probe(binary: str, subcommand: str) -> str:
+    """``<binary> <subcommand> --help``: some CLIs keep ``acp`` out of their top-level help."""
+    try:
+        done = subprocess.run(
+            resolve_argv([binary, subcommand, "--help"]),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (done.stdout or "") + (done.stderr or "")
+
+
 def acp_command(
     platform: str,
     *,
     which: Callable | None = None,
     help_probe: Callable[[str], str] | None = None,
+    subcommand_probe: Callable[[str, str], str] | None = None,
 ) -> list[str] | None:
     """Return the ACP launch argv for ``platform`` or ``None`` if unavailable."""
     template = AGENT_COMMANDS.get(platform)
@@ -148,9 +170,15 @@ def acp_command(
         return None
     token = ACP_HELP_TOKEN.get(platform)
     if token:
+        pattern = rf"\b{re.escape(token)}\b"
         text = (help_probe or _default_help_probe)(resolved) or ""
-        if not re.search(rf"\b{re.escape(token)}\b", text, re.IGNORECASE):
-            return None
+        if not re.search(pattern, text, re.IGNORECASE):
+            # Cursor's `agent acp` works but is not listed by `agent --help`; the subcommand's own
+            # help names the protocol. An unknown subcommand prints the top-level help instead,
+            # which has no such text, so a CLI without ACP is still refused.
+            sub = (subcommand_probe or _default_subcommand_help_probe)(resolved, token) or ""
+            if not re.search(r"Agent Client Protocol|\bACP\b", sub):
+                return None
     return list(template)
 
 
@@ -547,7 +575,12 @@ class ACPClient:
         self._workers.shutdown(wait=False, cancel_futures=True)
         for thread in (self._reader, self._stderr_reader):
             thread.join(timeout=1.0)
-        for stream in (self._proc.stdout, self._proc.stderr):
+        # Closing a stream while its reader thread is blocked in readline() deadlocks on Windows.
+        # A reader that outlived the process (a grandchild still holds the pipe) is a daemon thread
+        # and ends with the interpreter, so leave its stream alone.
+        for stream, thread in ((self._proc.stdout, self._reader), (self._proc.stderr, self._stderr_reader)):
+            if thread.is_alive():
+                continue
             try:
                 if stream is not None and not stream.closed:
                     stream.close()
@@ -561,6 +594,15 @@ class ACPClient:
                 os.killpg(self._proc.pid, sig)
                 return
             except (OSError, ProcessLookupError):
+                pass
+        if os.name == "nt":
+            # A .cmd launcher runs as cmd.exe -> powershell/node. Ending only cmd.exe leaves the
+            # grandchildren holding our stdout pipe, so the reader never sees EOF. A console tree
+            # has no graceful signal on Windows anyway; taskkill /T ends the whole tree.
+            try:
+                subprocess.run(["taskkill", "/PID", str(self._proc.pid), "/T", "/F"],
+                               capture_output=True, stdin=subprocess.DEVNULL, timeout=15, check=False)
+            except (OSError, subprocess.SubprocessError):
                 pass
         try:
             self._proc.kill() if kill else self._proc.terminate()

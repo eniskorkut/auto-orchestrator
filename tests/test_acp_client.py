@@ -320,9 +320,33 @@ class LaunchTests(unittest.TestCase):
     def test_unknown_platform_is_none(self):
         self.assertIsNone(acp_command("unknown-platform", which=lambda name: "/bin/x"))
 
+    def test_help_probe_runs_a_windows_cmd_launcher_through_cmd_exe(self):
+        from tools import acp_client
+
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "Commands:\n  acp  start ACP server", "")
+
+        with mock.patch.object(acp_client.os, "name", "nt"), \
+                mock.patch.object(acp_client.shutil, "which", lambda name: name), \
+                mock.patch.object(acp_client.subprocess, "run", fake_run):
+            text = acp_client._default_help_probe("C:\\Users\\u\\cursor-agent\\agent.CMD")
+        self.assertEqual(seen, [["cmd.exe", "/c", "C:\\Users\\u\\cursor-agent\\agent.CMD", "--help"]])
+        self.assertIn("acp", text)
+
     def test_cursor_requires_acp_in_help(self):
         found = lambda name: "/bin/agent"  # noqa: E731
-        self.assertIsNone(acp_command("cursor", which=found, help_probe=lambda b: "Usage: agent [options]"))
+        no_sub = lambda binary, sub: "Usage: agent [options] [command]"  # noqa: E731  unknown subcommand = top help
+        self.assertIsNone(acp_command("cursor", which=found, help_probe=lambda b: "Usage: agent [options]",
+                                      subcommand_probe=no_sub))
+        # `agent acp` exists but the top-level help does not list it (Cursor 2026.12)
+        self.assertEqual(
+            acp_command("cursor", which=found, help_probe=lambda b: "Usage: agent [options]",
+                        subcommand_probe=lambda binary, sub: "Start the Cursor Agent as an ACP (Agent Client Protocol) server"),
+            ["agent", "acp"],
+        )
         self.assertEqual(
             acp_command("cursor", which=found, help_probe=lambda b: "Commands:\n  acp  start ACP server"),
             ["agent", "acp"],
@@ -449,7 +473,22 @@ class IsolatedRunCase(TempDirCase):
         self.addCleanup(patcher.stop)
 
 
-class RunTaskTests(IsolatedRunCase):
+class FakeLauncherCase(IsolatedRunCase):
+    """These tests hand run_task a fake cli_runner, so the CLI binary must not be looked up.
+
+    On a machine whose real ``codex`` is an npm ``.cmd`` wrapper (typical on Windows) the lookup
+    resolves to ``cmd.exe /c ...`` and run_task refuses the run on purpose; that refusal is its own
+    behaviour and is not what these tests are about.
+    """
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("tools.agent_runner.resolve_argv", side_effect=lambda argv: list(argv))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class RunTaskTests(FakeLauncherCase):
     def test_registry_refusal_propagates(self):
         class RegistryRefused(RuntimeError):
             pass
@@ -1361,7 +1400,7 @@ class PermissionModeAgentTests(TempDirCase):
         self.assertFalse(os.path.exists(target))
 
 
-class PermissionRunTaskTests(IsolatedRunCase):
+class PermissionRunTaskTests(FakeLauncherCase):
     """run_task / main: permission_denials, warnings, errors and exit codes."""
 
     def setUp(self):
@@ -1716,21 +1755,6 @@ class ApprovalRunTaskTests(IsolatedRunCase):
                 break
             time.sleep(0.05)
         self.assertEqual(busy, [], "a pool thread stayed blocked on a pending approver")
-
-
-class FakeLauncherCase(IsolatedRunCase):
-    """These tests hand run_task a fake cli_runner, so the CLI binary must not be looked up.
-
-    On a machine whose real ``codex`` is an npm ``.cmd`` wrapper (typical on Windows) the lookup
-    resolves to ``cmd.exe /c ...`` and run_task refuses the run on purpose; that refusal is its own
-    behaviour and is not what these tests are about.
-    """
-
-    def setUp(self):
-        super().setUp()
-        patcher = mock.patch("tools.agent_runner.resolve_argv", side_effect=lambda argv: list(argv))
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
 
 class CodexPermissionArgvTests(FakeLauncherCase):
