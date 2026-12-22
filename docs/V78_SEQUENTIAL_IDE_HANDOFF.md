@@ -242,7 +242,7 @@ answers into the same memory; it never shadows or renames a native command.
 
 | IDE | Native surface | Native execution | Native child liveness | Stop ACK |
 |---|---|---|---|---|
-| Codex | skill `.codex/skills/teamwork`, agents in `.codex/agents` | parent session, native subagents | hook contract | unsupported |
+| Codex | skill `.agents/skills/teamwork`, agents in `.codex/agents` | parent session, native subagents | hook contract | unsupported |
 | OpenCode V2 | `/teamwork`, `/grill-me`, skill, V2 plugin | native or managed (explicit) | foreground tool-call spans only | unsupported |
 | Cursor | shared skills + `.cursor/agents`, project hooks | parent session only; no CLI agent | start-ID hook only | unsupported |
 | Antigravity | vendor `/teamwork-preview`, `/grill-me`; `ao-grill-me` bridge | vendor supervisor | unsupported | unsupported |

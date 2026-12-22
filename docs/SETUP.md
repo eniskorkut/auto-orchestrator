@@ -21,6 +21,12 @@ Architecture, goals and what is not yet proven: see KURULUM.md, section 1.
 
 The wizard never downloads or installs anything. It prints the official install command for your OS and you run it.
 
+Prefer that your AI agent does the setup? Paste this to the agent in your IDE chat. Replace the folder with the place where you cloned or unzipped this repository:
+
+> Read <auto-orchestrator folder>/docs/AI_INSTALL.md and install Auto-Orchestrator into this project.
+
+The agent asks you one question at a time and runs the steps in [AI_INSTALL.md](AI_INSTALL.md).
+
 ## Install with the wizard
 
 Windows (double-click or from cmd):
@@ -49,7 +55,7 @@ The wizard runs five steps, each one explained and confirmed before it changes a
 4. MCP bridge: dry run first; registration only with `--apply` after your yes.
 5. Gateway: shows the start command; starts it detached only when you say so.
 
-Useful flags: `--dry-run` (plan only, writes nothing), `--yes` (accept defaults, no prompts), `--root DIR` (project), `--home DIR` (home for global files and state), `--platforms codex,cursor|all`, `--no-vault`, `--vault-central DIR`, `--register-mcp`, `--start-gateway`, `--restart`, `--verbose`.
+Useful flags: `--dry-run` (plan only, writes nothing), `--yes` (accept defaults, no prompts), `--root DIR` (project), `--home DIR` (home for global files and state), `--platforms codex,opencode,antigravity,cursor,claude|all`, `--no-vault`, `--vault-central DIR`, `--register-mcp`, `--start-gateway`, `--restart`, `--verbose`.
 
 Progress is saved in `<home>/.auto-orchestrator/setup-state.json`. Run the wizard again to resume; finished steps are skipped.
 
@@ -65,7 +71,13 @@ python3 tools/mcp_bridge.py register --platform codex --root /path/to/project --
 
 On Windows use `py -3.11 tools\...` in place of `python3 tools/...`.
 
-`doctor.py --root <project>` checks the project install when `<project>/.auto-orchestrator/install-manifest.json` exists: every file in the manifest must be present under the project. Without a manifest it checks the global home install, and prints a line saying so.
+`install.py --platform` accepts `codex`, `opencode`, `antigravity`, `cursor`, `claude` or `all`. Pass one value per call.
+
+`doctor.py --root <project>` checks the project install when `<project>/.auto-orchestrator/install-manifest.json` exists: every file in the manifest must be present under the project. Without a manifest it checks the global home install, and prints a line saying so. Claude Code is installed per project only. Check it with `doctor.py --root <project>`. `doctor.py --platform claude --root <project>` also works, and fails when the project has no Claude Code install.
+
+Claude Code installs four observation hooks in `<project>/.claude/settings.local.json` (SessionStart, SubagentStart, SubagentStop, SessionEnd) for the dashboard Office view. They store opaque ids, times and the platform only. Your other settings are kept, and uninstall removes only these hooks.
+
+The MCP bridge (`mcp_bridge.py`) also exposes `code_grep` and `code_graph`, besides the delegation and vault tools. See [CODE_NAVIGATION.md](CODE_NAVIGATION.md).
 
 ## Changing models later
 

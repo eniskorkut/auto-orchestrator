@@ -15,10 +15,12 @@ from pathlib import Path
 import re
 
 try:
+    from tools import claude_hooks
     from tools import model_registry
     from tools import model_setup
     from tools import vault as vault_module
 except ImportError:  # run as ``python tools/install.py``: tools/ is sys.path[0]
+    import claude_hooks  # type: ignore
     import model_registry  # type: ignore
     import model_setup  # type: ignore
     import vault as vault_module  # type: ignore
@@ -55,9 +57,12 @@ _CODEX_MANAGED_RE = re.compile(
     r'(?:default_subagent_reasoning_effort = "[^"\n]*"\n)?)?')
 # Project .gitignore lines. models.toml is committable; lock and vault index
 # stay ignored by the blanket `.auto-orchestrator/*` rule.
+# .claude/settings.local.json holds a machine-specific Python path, so it is
+# never committed (Claude Code's own local-settings convention).
 IGNORE_LINES = ('.auto-orchestrator/*',
                 '!.auto-orchestrator/project.json',
-                '!.auto-orchestrator/models.toml')
+                '!.auto-orchestrator/models.toml',
+                '.claude/settings.local.json')
 MANIFEST_RELATIVE = Path('.auto-orchestrator/install-manifest.json')
 MANIFEST_VERSION = 1
 V761_MODULES = ('requirements_contract.py', 'assumption_guard.py',
@@ -71,7 +76,11 @@ V80_MODULES = ('native_dispatch.py', 'verification_receipt.py',
 V82_MODULES = ('model_registry.py', 'model_setup.py', 'vault.py',
                'acp_client.py', 'agent_runner.py', 'task_card.py')
 CODE_NAV_MODULES = ('code_graph.py', 'graph_types.py', 'graph_python.py',
-                    'graph_treesitter.py')
+                    'graph_treesitter.py', 'graph_hook.py')
+# Shared skills (.agents/skills/<name>/SKILL.md). teamwork ships to every IDE;
+# the Claude Code copies are byte-identical and go under .claude/skills/.
+TEAMWORK_SKILL = ROOT/'.agents/skills/teamwork/SKILL.md'
+CLAUDE_SHARED_SKILLS = ('teamwork', 'grill-me', 'models')
 ALL_PLATFORMS = ('codex', 'opencode', 'antigravity', 'cursor', 'claude')
 # Installer-generated runtime and integration files may be upgraded in place
 # only while the manifest still proves the file is ours. Everything else keeps
@@ -287,7 +296,7 @@ def _load_manifest(target: Path) -> dict:
     if not path.is_file():
         return {'version': MANIFEST_VERSION, 'files': {}, 'created': [],
                 'guidance': [], 'guidance_created': [], 'gitignore': {},
-                'platforms': []}
+                'platforms': [], 'claude_hooks': {}}
     try:
         value = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as exc:
@@ -300,6 +309,8 @@ def _load_manifest(target: Path) -> dict:
     guidance_created = value.get('guidance_created', [])
     gitignore = value.get('gitignore', {})
     platforms = value.get('platforms', [])
+    # Older manifests have no claude_hooks key; a missing key means nothing recorded.
+    claude_record = value.get('claude_hooks', {})
     if (not isinstance(files, dict)
             or not all(isinstance(key, str) and isinstance(item, str)
                        for key, item in files.items())
@@ -312,12 +323,13 @@ def _load_manifest(target: Path) -> dict:
             or not isinstance(gitignore, dict)
             or (gitignore and not isinstance(gitignore.get('path'), str))
             or not isinstance(platforms, list)
-            or not all(isinstance(item, str) for item in platforms)):
+            or not all(isinstance(item, str) for item in platforms)
+            or not isinstance(claude_record, dict)):
         raise Conflict('Install manifest structure is invalid')
     return {'version': MANIFEST_VERSION, 'files': files,
             'created': created, 'guidance': guidance,
             'guidance_created': guidance_created, 'gitignore': gitignore,
-            'platforms': platforms}
+            'platforms': platforms, 'claude_hooks': claude_record}
 
 
 def _write_manifest(target: Path, value: dict, dry_run: bool) -> None:
@@ -365,6 +377,8 @@ def _runtime_sources() -> list[Path]:
     # Code navigation (ADR-0005): the graph/grep CLI and its extractors ship to
     # every platform. references/code-navigation.md ships with the skill.
     sources.extend(ROOT/'tools'/name for name in CODE_NAV_MODULES)
+    # Claude Code hook merge helpers (pure functions used by this installer).
+    sources.append(ROOT/'tools/claude_hooks.py')
     return sources
 
 
@@ -419,6 +433,30 @@ def _project_models_update(target: Path, sets, *, runner=None, which=None):
     return path, data
 
 
+def _claude_hooks_plan(target: Path) -> tuple[bool, str | None, str]:
+    """Read-only: return (existed, old_text, new_text) for the Claude settings file.
+
+    Raises Conflict before anything is written when the file cannot be merged.
+    """
+    dest = target / claude_hooks.SETTINGS_RELATIVE
+    guard_dest(target, dest)
+    if dest.exists() and not dest.is_file():
+        raise Conflict(f'Not a normal file: {dest}')
+    existed = dest.is_file()
+    old = None
+    if existed:
+        try:
+            old = dest.read_text(encoding='utf-8')
+        except (UnicodeDecodeError, OSError) as exc:
+            raise Conflict(f'Claude settings are not readable UTF-8: {dest}; nothing changed.') from exc
+    try:
+        new = claude_hooks.merged(old, sys.executable,
+                                  str(target/'tools'/'hook_bridge.py'), str(target))
+    except claude_hooks.ClaudeHooksError as exc:
+        raise Conflict(f'Claude settings {dest}: {exc}; nothing changed.') from exc
+    return existed, old, new
+
+
 def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_generated: bool, opencode_version: str = 'v2', *,
             home: Path | None = None, vault: bool = False,
             vault_central: Path | None = None, models_set=(), runner=None, which=None) -> list[tuple[str,str]]:
@@ -449,7 +487,8 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
     sources.extend(sorted(
         p for p in web_research.rglob('*')
         if p.is_file() and not p.is_symlink() and not p.parent.is_symlink()))
-    if selected & {'codex', 'opencode', 'cursor'}:
+    sources.append(TEAMWORK_SKILL)
+    if selected & {'codex', 'opencode', 'cursor', 'claude'}:
         sources.append(ROOT/'.agents/skills/grill-me/SKILL.md')
     if 'antigravity' in selected:
         sources.append(ROOT/'.agents/skills/ao-grill-me/SKILL.md')
@@ -486,6 +525,10 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
                           *sorted((skill_root/'references').glob('*.md'))]
         outputs.extend((claude_skill/source.relative_to(skill_root),
                         rendered(source, target)) for source in claude_sources)
+        for name in CLAUDE_SHARED_SKILLS:
+            shared = ROOT/'.agents/skills'/name/'SKILL.md'
+            outputs.append((target/'.claude/skills'/name/'SKILL.md',
+                            rendered(shared, target)))
     web_research_root = ROOT/'.agents/skills/web-research'
     executable_modes = {
         destination(source): source.stat().st_mode & 0o777
@@ -558,6 +601,7 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
         if s.count(START)!=s.count(END) or s.count(START)>1:
             raise Conflict(f'Invalid markers in {claude_md}; nothing changed.')
 
+    hooks_plan = _claude_hooks_plan(target) if 'claude' in selected else None
     if pending_models and not dry_run:
         model_registry.write_scope(pending_models[0], pending_models[1])
     results=[]
@@ -616,6 +660,25 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
     if 'claude' in selected:
         results.append(('CLAUDE.md', patch_guidance(claude_md, dry_run, CLAUDE_POINTER)))
     results.append(('.gitignore', patch_ignore(ignore_path, dry_run)))
+    claude_record = dict(manifest.get('claude_hooks') or {})
+    if hooks_plan is not None:
+        settings_existed, settings_old, settings_new = hooks_plan
+        settings_path = target / claude_hooks.SETTINGS_RELATIVE
+        if settings_old is not None and (
+                settings_old.replace('\r\n', '\n') == settings_new.replace('\r\n', '\n')):
+            state = 'unchanged'
+        elif dry_run:
+            state = 'would-update' if settings_existed else 'would-create'
+        else:
+            state = 'updated' if settings_existed else 'created'
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
+            settings_path.write_text(settings_new, encoding='utf-8')
+        results.append((claude_hooks.SETTINGS_RELATIVE, state))
+        # Not in the manifest "files" list: the user may edit this file freely.
+        claude_record = {
+            'path': claude_hooks.SETTINGS_RELATIVE,
+            'created': bool((not settings_existed) or claude_record.get('created')),
+        }
 
     new_files = dict(old_files)
     for relative in obsolete:
@@ -656,10 +719,34 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
         'platforms': sorted(set(manifest.get('platforms', [])) | selected),
         'updated_at': time.time(),
     }
+    if claude_record:
+        manifest_value['claude_hooks'] = claude_record
     _write_manifest(target, manifest_value, dry_run)
     if vault:
         results.extend(vault_plan(target, dry_run, vault_central, home))
     return results
+
+
+def _uninstall_claude_hooks(path: Path, created: bool, dry_run: bool) -> tuple[str, str]:
+    """Remove only our Claude handlers; never fail on a settings file the user broke."""
+    relative = claude_hooks.SETTINGS_RELATIVE
+    text = path.read_text(encoding='utf-8')
+    if not text.strip():
+        return relative, 'unchanged'
+    try:
+        remaining = claude_hooks.removed(text)
+    except (claude_hooks.ClaudeHooksError, ValueError):
+        return relative, 'problem: not valid settings JSON; our hooks left in place'
+    if remaining is None and created:
+        if not dry_run:
+            path.unlink()
+        return relative, 'would-remove' if dry_run else 'removed'
+    wanted = remaining if remaining is not None else '{}\n'
+    if wanted.replace('\r\n', '\n') == text.replace('\r\n', '\n'):
+        return relative, 'unchanged'
+    if not dry_run:
+        path.write_text(wanted, encoding='utf-8')
+    return relative, 'would-update' if dry_run else 'updated'
 
 
 def uninstall(target: Path, dry_run: bool = False) -> list[tuple[str, str]]:
@@ -686,6 +773,10 @@ def uninstall(target: Path, dry_run: bool = False) -> list[tuple[str, str]]:
     gitignore_preflight = manifest.get('gitignore') or {}
     if isinstance(gitignore_preflight.get('path'), str):
         guard_dest(target, target / gitignore_preflight['path'])
+    claude_record = manifest.get('claude_hooks') or {}
+    settings_path = target / claude_hooks.SETTINGS_RELATIVE
+    if claude_record:
+        guard_dest(target, settings_path)
     results: list[tuple[str, str]] = []
     for relative in sorted(set(manifest['created'])):
         dest = target / relative
@@ -714,6 +805,11 @@ def uninstall(target: Path, dry_run: bool = False) -> list[tuple[str, str]]:
             state = 'removed'
         results.append((relative, 'would-update'
                         if dry_run and state == 'updated' else state))
+    if claude_record and settings_path.is_file():
+        results.append(_uninstall_claude_hooks(
+            settings_path, bool(claude_record.get('created')), dry_run))
+    elif claude_record:
+        results.append((claude_hooks.SETTINGS_RELATIVE, 'missing'))
     gitignore = manifest.get('gitignore') or {}
     if ((gitignore.get('created') or gitignore.get('added'))
             and isinstance(gitignore.get('path'), str)):
@@ -733,7 +829,10 @@ def uninstall(target: Path, dry_run: bool = False) -> list[tuple[str, str]]:
                     dest.unlink()
                 results.append((gitignore['path'],
                                 'would-remove' if dry_run else 'removed'))
-    preserved = any(state == 'preserved' for _, state in results)
+    # A settings file we could not safely edit keeps the manifest, so a retry can
+    # still remove our handlers once the user has repaired the file.
+    preserved = any(state == 'preserved' or state.startswith('problem')
+                    for _, state in results)
     if not dry_run and not preserved:
         manifest_path.unlink()
     results.append((MANIFEST_RELATIVE.as_posix(),

@@ -38,9 +38,10 @@ python tools/code_graph.py --root DIR <command>
 | `impact NAME_OR_PATH [--depth N]` | Callers at every level, including indirect ones. |
 | `advise "QUESTION"` | Suggests which tool fits a question. |
 | `consent --status \| --set project\|all\|never` | Read or store the consent answer. |
-| `update` | Build or refresh the graph incrementally. |
+| `update [--if-consented]` | Build or refresh the graph incrementally. `--if-consented` does nothing unless consent is `project` or `all`. |
 | `status` | Show graph state. |
 | `symbols PATH` | List the symbols defined in one file. |
+| `install-hook` / `uninstall-hook` / `hook-status` | Add, remove or check the managed block in the `post-commit` and `post-merge` hooks. `install-hook` needs consent first. |
 
 `--json` on the query commands gives machine-readable output for scripts and other tools.
 
@@ -74,10 +75,12 @@ is faster or cheaper than grep until it is measured on this project.
 ## How it is exposed
 
 - **CLI:** `python tools/code_graph.py` as above.
-- **MCP tools:** `code_grep` and `code_graph` are being wired into the MCP bridge.
-  They are not yet available.
-- **Platforms:** the guidance is being wired into the installer for all five
-  platforms: Codex, OpenCode, Antigravity, Cursor and Claude Code.
+- **MCP tools:** `code_grep` and `code_graph` exist in `tools/mcp_bridge.py`.
+  `code_grep` needs no graph. `code_graph` supports `find`, `callers`, `callees`,
+  `impact` and `advise`. After consent it refreshes the graph before each query.
+  The MCP tool enforces consent; the CLI does not refresh by itself.
+- **Platforms:** the installer ships this guidance for all five platforms: Codex,
+  OpenCode, Antigravity, Cursor and Claude Code.
 - **Tests:** platform checks are simulated contract and install tests in the
   repository style. No live IDE run is claimed.
 
@@ -85,7 +88,10 @@ is faster or cheaper than grep until it is measured on this project.
 
 - Name-based resolution: same-named symbols in different modules can be
   confused. Edges are marked `exact` or `inferred`; ambiguous names stay
-  unresolved. Confirm with `find`.
+  unresolved. Confirm with `find`. Names resolve only inside one language
+  family (Python; JS and TS together).
+- Files that the installer put in a user project are not in the graph. `grep`
+  still searches them.
 - No type inference: calls through variables of unknown type, callbacks and
   dynamic dispatch may be missing.
 - Python is parsed with the stdlib `ast` module.

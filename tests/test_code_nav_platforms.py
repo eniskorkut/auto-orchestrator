@@ -19,7 +19,7 @@ from tools.install import (CLAUDE_POINTER, Conflict, END, START, install,
 
 ROOT = Path(__file__).resolve().parents[1]
 CODE_NAV_MODULES = ('code_graph.py', 'graph_types.py', 'graph_python.py',
-                    'graph_treesitter.py')
+                    'graph_treesitter.py', 'graph_hook.py')
 PLATFORMS = ('codex', 'opencode', 'antigravity', 'cursor', 'claude')
 GUIDE = 'references/code-navigation.md'
 

@@ -22,6 +22,11 @@
 
 The wizard checks Python 3.11+, git and your IDE CLIs, installs into a project, and asks before every change. `--dry-run` only prints the plan. Full guide: [docs/KURULUM.md](docs/KURULUM.md) (Turkish) and [docs/SETUP.md](docs/SETUP.md) (English). Windows step-by-step test: [docs/WINDOWS.md](docs/WINDOWS.md) (Turkish).
 
+Prefer that your AI agent does the setup? Paste this to the agent in your IDE chat. Replace the
+folder with the place where you cloned or unzipped this repository:
+`Read <auto-orchestrator folder>/docs/AI_INSTALL.md and install Auto-Orchestrator into this project.`
+The agent asks one question at a time. Steps and commands: [docs/AI_INSTALL.md](docs/AI_INSTALL.md).
+
 ## What it is
 
 Auto-Orchestrator is a local coordination layer for IDE-native coding agents. It
@@ -91,7 +96,9 @@ read-only work may use `none: <reason>`. The Worker's last line is `E2E: passed`
 `E2E: failed - <reason>` or `E2E: not run - <reason>`. A failed result goes back
 to the same Worker task with the concrete failure; after two retries the user
 decides. Independent Workers run in parallel only when they do not touch the
-same files.
+same files. `task_card.py finish --status done` refuses a subagent task unless
+the reply's last `E2E:` line says `passed` (or the scenario is `none: <reason>`).
+It checks that line only; it does not run the test.
 
 Before any Worker starts, the Lead writes a short plan and asks you about the
 gray areas, one question at a time. Each question has a recommended option, but
@@ -140,6 +147,14 @@ previous process.
 | **Codex** | Skill, agents, CLI | Native plan and records | Skill + CLI | Live-verified (V7.8/V7.9) | Child lifecycle `not-tested`; hooks are conditional |
 | **Cursor** | Agents, skill, agent CLI | Protocol ready | Skill | Simulated | `blocked-auth` on this machine; project hooks only |
 | **Antigravity** | Native `/teamwork-preview`, `/grill-me` | Bridge only | Native command | Simulated | `contract-only`; no CLI adapter |
+| **Claude Code** | `CLAUDE.md`, `.claude/skills` (`/teamwork`, `/grill-me`), MCP (`claude mcp add`), observation hooks in `.claude/settings.local.json` | Install files and MCP registration | Skill | Install and contract tests | One live session on Windows (2026-12-22): subagent start and stop and session end reached the Office view |
+
+Every IDE gets the `teamwork` and `grill-me` skills with the same content. Call
+them as `/teamwork` and `/grill-me` in Claude Code and Cursor, and as `$teamwork`
+and `$grill-me` in Codex. OpenCode has command files; its `/teamwork` keeps the
+managed default. Antigravity uses its native `/grill-me` and the `teamwork`
+skill by name. The Cursor and Codex calls come from their documentation and were
+not run live.
 
 No IDE is launched by another IDE. The machine-readable limits are in the
 [capability matrix](docs/CAPABILITY_MATRIX.md); do not treat a contract-only
@@ -208,7 +223,7 @@ python3.11 tools/doctor.py --platform opencode
 `doctor` verifies installed files and basic structure. It does not prove that
 the plugin loaded, that a model delegated work or that a test ran.
 
-### Codex, Cursor and Antigravity
+### Codex, Cursor, Antigravity and Claude Code
 
 ```bash
 # Codex
@@ -219,7 +234,14 @@ python3.11 tools/install.py --target /path/to/project --platform cursor
 
 # Antigravity
 python3.11 tools/install.py --target /path/to/project --platform antigravity
+
+# Claude Code
+python3.11 tools/install.py --target /path/to/project --platform claude
 ```
+
+The Claude Code install also adds four observation hooks to
+`.claude/settings.local.json` for the dashboard Office view. Your other settings
+stay. Uninstall removes only these hooks.
 
 Add `--dry-run` first. `--platform all` installs every adapter and defaults to
 OpenCode V2; use `--opencode-version v1` only for OpenCode Classic. The V1 and

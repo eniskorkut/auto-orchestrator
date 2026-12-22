@@ -75,8 +75,8 @@ def append_event(root: Path, run_id: str, event: str, *, platform: str | None = 
         raise EventError('Invalid timestamp')
     payload = {'event':event,'time':now}
     if event == 'start':
-        if platform not in ('codex','opencode','antigravity','cursor'):
-            raise EventError('Platform must be codex, opencode, antigravity, or cursor')
+        if platform not in ('codex','opencode','antigravity','cursor','claude'):
+            raise EventError('Platform must be codex, opencode, antigravity, cursor, or claude')
         payload['platform'] = platform
     elif event in ('agent-start','agent-stop'):
         if not agent_id:
@@ -346,7 +346,7 @@ def main(argv=None) -> int:
         p=commands.add_parser(cmd)
         p.add_argument('--run-id')
         if cmd in ('verified','report','diagnose'): p.add_argument('--latest',action='store_true',help='Use most recent locally recorded run')
-        if cmd=='start':p.add_argument('--platform',required=True,choices=['codex','opencode','antigravity'])
+        if cmd=='start':p.add_argument('--platform',required=True,choices=['codex','opencode','antigravity','claude'])
         if cmd in ('agent-start','agent-stop'):p.add_argument('--agent-id',required=True)
         if cmd=='finish':
             p.add_argument('--status',choices=['success','failed','cancelled'],required=True)

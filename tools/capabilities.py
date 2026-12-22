@@ -184,7 +184,7 @@ TEAMWORK_ENTRY = {
             "file is shipped for Codex."
         ),
         "entry_points": [
-            ".codex/skills/teamwork/SKILL.md",
+            ".agents/skills/teamwork/SKILL.md",
             ".codex/agents/*.toml",
             "universal_teamwork.py",
         ],
@@ -1387,7 +1387,7 @@ def detect_environment(*, root=None, home=None, which=None, run_version=True,
         "cli_available": codex_cli,
         "authenticated": codex_auth,
         "skill_discovered": _project_file(
-            root_path, ".codex/skills/teamwork/SKILL.md"
+            root_path, ".agents/skills/teamwork/SKILL.md"
         ),
         "command_discovered": _project_file(
             root_path, ".codex/commands/teamwork.md"

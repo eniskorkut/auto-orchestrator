@@ -65,6 +65,13 @@
       : fallback;
   }
 
+  const PLATFORM_LABELS = { claude: 'Claude Code' };
+
+  function platformLabel(value) {
+    const text = String(value || 'unknown');
+    return PLATFORM_LABELS[text] || text.toUpperCase();
+  }
+
   function shortId(value, length = 10) {
     if (!value) return '—';
     const text = String(value);
@@ -323,7 +330,7 @@
           h('span', { class: 'desk-name', text: t('office.ghostName') }),
           h('span', { class: 'ghost-chip', text: t('office.unlinked') }),
         ),
-        h('span', { class: 'desk-role', text: `${String(session.platform || 'unknown').toUpperCase()} · ${t('office.ghostRun', { id: shortId(session.run_id, 12) })}` }),
+        h('span', { class: 'desk-role', text: `${platformLabel(session.platform)} · ${t('office.ghostRun', { id: shortId(session.run_id, 12) })}` }),
         h('span', { class: 'desk-meta' },
           statusBadge(session.status, lang),
           h('span', { class: 'desk-evidence', text: session.open ? t('inspector.sessionOpen') : t('inspector.sessionClosed') }),
@@ -346,7 +353,7 @@
     return h('span', { class: 'desk-info' },
       h('span', { class: 'desk-name-row' },
         h('span', { class: 'desk-name', text: name }),
-        h('span', { class: 'desk-platform', lang: 'en', text: String(agent.platform || 'unknown').toUpperCase() }),
+        h('span', { class: 'desk-platform', lang: 'en', text: platformLabel(agent.platform) }),
       ),
       h('span', { class: 'desk-role', text: role }),
       h('span', { class: 'desk-meta' },
@@ -385,7 +392,7 @@
   function entryLabel(entry, options) {
     const t = translator(options.lang);
     if (entry.kind === 'session') {
-      return `${t('office.ghostName')} · ${String(entry.session?.platform || 'unknown').toUpperCase()}`;
+      return `${t('office.ghostName')} · ${platformLabel(entry.session?.platform)}`;
     }
     return entry.agent?.name || shortId(entry.agent?.agent_definition_id, 14);
   }
@@ -393,7 +400,7 @@
   function deskAriaLabel(entry, options) {
     const t = translator(options.lang);
     const isGhost = entry.kind === 'session';
-    const platform = String((isGhost ? entry.session?.platform : entry.agent?.platform) || 'unknown').toUpperCase();
+    const platform = platformLabel(isGhost ? entry.session?.platform : entry.agent?.platform);
     const status = isGhost ? entry.session?.status : entry.agent?.status;
     const meta = ts() ? ts().statusMeta(status, options.lang) : { label: String(status || 'unknown') };
     const base = isGhost

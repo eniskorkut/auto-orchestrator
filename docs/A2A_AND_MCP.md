@@ -140,7 +140,15 @@ discovers the gateway from that file and returns a `start:` hint when it is miss
 ## MCP tools (server name `auto-orchestrator`)
 
 `list_agents`, `delegate`, `task_status`, `cancel_task`, `vault_search`,
-`vault_note`, `inbox_add`, `models_status`. Outputs are compact: long results are
+`vault_note`, `inbox_add`, `models_status`, `code_grep`, `code_graph`.
+
+`code_grep` searches project text (literal by default) and reports the enclosing symbol. It needs no
+graph. `code_graph` takes `action` = `find`, `callers`, `callees`, `impact` or `advise`. It needs the
+human's graph consent. While consent is `unset` it builds nothing and returns the question; with `never`
+it builds nothing. After consent it refreshes the graph before each query. See
+[CODE_NAVIGATION.md](CODE_NAVIGATION.md).
+
+Outputs are compact: long results are
 truncated to 4000 characters with a `truncated` flag. Tool failures are returned as
 results with `isError: true`, not as JSON-RPC errors.
 

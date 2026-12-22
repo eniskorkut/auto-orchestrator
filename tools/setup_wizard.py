@@ -46,7 +46,7 @@ MIN_PYTHON = (3, 11)
 PY_DOWNLOAD = "https://www.python.org/downloads/"
 GIT_DOWNLOAD = "https://git-scm.com/downloads"
 TOOLS = Path(__file__).resolve().parent
-INSTALL_PLATFORMS = ("codex", "opencode", "antigravity", "cursor")
+INSTALL_PLATFORMS = ("codex", "opencode", "antigravity", "cursor", "claude")
 STATE_NAME = "setup-state.json"
 YES_ANSWERS = ("y", "yes", "e", "evet")
 NO_ANSWERS = ("n", "no", "h", "hayir", "hayır")
@@ -381,7 +381,8 @@ def step_install(ctx: Context, detected: dict, args) -> dict:
 
     installed = [p for p in INSTALL_PLATFORMS if detected.get(p) not in (None, "missing")]
     default_text = ",".join(installed) if installed else "all"
-    raw = args.platforms or ask_text(ctx, "IDE platforms to install (comma list, or all)", default_text)
+    raw = args.platforms or ask_text(ctx, "IDE platforms to install (comma list of "
+                                     + ",".join(INSTALL_PLATFORMS) + ", or all)", default_text)
     try:
         platforms = parse_platforms(raw)
     except ValueError as exc:
@@ -580,7 +581,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", help="target project directory (default: current directory)")
     parser.add_argument("--home", help="home for global models, the state file and gateway files "
                                        "(default: your home directory)")
-    parser.add_argument("--platforms", help="comma list of codex,opencode,antigravity,cursor, or all "
+    parser.add_argument("--platforms", help="comma list of codex,opencode,antigravity,cursor,claude, or all "
                                             "(default: the CLIs found on this machine)")
     parser.add_argument("--no-vault", action="store_true", help="do not create .vault/")
     parser.add_argument("--vault-central", metavar="DIR", help="also link the vault into DIR (implies a vault)")

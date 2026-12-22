@@ -156,7 +156,7 @@ class CapabilityMatrixTests(unittest.TestCase):
     def test_teamwork_entry_files_are_real_and_do_not_shadow_native_surfaces(self):
         root = Path(__file__).resolve().parents[1]
         expected = {
-            "codex": [".codex/skills/teamwork/SKILL.md"],
+            "codex": [".agents/skills/teamwork/SKILL.md"],
             "opencode": [".opencode/commands/teamwork.md",
                          ".opencode/commands/grill-me.md",
                          ".opencode/skills/teamwork/SKILL.md"],
@@ -366,7 +366,7 @@ class RuntimeDetectionTests(unittest.TestCase):
 
     def _create_project_surfaces(self):
         for relative in (
-            ".codex/skills/teamwork/SKILL.md",
+            ".agents/skills/teamwork/SKILL.md",
             ".codex/agents/auto_planner.toml",
             ".codex/hooks.json",
             ".codex/commands/not-teamwork.md",

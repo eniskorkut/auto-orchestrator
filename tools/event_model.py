@@ -23,7 +23,7 @@ PROJECT_ID = re.compile(r"^p_[0-9a-f]{16}$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 NATIVE_HASH = re.compile(r"^[0-9a-f]{64}$")
 
-PLATFORMS = ("opencode", "codex", "antigravity", "cursor", "unknown")
+PLATFORMS = ("opencode", "codex", "antigravity", "cursor", "claude", "unknown")
 EVENT_TYPES = ("start", "route", "agent-start", "agent-stop", "check",
                "mutation", "verified", "finish", "diagnostic")
 TERMINAL_STATUSES = ("success", "failed", "cancelled")

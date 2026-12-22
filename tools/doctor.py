@@ -3,7 +3,9 @@
 
 With --root, if <root>/.auto-orchestrator/install-manifest.json exists (a project install),
 that project install is checked instead of the home install: every file in the manifest
-must exist under <root>. --platform always selects the home install.
+must exist under <root>. --platform selects a platform of the home install, except
+--platform claude: Claude Code is installed per project only, so it is checked with
+--root <project> (a manifest that lists claude); without that it prints a message and exits 2.
 
 --models also validates .auto-orchestrator/models.toml through model_registry
 (refreshing models.lock.json, as `model_registry check` does). --strict makes
@@ -26,6 +28,10 @@ CHECKS={
 'opencode':['.config/opencode/skills/auto-orchestrator/SKILL.md','.config/opencode/AGENTS.md','.config/opencode/plugins/auto_orchestrator.js'],
 'antigravity':['.gemini/config/skills/auto-orchestrator/SKILL.md','.gemini/config/rules/auto-orchestrator.md'],
 'cursor':['.cursor/skills/auto-orchestrator/SKILL.md','.cursor/agents/auto_explorer.md']}
+# Claude Code has no home (global) install: its files live under each project (see project_check).
+PROJECT_ONLY_PLATFORMS=('claude',)
+CLAUDE_HOME_MESSAGE=('Claude Code is installed per project, not in the home install, so there is nothing to check in the home. '
+    'Check a project with: python tools/doctor.py --root <project> --platform claude')
 def check(home,platform):
     selected=CHECKS if platform=='all' else {platform:CHECKS[platform]}
     return {p:{item:(home/item).is_file() for item in paths} for p,paths in selected.items()}
@@ -84,7 +90,7 @@ def project_check(root:Path,manifest:dict)->dict:
 def main(argv=None):
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--home',type=Path,default=Path.home())
-    ap.add_argument('--platform',choices=['all',*CHECKS],default=None,help='check this platform in the home install (default: all); an explicit --platform always uses the home install')
+    ap.add_argument('--platform',choices=['all',*CHECKS,*PROJECT_ONLY_PLATFORMS],default=None,help='check this platform in the home install (default: all); an explicit --platform uses the home install, except claude, which is checked with --root <project>')
     ap.add_argument('--models',action='store_true',help='also validate configured models and print their table')
     ap.add_argument('--root',type=Path,default=None,help='project root: models.toml for --models (default: cwd); if it holds an install manifest, the project install is checked')
     ap.add_argument('--strict',action='store_true',help='with --models: exit non-zero unless every configured model is verified')
@@ -92,7 +98,18 @@ def main(argv=None):
     a=ap.parse_args(argv)
     root=a.root if a.root is not None else Path.cwd()
     manifest=None
-    if a.root is not None and a.platform is None:
+    if a.platform=='claude':
+        # Claude Code is never in the home install: it needs a project manifest that lists claude.
+        try:
+            manifest=project_manifest(a.root.resolve()) if a.root is not None else None
+        except ProjectManifestError as exc:
+            print(f'PROJECT INSTALL MANIFEST INVALID: {exc}',file=sys.stderr)
+            return 2
+        if manifest is None or 'claude' not in manifest['platforms']:
+            where=f' (no Claude Code project install under {a.root})' if a.root is not None else ''
+            print(CLAUDE_HOME_MESSAGE+where,file=sys.stderr)
+            return 2
+    elif a.root is not None and a.platform is None:
         try:
             manifest=project_manifest(a.root.resolve())
         except ProjectManifestError as exc:

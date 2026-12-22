@@ -87,7 +87,7 @@ COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 
 THEMES = ("ai", "security", "web", "custom")
-PLATFORMS = ("opencode", "codex", "antigravity", "cursor", "unknown")
+PLATFORMS = ("opencode", "codex", "antigravity", "cursor", "claude", "unknown")
 DEFAULT_COLOR = "#7dd3fc"
 
 PROJECT_FIELDS = {"project_id", "name", "description", "root", "theme",

@@ -145,13 +145,9 @@ def ao_grill_skill_files()->dict[str,bytes]:
     root=ROOT/'.agents/skills/ao-grill-me'
     return {p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
 
-def codex_skill_files()->dict[str,bytes]:
-    root=ROOT/'.codex/skills/teamwork'
-    return {p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
-
-def opencode_skill_files()->dict[str,bytes]:
-    root=ROOT/'.opencode/skills/teamwork'
-    return {p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
+def teamwork_skill_files()->dict[str,bytes]:
+    """The shared, platform-neutral teamwork skill (same bytes for every IDE, ADR-0008)."""
+    return {'SKILL.md':(ROOT/'.agents/skills/teamwork/SKILL.md').read_bytes()}
 
 
 def dashboard_files()->dict[str,bytes]:
@@ -185,7 +181,7 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
         web_research_at(codex/'skills/web-research')
         for path,content in grill_skill_files().items():
             files[codex/'skills/grill-me'/path]=content
-        for path,content in codex_skill_files().items():
+        for path,content in teamwork_skill_files().items():
             files[codex/'skills/teamwork'/path]=content
         for path,content in models_skill_files().items():
             files[codex/'skills/models'/path]=content
@@ -235,7 +231,7 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
         if commands.is_dir():
             for source in commands.glob('*.md'):
                 files[oc/'commands'/source.name]=source.read_bytes()
-        for path,content in opencode_skill_files().items():
+        for path,content in teamwork_skill_files().items():
             files[oc/'skills/teamwork'/path]=content
         for path,content in models_skill_files().items():
             files[oc/'skills/models'/path]=content
@@ -292,6 +288,8 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
         web_research_at(cursor/'skills/web-research')
         for path,content in grill_skill_files().items():
             files[cursor/'skills/grill-me'/path]=content
+        for path,content in teamwork_skill_files().items():
+            files[cursor/'skills/teamwork'/path]=content
         for source in (ROOT/'.cursor/agents').glob('*.md'):
             files[cursor/'agents'/source.name]=source.read_bytes()
         for name in ('supervisor.py','router.py','router_eval.py','worktree.py','quality_gate.py','review_gate.py','perf.py','hook_bridge.py'):

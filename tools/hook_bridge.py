@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Codex and Antigravity lifecycle bridge; read stdin, never persist prompts.
+"""Codex, Antigravity, Cursor and Claude Code lifecycle bridge; read stdin, never persist prompts.
 
 Only Codex SubagentStart/SubagentStop expose authoritative subagent runtimes.
 Antigravity's invoke_subagent Pre/PostToolUse measure tool dispatch only, so they
@@ -154,10 +154,70 @@ def handle_cursor(payload: dict, root: Path, event: str) -> dict:
         record(root,run,'finish',status=status)
     return {}
 
+CLAUDE_GENERATIONS = 10000
+
+
+def _claude_run(root: Path, session: str, create: bool) -> str | None:
+    """Return the first unfinished run of a Claude session, creating it when asked.
+
+    A session that ended gets a new generation when it is resumed; the
+    generations are opaque and never store the raw session id.
+    """
+    for generation in range(CLAUDE_GENERATIONS):
+        run = opaque('claude', session, generation)
+        path = path_for(root, run)
+        if not path.exists():
+            if not create:
+                return None
+            record(root, run, 'start', platform='claude')
+            return run
+        if not already_finished(root, run):
+            return run
+    return None
+
+
+def handle_claude(payload: dict, root: Path) -> dict:
+    """Claude Code hooks: observation only, nothing is printed to stdout.
+
+    Stop is not used because it can fire while background subagents still run.
+    Prompts, messages, transcript paths, agent types and raw ids are never stored.
+    """
+    event = payload.get('hook_event_name')
+    session = payload.get('session_id')
+    if not isinstance(session, str) or not session:
+        return {}
+    if event == 'SessionStart':
+        _claude_run(root, session, create=True)
+    elif event == 'SubagentStart':
+        agent = payload.get('agent_id')
+        if not isinstance(agent, str) or not agent:
+            return {}
+        run = _claude_run(root, session, create=True)
+        record(root, run, 'agent-start', agent_id=opaque(agent))
+    elif event == 'SubagentStop':
+        agent = payload.get('agent_id')
+        if not isinstance(agent, str) or not agent:
+            return {}
+        # Never create a run from a stop: only agents started in this run count.
+        run = _claude_run(root, session, create=False)
+        if run is None:
+            return {}
+        native = opaque(agent)
+        if any(x.get('event') == 'agent-start' and x.get('agent_id') == native
+               for x in load_events(path_for(root, run))):
+            record(root, run, 'agent-stop', agent_id=native)
+    elif event == 'SessionEnd':
+        run = _claude_run(root, session, create=False)
+        if run is not None:
+            # Every SessionEnd reason (clear, logout, resume, other, ...) ends the run.
+            record(root, run, 'finish', status='success')
+    return {}
+
+
 def root_for_payload(payload: dict, platform: str) -> Path:
     # Native hooks may run from the IDE process directory rather than a
     # workspace directory. Prefer the caller-reported active workspace.
-    if platform == 'codex':
+    if platform in ('codex', 'claude'):
         cwd=payload.get('cwd')
         if isinstance(cwd,str) and cwd and Path(cwd).is_dir():
             return Path(cwd).resolve()
@@ -173,7 +233,7 @@ def root_for_payload(payload: dict, platform: str) -> Path:
 
 def main(argv=None) -> int:
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('platform',choices=['codex','antigravity','cursor'])
+    parser.add_argument('platform',choices=['codex','antigravity','cursor','claude'])
     parser.add_argument('event',nargs='?',default='')
     parser.add_argument('--root',type=Path,default=None)
     args=parser.parse_args(argv)
@@ -188,12 +248,16 @@ def main(argv=None) -> int:
         root=args.root if args.root is not None else root_for_payload(payload,args.platform)
         if root is None:
             return 0
+        if args.platform=='claude':
+            # Claude prints SessionStart stdout into the model context; stay silent.
+            handle_claude(payload,root)
+            return 0
         result=(handle_codex(payload,root) if args.platform=='codex' else
                 handle_cursor(payload,root,args.event) if args.platform=='cursor' else
                 handle_antigravity(payload,root,args.event))
         if result:
             print(json.dumps(result,separators=(',',':')))
-    except (EventError,OSError,TypeError,ValueError,KeyError) as exc:
+    except Exception as exc:  # Hooks must exit 0 for every input; the name is the only detail logged.
         # Hooks should never block user work. No stdin/prompt content in logs.
         print(f'auto-orchestrator hook warning: {type(exc).__name__}',file=sys.stderr)
     return 0

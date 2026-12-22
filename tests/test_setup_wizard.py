@@ -79,7 +79,7 @@ class WizardTestCase(unittest.TestCase):
         self._tmp.cleanup()
 
     def run_wizard(self, *args, os_name="posix", sys_platform="darwin", version=(3, 11, 9),
-                   recorder=None, mcp_calls=None, popen_calls=None, input_fn=None):
+                   recorder=None, mcp_calls=None, popen_calls=None, input_fn=None, which=None):
         out = io.StringIO()
         recorder = recorder or Recorder()
         mcp_calls = mcp_calls if mcp_calls is not None else []
@@ -94,7 +94,7 @@ class WizardTestCase(unittest.TestCase):
             return SimpleNamespace(pid=4242)
 
         code = wiz.main(["--root", str(self.root), "--home", str(self.home), *args],
-                        out=out, which=fake_which, model_runner=fake_model_runner,
+                        out=out, which=which or fake_which, model_runner=fake_model_runner,
                         cmd_runner=recorder, mcp_runner=mcp_runner, popen=popen,
                         sleep=lambda seconds: None, os_name=os_name, sys_platform=sys_platform,
                         python_version=version, input_fn=input_fn)
@@ -173,8 +173,12 @@ class PlanAndEnvironmentTests(WizardTestCase):
     def test_parse_platforms(self):
         self.assertEqual(wiz.parse_platforms("all"), list(wiz.INSTALL_PLATFORMS))
         self.assertEqual(wiz.parse_platforms(" codex, cursor ,codex"), ["codex", "cursor"])
-        with self.assertRaises(ValueError):
-            wiz.parse_platforms("claude")  # install.py has no claude target
+        self.assertEqual(wiz.parse_platforms("claude"), ["claude"])
+        self.assertEqual(wiz.parse_platforms("codex,claude"), ["codex", "claude"])
+        self.assertEqual(len(wiz.parse_platforms("all")), 5)
+        with self.assertRaises(ValueError) as caught:
+            wiz.parse_platforms("codex,bogus")
+        self.assertIn("claude", str(caught.exception))
         with self.assertRaises(ValueError):
             wiz.parse_platforms("")
 
@@ -279,6 +283,83 @@ class McpAndGatewayTests(WizardTestCase):
         self.assertEqual(popen_calls, [])
         self.assertIn("dry-run: not started.", text)
         self.assertIn("tools/a2a_gateway.py serve", text)
+
+
+class ClaudePlatformTests(WizardTestCase):
+    """Claude Code is the fifth installer platform (ADR-0004)."""
+
+    def test_install_platforms_lists_five_with_claude(self):
+        self.assertEqual(wiz.INSTALL_PLATFORMS, ("codex", "opencode", "antigravity", "cursor", "claude"))
+
+    def test_platforms_claude_installs_only_claude(self):
+        code, text, rec = self.run_wizard("--dry-run", "--yes", "--platforms", "claude")
+        self.assertEqual(code, 0, text)
+        installs = rec.installs()
+        self.assertEqual(len(installs), 1)
+        self.assertEqual(installs[0][installs[0].index("--platform") + 1], "claude")
+        self.assertIn("claude", text)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_codex_and_claude_run_one_install_each_not_all(self):
+        code, text, rec = self.run_wizard("--dry-run", "--yes", "--platforms", "codex,claude")
+        self.assertEqual(code, 0, text)
+        platforms = [c[c.index("--platform") + 1] for c in rec.installs()]
+        self.assertEqual(platforms, ["codex", "claude"])
+        self.assertNotIn("all", platforms)
+
+    def test_all_five_runs_install_py_once_with_all(self):
+        code, text, rec = self.run_wizard("--dry-run", "--yes", "--platforms", "all")
+        self.assertEqual(code, 0, text)
+        installs = rec.installs()
+        self.assertEqual(len(installs), 1)
+        self.assertEqual(installs[0][installs[0].index("--platform") + 1], "all")
+
+    def test_all_four_old_platforms_still_run_one_by_one(self):
+        code, text, rec = self.run_wizard("--dry-run", "--yes", "--platforms", "codex,opencode,antigravity,cursor")
+        self.assertEqual(code, 0, text)
+        platforms = [c[c.index("--platform") + 1] for c in rec.installs()]
+        self.assertEqual(platforms, ["codex", "opencode", "antigravity", "cursor"])
+
+    def test_claude_is_default_when_its_cli_is_found(self):
+        def which_with_claude(name):
+            return "/fake/bin/claude" if name == "claude" else fake_which(name)
+
+        code, text, rec = self.run_wizard("--dry-run", "--yes", which=which_with_claude)
+        self.assertEqual(code, 0, text)
+        self.assertIn("IDE platforms to install (comma list of codex,opencode,antigravity,cursor,claude, or all): codex,claude", text)
+        platforms = [c[c.index("--platform") + 1] for c in rec.installs()]
+        self.assertEqual(platforms, ["codex", "claude"])
+
+    def test_claude_not_default_when_cli_missing(self):
+        code, text, rec = self.run_wizard("--dry-run", "--yes")
+        self.assertIn("IDE platforms to install (comma list of codex,opencode,antigravity,cursor,claude, or all): codex", text)
+
+    def test_interactive_question_lists_claude(self):
+        prompts = []
+
+        def input_fn(prompt):
+            prompts.append(prompt)
+            raise EOFError  # stop after the platform question
+
+        code, text, rec = self.run_wizard(input_fn=input_fn)
+        self.assertEqual(code, 2)
+        self.assertTrue(any("cursor,claude" in p for p in prompts), prompts)
+
+    def test_models_and_mcp_run_once_for_claude(self):
+        mcp_calls = []
+        code, text, rec = self.run_wizard("--yes", "--platforms", "claude", "--register-mcp", mcp_calls=mcp_calls)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(text.count("auto-orchestrator MCP register"), 1)
+        models_lines = [line for line in text.splitlines() if "model_setup.py" in line and "--platform" in line]
+        self.assertEqual(len(models_lines), 1, models_lines)
+        self.assertIn("claude", models_lines[0])
+        self.assertEqual(len(rec.installs()), 1)
+
+    def test_state_records_claude_platform(self):
+        code, text, rec = self.run_wizard("--yes", "--platforms", "claude")
+        self.assertEqual(code, 0, text)
+        saved = json.loads(self.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(saved["steps"]["install"]["platforms"], ["claude"])
 
 
 class LauncherTests(unittest.TestCase):

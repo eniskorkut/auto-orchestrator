@@ -26,6 +26,7 @@ import re
 import shlex
 import sys
 from pathlib import Path
+from typing import Any
 
 try:
     from tools import model_registry, vault
@@ -42,6 +43,15 @@ SEARCH_LIMIT = 5
 ORCHESTRATOR = "orchestrator"
 PLACEHOLDER_ID = "T-0000"  # same width as a real id; used to size-check before writing
 ELLIPSIS = "…"
+SUBAGENT_ROLE = "subagent"  # only these tasks need an E2E pass before they can be done
+E2E_PASSING = ("passed", "not_required")  # the card is done only with one of these
+E2E_DETAIL_LIMIT = 200
+_E2E_MARKUP = re.compile(r"[*_`]")  # bold, italics and code marks around the E2E line
+_E2E_LEADING = re.compile(r"^[\s>#-]+")  # quote, heading and bullet marks before it
+_E2E_LINE = re.compile(r"E2E\s*:\s*(?P<state>passed|failed|not\s+run)\b(?P<rest>.*)", re.IGNORECASE)
+_E2E_TEXT = re.compile(r"(?:E2E\s*:\s*)?(?P<state>passed|failed|not\s+run)\b(?P<rest>.*)", re.IGNORECASE)
+_DETAIL_SEPARATORS = "-\u2013\u2014:."  # hyphen, en dash, em dash, colon, full stop
+_E2E_NOTE = re.compile(r"\*\*E2E:\*\*")  # the E2E line kept in the note's Notes section
 
 # Degradation schedule, applied in order until the card fits:
 # (summary limit, decisions shown or None for all, files shown or None, goal limit)
@@ -97,6 +107,12 @@ def _cut(text: str, limit: int) -> str:
     if limit <= 0:
         return ELLIPSIS
     return text[: limit - 1].rstrip() + ELLIPSIS
+
+
+def one_line(text, limit: int) -> str:
+    """Text with its whitespace collapsed, cut to ``limit`` characters with ``...``."""
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= limit else flat[:limit - 3] + "..."
 
 
 def _require_text(value, field: str) -> str:
@@ -259,6 +275,87 @@ def _e2e_text(value) -> str | None:
     return _flat(value) or None
 
 
+# ---------------------------------------------------------------------------
+# E2E verdicts. The gateway and finish_task both use these (one implementation).
+# ---------------------------------------------------------------------------
+
+def parse_e2e_line(text: Any) -> tuple[str, str] | None:
+    """The last ``E2E: passed | failed | not run`` line of a reply as (status, detail), else None.
+
+    Tolerates case, surrounding spaces, bold/italic/code marks, quote or bullet marks and
+    hyphen, en dash or em dash before the detail.
+    """
+    for raw in reversed(str(text or "").splitlines()):
+        clean = _E2E_LEADING.sub("", _E2E_MARKUP.sub("", raw).strip())
+        match = _E2E_LINE.match(clean)
+        if match is None:
+            continue
+        status = "_".join(match.group("state").lower().split())
+        detail = match.group("rest").strip().lstrip(_DETAIL_SEPARATORS).strip()
+        if not detail and status != "passed":
+            detail = "no reason given"
+        return status, one_line(detail, E2E_DETAIL_LIMIT)
+    return None
+
+
+def parse_e2e_text(text: Any) -> dict:
+    """An E2E status given as text: ``passed``, ``failed - <reason>`` or ``not run - <reason>``.
+
+    The ``E2E:`` prefix is optional. A failed or not run status needs its reason.
+    Raises ``TaskCardError`` for any other text.
+    """
+    flat = _flat(text)
+    match = _E2E_TEXT.fullmatch(flat) if flat else None
+    if match is None:
+        raise TaskCardError("e2e must be passed, failed - <reason> or not run - <reason> "
+                            f"(the E2E: prefix is optional), got: {str(text)!r}")
+    status = "_".join(match.group("state").lower().split())
+    detail = match.group("rest").strip().lstrip(_DETAIL_SEPARATORS).strip()
+    if status != "passed" and not detail:
+        label = status.replace("_", " ")
+        raise TaskCardError(f"e2e {label} needs a reason: {label} - <reason>")
+    return {"status": status, "detail": one_line(detail, E2E_DETAIL_LIMIT)}
+
+
+def _resolve_verdict(status: str, detail: str, scenario: str | None) -> dict:
+    """A not run result of a ``none: <reason>`` scenario is not_required; anything else stands."""
+    reason = e2e_reason(scenario)
+    if reason is not None and status == "not_run":
+        return {"status": "not_required", "detail": one_line(reason, E2E_DETAIL_LIMIT)}
+    return {"status": status, "detail": detail}
+
+
+def e2e_verdict(text: Any, scenario: str | None) -> dict:
+    """E2E status of one subagent run: ``{"status", "detail"}``.
+
+    ``scenario`` is the task's ``e2e`` input. A ``none: <reason>`` scenario is ``not_required``
+    unless the worker reports a pass or a failure.
+    """
+    reason = e2e_reason(scenario)
+    found = parse_e2e_line(text)
+    if found is None:
+        if reason is not None:
+            return {"status": "not_required", "detail": one_line(reason, E2E_DETAIL_LIMIT)}
+        return {"status": "not_reported", "detail": "the reply has no E2E line"}
+    return _resolve_verdict(found[0], found[1], scenario)
+
+
+def e2e_problem(verdict: dict) -> str:
+    """A verdict that does not pass, as one line that starts with the status: ``E2E not run: ...``."""
+    return f"E2E {verdict['status'].replace('_', ' ')}: {verdict['detail']}"
+
+
+def _e2e_label(verdict: dict) -> str:
+    """The status as written in the note: ``passed``, ``not required - <reason>``, ``failed - ...``."""
+    status, detail = verdict["status"], verdict["detail"]
+    if status == "passed":
+        return "passed"
+    if status == "not_reported":
+        return "not reported"
+    label = status.replace("_", " ")
+    return f"{label} - {detail}" if detail else label
+
+
 def _task_body(goal: str, constraints: list[str], acceptance: list[str],
                files: list[str], *, docs: list[str] = (), tests: list[str] = (),
                e2e: str | None = None) -> str:
@@ -291,6 +388,16 @@ def _replace_notes(body: str, addition: str) -> str:
         existing = ""
     notes = "\n\n".join(part for part in (existing, addition) if part)
     return f"{head}\n\n## Notes\n\n{notes}" if head else f"## Notes\n\n{notes}"
+
+
+def _drop_e2e_notes(body: str) -> str:
+    """Remove earlier ``**E2E:**`` lines from the Notes section, so a new finish replaces them."""
+    lines = body.splitlines()
+    idx = next((i for i, line in enumerate(lines) if line.strip() == "## Notes"), None)
+    if idx is None:
+        return body
+    kept = [line for line in lines[idx + 1:] if not _E2E_NOTE.match(line.strip())]
+    return "\n".join(lines[:idx + 1] + kept)
 
 
 def _decision_summary(body: str) -> str:
@@ -583,18 +690,60 @@ def start_task(root, task_id, *, session_id=None) -> None:
                      platform=meta.get("platform"), session_id=session_id)
 
 
-def finish_task(root, task_id, *, status="done", summary=None) -> None:
+def _not_done(task_id: str, verdict: dict | None) -> TaskCardError:
+    problem = "E2E not reported: no E2E result was given" if verdict is None else e2e_problem(verdict)
+    return TaskCardError(
+        f"{task_id} is not done: {problem}. Give the Worker's final reply with --report-file "
+        "(its last line must be E2E: passed), or close the task with --status blocked")
+
+
+def finish_task(root, task_id, *, status="done", summary=None, e2e=None, report=None) -> None:
+    """Close a task. ``done`` needs a passed E2E result (or none required) for subagent tasks.
+
+    ``report`` is the Worker's final reply (its E2E line is read); ``e2e`` is the E2E status as
+    text (``passed``, ``failed - <reason>`` or ``not run - <reason>``). Give at most one. A
+    refused ``done`` changes nothing. ``blocked`` is always allowed and records the result.
+    """
     if status not in ("done", "blocked"):
         raise TaskCardError("status must be done or blocked")
+    if e2e is not None and report is not None:
+        raise TaskCardError("give the E2E status (e2e) or the Worker's reply (report), not both")
     note = _task_note(root, task_id)
     meta = note["meta"]
-    fields = {"status": status}
+    scenario = "\n".join(_sections(note["body"]).get("E2E", [])).strip() or None
+    reason = e2e_reason(scenario)
+    subagent = meta.get("role") == SUBAGENT_ROLE
+    verdict = None
+    if e2e is not None:
+        parsed = parse_e2e_text(e2e)
+        verdict = _resolve_verdict(parsed["status"], parsed["detail"], scenario)
+    elif report is not None:
+        verdict = e2e_verdict(report, scenario)
+    if status == "done":
+        if subagent and verdict is None:
+            if reason is None:
+                raise _not_done(task_id, None)
+            verdict = {"status": "not_required", "detail": one_line(reason, E2E_DETAIL_LIMIT)}
+        if verdict is not None:
+            if subagent:
+                refused = verdict["status"] not in E2E_PASSING
+            else:
+                refused = verdict["status"] in ("failed", "not_run")
+            if refused:
+                raise _not_done(task_id, verdict)
+    body = note["body"]
     if summary is not None and _flat(summary):
-        text = summary.strip()
-        fields["body"] = _replace_notes(note["body"], f"**{status}:** {text}")
+        body = _replace_notes(body, f"**{status}:** {summary.strip()}")
+    if verdict is not None:
+        body = _replace_notes(_drop_e2e_notes(body), f"**E2E:** {_e2e_label(verdict)}")
+    fields = {"status": status}
+    if body != note["body"]:
+        fields["body"] = body
     vault.update_note(root, task_id, **fields)
-    vault.append_log(root, f"{task_id} {status}" + (": " + _flat(summary) if summary else ""),
-                     agent=ORCHESTRATOR, platform=meta.get("platform"))
+    log = f"{task_id} {status}" + (": " + _flat(summary) if summary else "")
+    if verdict is not None:
+        log += f" [E2E {_e2e_label(verdict)}]"
+    vault.append_log(root, log, agent=ORCHESTRATOR, platform=meta.get("platform"))
 
 
 # ---------------------------------------------------------------------------
@@ -675,8 +824,20 @@ def _cmd_start(args, root):
     _emit(args, {"task_id": args.id, "status": "doing"}, f"{args.id} doing")
 
 
+def _read_report(path: str | None) -> str | None:
+    if path is None:
+        return None
+    if path == "-":
+        return sys.stdin.read()
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise TaskCardError(f"cannot read --report-file {path}: {exc}") from None
+
+
 def _cmd_finish(args, root):
-    finish_task(root, args.id, status=args.status, summary=args.summary)
+    finish_task(root, args.id, status=args.status, summary=args.summary, e2e=args.e2e,
+                report=_read_report(args.report_file))
     _emit(args, {"task_id": args.id, "status": args.status}, f"{args.id} {args.status}")
 
 
@@ -741,10 +902,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--session", dest="session_id", default=None)
     p.set_defaults(func=_cmd_start)
 
-    p = sub.add_parser("finish", parents=[shared], help="mark a task done or blocked")
+    p = sub.add_parser("finish", parents=[shared], help="mark a task done or blocked (done checks E2E)")
     p.add_argument("id")
     p.add_argument("--status", default="done", choices=("done", "blocked"))
     p.add_argument("--summary", default=None)
+    p.add_argument("--e2e", default=None,
+                   help="E2E status: passed, failed - <reason> or not run - <reason>")
+    p.add_argument("--report-file", dest="report_file", default=None,
+                   help="file with the Worker's final reply (utf-8); its E2E line is checked; - reads stdin")
     p.set_defaults(func=_cmd_finish)
 
     p = sub.add_parser("review", parents=[shared], help="list pending inbox items")

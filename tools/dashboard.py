@@ -137,7 +137,7 @@ ACTIVE_WINDOW = 180.0
 STATE_WORKERS = max(1, min(os.cpu_count() or 1, 8))
 DETAIL_CACHE_LIMIT = 100
 WORKTREE_TTL = 6.0
-IDE_PLATFORMS = ("codex", "opencode", "cursor", "antigravity")
+IDE_PLATFORMS = ("codex", "opencode", "cursor", "antigravity", "claude")
 IDE_OWNERSHIP_STATES = (
     "active", "handoff", "released", "stale", "blocked", "unknown", "demo",
 )

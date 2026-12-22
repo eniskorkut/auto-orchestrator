@@ -94,6 +94,68 @@ class ProjectDoctorTests(unittest.TestCase):
         self.assertNotIn('"project"',out)
         self.assertIn('MISSING INSTALLED FILES',out)
 
+    def test_platform_all_home_check_still_lists_the_four_home_platforms(self):
+        execute(self.home,{'codex','opencode','antigravity','cursor'})
+        code,out,_=self.run_main(['--home',str(self.home),'--platform','all'])
+        self.assertEqual(code,0)
+        report=json.JSONDecoder().raw_decode(out)[0]
+        self.assertEqual(set(report),{'codex','opencode','antigravity','cursor'})
+        self.assertNotIn('claude',report)
+
+    def test_claude_without_root_prints_per_project_message_and_exits_2(self):
+        code,out,err=self.run_main(['--home',str(self.home),'--platform','claude'])
+        self.assertEqual(code,2)
+        self.assertEqual(out,'')
+        self.assertIn('Claude Code is installed per project',err)
+        self.assertIn('--root <project>',err)
+        self.assertNotIn('Traceback',err)
+
+    def test_claude_home_check_does_not_read_the_home_install(self):
+        execute(self.home,{'codex','opencode','antigravity','cursor'})
+        code,out,err=self.run_main(['--home',str(self.home),'--platform','claude'])
+        self.assertEqual(code,2)
+        self.assertNotIn('"codex"',out)
+        self.assertIn('per project',err)
+
+    def test_claude_with_root_checks_the_project_install(self):
+        code,out,err=self.run_main(self.project_argv('--platform','claude'))
+        self.assertEqual(code,0,err)
+        self.assertIn('READY FOR MANUAL IDE SMOKE TEST',out)
+        report=json.JSONDecoder().raw_decode(out)[0]['project']
+        self.assertEqual(report['missing'],[])
+        self.assertIn('claude',report['platforms'])
+
+    def test_claude_with_root_reports_missing_claude_file(self):
+        (self.project/'.claude'/'skills'/'auto-orchestrator'/'SKILL.md').unlink()
+        code,out,_=self.run_main(self.project_argv('--platform','claude'))
+        self.assertEqual(code,1)
+        self.assertIn('MISSING INSTALLED FILES',out)
+        report=json.JSONDecoder().raw_decode(out)[0]['project']
+        self.assertIn('.claude/skills/auto-orchestrator/SKILL.md',report['missing'])
+
+    def test_claude_with_root_but_no_manifest_exits_2(self):
+        empty=self.home.parent/'no-install-project'
+        empty.mkdir()
+        code,out,err=self.run_main(['--home',str(self.home),'--root',str(empty),'--platform','claude'])
+        self.assertEqual(code,2)
+        self.assertEqual(out,'')
+        self.assertIn('Claude Code is installed per project',err)
+        self.assertIn('no Claude Code project install',err)
+
+    def test_project_without_claude_exits_2(self):
+        codex_only=self.home.parent/'codex-project'
+        codex_only.mkdir()
+        install(codex_only,'codex','inherit',False,False)
+        code,out,err=self.run_main(['--home',str(self.home),'--root',str(codex_only),'--platform','claude'])
+        self.assertEqual(code,2)
+        self.assertIn('Claude Code is installed per project',err)
+
+    def test_claude_is_an_accepted_platform_value(self):
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(io.StringIO()) as err:
+            main(['--home',str(self.home),'--platform','bogus'])  # argparse rejects unknown values
+        self.assertEqual(caught.exception.code,2)
+        self.assertIn('claude',err.getvalue())
+
     def test_script_mode_run_through_subprocess(self):
         argv=[sys.executable,str(ROOT/'tools'/'doctor.py'),'--home',str(self.home),'--root',str(self.project)]
         ready=subprocess.run(argv,cwd=str(self.home),capture_output=True,text=True,timeout=120)

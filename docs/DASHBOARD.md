@@ -52,13 +52,14 @@ The `dashboard_assets/` directory must stay next to `dashboard.py`. If an older 
 
 ## What the dashboard reads
 
-The console uses three local evidence sources, all optional:
+The console uses four local evidence sources, all optional:
 
 | Source | Location | Used for |
 |---|---|---|
 | Run logs | `.auto-orchestrator/runs/*.jsonl` | Lifecycle events, native agent spans, checks, mutations, routing and verification records |
 | Supervisor state | `.auto-orchestrator/supervisor.sqlite3` | Durable task state, dependencies, scopes, attempts, native-stop and review attestations |
 | Worktree manifests | `.git/auto-orchestrator/worktrees/*.json` | Managed worktree branch, base commit and path |
+| Native hook events | `.auto-orchestrator/runs/*.jsonl`, written by `tools/hook_bridge.py` | Subagent start and stop for Codex, Cursor and Claude Code (Claude Code hooks are in `.claude/settings.local.json`); used by the Office view |
 
 For gate verification, it also reads the current opt-in `.auto-orchestrator/verification.json` policy. That policy is not an evidence source; it is the rule used to re-check a recorded claim rather than trust it as written.
 

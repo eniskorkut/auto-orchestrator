@@ -85,7 +85,7 @@ Varsayılan olarak ayrı bir denetçi (reviewer) ya da kaşif (explorer) ajanı 
 |---|---|---|---|
 | Python 3.11 veya üstü | `py -3.11` (python.org) | `python3.11` veya `python3` (python.org ya da `brew install python@3.11`) | Zorunlu. Sihirbaz sürümü kontrol eder. |
 | git | git-scm.com | `xcode-select --install` ya da brew | Önerilir; sihirbaz eksikse uyarır. |
-| En az bir IDE CLI'si | Codex, OpenCode, Antigravity (`agy`), Cursor (`agent`) | aynısı | Sihirbaz hangisinin kurulu olduğunu gösterir. |
+| En az bir IDE CLI'si | Codex, OpenCode, Antigravity (`agy`), Cursor (`agent`) | aynısı | Sihirbaz hangisinin kurulu olduğunu gösterir. Claude Code bu satırda değil, aşağıdaki satırdadır. |
 | Claude Code (`claude`) | isteğe bağlı | isteğe bağlı | Model listesi komutu yok; takma adlar (alias) kullanılır. CLI kurulu değilse takma adlar seçilebilir ama doğrulanmış sayılmaz ve kurulana kadar kullanılmaz. |
 
 Her CLI'nin kurulum komutunu sihirbaz sizin işletim sisteminize göre yazdırır. **Sihirbaz hiçbir şeyi kendisi indirmez veya kurmaz.** Komutları siz çalıştırırsınız.
@@ -109,6 +109,8 @@ Kurulum sonrası oturum açma:
 ---
 
 ## 3. Sihirbazla kurulum (önerilen)
+
+Kurulumu yapay zekâ ajanınıza bıraksanız da olur. IDE sohbetine şunu yazın; `<auto-orchestrator klasörü>` yerine bu deponun klonlandığı ya da zip'ten açıldığı klasörü yazın: `<auto-orchestrator klasörü>/docs/AI_INSTALL.md dosyasını oku ve Auto-Orchestrator'ı bu projeye kur.` Ajan size tek tek soru sorar ve adımları [AI_INSTALL.md](AI_INSTALL.md) içindeki komutlarla çalıştırır.
 
 Projeyi bilgisayarınıza indirdikten (veya zip'i açtıktan) sonra proje klasöründe çalıştırın.
 
@@ -158,7 +160,7 @@ Sonunda işletim sisteminize göre "sonraki adımlar" listesi gelir.
 | `--yes` | Tüm varsayılanları kabul eder, soru sormaz. MCP uygulanmaz, geçit başlatılmaz, model seçimi atlanır. |
 | `--root DIZIN` | Hedef proje klasörü (varsayılan: bulunduğunuz klasör). |
 | `--home DIZIN` | Genel model ayarları, durum dosyası ve geçit dosyaları için ev dizini (varsayılan: kullanıcı klasörünüz). |
-| `--platforms codex,cursor` veya `all` | Kurulacak IDE'ler. |
+| `--platforms codex,cursor` veya `all` | Kurulacak IDE'ler: `codex`, `opencode`, `antigravity`, `cursor`, `claude`. |
 | `--no-vault` | `.vault/` oluşturma. |
 | `--vault-central DIZIN` | Vault'u bu klasöre bağla (vault'u otomatik açar). |
 | `--register-mcp` | `--yes` ile birlikte MCP kaydını uygular. |
@@ -196,9 +198,9 @@ python3 tools/mcp_bridge.py register --platform all --root /yol/proje
 python3 tools/mcp_bridge.py register --platform codex --root /yol/proje --apply
 ```
 
-`doctor.py --root` ile verilen klasörde `.auto-orchestrator/install-manifest.json` varsa doctor proje kurulumunu kontrol eder (manifestteki her dosya proje içinde bulunmalı); yoksa ana (home) kurulumu kontrol eder. `--platform` verilirse her zaman ana kurulum kontrol edilir.
+`doctor.py --root` ile verilen klasörde `.auto-orchestrator/install-manifest.json` varsa doctor proje kurulumunu kontrol eder (manifestteki her dosya proje içinde bulunmalı); yoksa ana (home) kurulumu kontrol eder. `--platform` verilirse ana kurulum kontrol edilir. Tek istisna `claude`: Claude Code yalnızca proje bazında kurulur, bu yüzden `doctor.py --platform claude --root <proje>` proje kurulumunu kontrol eder ve orada Claude yoksa hata verir.
 
-`--platform` install.py'de tek değer alır: `codex`, `opencode`, `antigravity`, `cursor` veya `all`.
+`--platform` install.py'de tek değer alır: `codex`, `opencode`, `antigravity`, `cursor`, `claude` veya `all`. İki IDE için iki ayrı çağrı yapın. Claude Code yalnızca proje bazında kurulur. Kontrolü `doctor.py --root <proje>` ile yapın; bu komut manifestteki tüm dosyaları, Claude dahil, kontrol eder. `doctor.py --platform claude --root <proje>` de çalışır ve proje kurulumunda Claude olmadığında hata verir.
 
 ---
 
@@ -301,7 +303,7 @@ Geçit yalnızca **doğrulanmış** model rollerini yayınlar. CLI kurulu değil
 
 ## 8. MCP köprüsünü kaydetmek
 
-MCP köprüsü, IDE'lerin ajanlarının "auto-orchestrator" adlı sunucuya bağlanmasını sağlar. Sunucu şu araçları sunar: `list_agents`, `delegate`, `task_status`, `cancel_task`, `vault_search`, `vault_note`, `inbox_add`, `models_status`.
+MCP köprüsü, IDE'lerin ajanlarının "auto-orchestrator" adlı sunucuya bağlanmasını sağlar. Sunucu şu araçları sunar: `list_agents`, `delegate`, `task_status`, `cancel_task`, `vault_search`, `vault_note`, `inbox_add`, `models_status`, `code_grep`, `code_graph`. `code_grep` grep benzeri metin araması yapar ve graf gerektirmez. `code_graph` (`find`, `callers`, `callees`, `impact`, `advise`) graf onayı ister; onay alınmadan graf kurmaz, onaydan sonra her sorgudan önce grafı kendisi yeniler.
 
 ```
 python3 tools/mcp_bridge.py register --platform all --root /yol/proje          # yalnızca gösterir
@@ -322,6 +324,7 @@ python3 tools/mcp_bridge.py unregister --platform cursor --root /yol/proje --app
 - **OpenCode global config:** dokümanlarda yalnızca `~/.config/opencode` yazar. Windows'ta `%APPDATA%\opencode` yolu **doğrulanmadı**. Global kurulum sonucu bu klasöre yazılmadıysa `opencode` ile yapılandırma yolunu kontrol edin.
 - **Cursor:** `agent login` olmadan model listesi alınamaz.
 - **Antigravity (`agy`) Windows kurulumu:** sihirbazdaki PowerShell komutu Google'ın resmî sayfasında yazılı olan komuttur; yine de kurmadan önce sayfadan doğrulayın.
+- **Claude Code hook'ları:** `--platform claude` kurulumu `.claude/settings.local.json` dosyasına dört gözlem hook'u ekler: `SessionStart`, `SubagentStart`, `SubagentStop`, `SessionEnd`. Hook'lar yalnızca kimlik (opak), zaman ve platform kaydeder; istem, mesaj ya da ajan türü kaydetmez. Diğer ayarlarınız korunur, kaldırma yalnızca bizim hook'larımızı siler. Windows'ta 2026-12-22 tarihli tek bir canlı oturumda alt ajan başlangıcı, bitişi ve oturum sonu kaydedildi. Bitişi görülen bir alt ajan, oturum bitene kadar Office ekranında "bilinmiyor" görünür; bitiş başarı kanıtı değildir.
 - **Claude CLI:** isteğe bağlıdır. Kurulu değilse `claude` takma adları listelenir ve kaydedilebilir, ancak CLI kurulana kadar "unverified" kalır ve kullanılmaz. CLI kuruluyken takma adlar doğrulanır; oturum açıklığı kontrol edilmez.
 - **Geçit:** Windows'ta arka plan başlatma kodu yazıldı ama tam olarak test edilmedi. Bölüm 10'daki listeyle doğrulayın.
 

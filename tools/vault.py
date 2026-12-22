@@ -22,6 +22,7 @@ import sqlite3
 import sys
 import time
 import unicodedata
+from collections import deque
 from pathlib import Path
 
 VAULT_DIRNAME = ".vault"
@@ -55,7 +56,7 @@ DIR_FOR = {"decision": "decisions", "task": "tasks"}
 PREFIX_FOR = {"decision": "ADR", "task": "T"}
 DECISION_ORDER = (
     "type", "id", "title", "project", "status", "supersedes", "superseded_by",
-    "date", "deciders", "source_task", "ledger_id", "ledger_status",
+    "depends_on", "related", "date", "deciders", "source_task", "ledger_id", "ledger_status",
     "confidence", "agent", "session_id", "created", "updated",
 )
 TASK_ORDER = (
@@ -578,6 +579,8 @@ def _normalize_value(vault: Path, kind: str, key: str, value):
     if key == "decisions":
         links = [_link_for(vault, item, key) for item in _as_list(value)]
         return [link for link in links if link]
+    if key in ("depends_on", "related"):
+        return _link_list(vault, value, key)
     if key == "deciders":
         return [_clean_line(item, "deciders", limit=120) for item in _as_list(value)
                 if str(item).strip()]
@@ -607,7 +610,7 @@ def _defaults(kind: str) -> dict:
     if kind == "decision":
         return {
             "status": "proposed", "supersedes": None, "superseded_by": None,
-            "date": _today(), "deciders": [], "source_task": None,
+            "depends_on": [], "related": [], "date": _today(), "deciders": [], "source_task": None,
             "ledger_id": None, "ledger_status": None, "confidence": None,
             "agent": None, "session_id": None,
         }
@@ -822,6 +825,124 @@ def _allocate_id(vault: Path, kind: str) -> str:
     raise VaultError("could not allocate a note id")
 
 
+# Decision links: depends_on (this holds only while the other holds) and related.
+# Stored as full-stem wikilinks so Obsidian draws them. Dependents are looked up by id.
+INACTIVE_DECISION_STATUSES = ("superseded", "rejected", "deprecated")
+
+
+def _ids_in(value) -> list[str]:
+    """Canonical ids (ADR-0002, T-0001) named by ids or wikilinks in a list field. Unknown text is skipped."""
+    out: list[str] = []
+    for item in _as_list(value):
+        text = str(item).strip()
+        wiki = _WIKILINK.fullmatch(text)
+        if wiki:
+            text = wiki.group(1).strip()
+        match = _ID_ONLY.fullmatch(text)
+        if match:
+            cid = f"{match.group(1)}-{match.group(2)}"
+            if cid not in out:
+                out.append(cid)
+    return out
+
+
+def _resolve_link(vault: Path, value, field: str) -> tuple[str, Path]:
+    text = str(value).strip()
+    wiki = _WIKILINK.fullmatch(text)
+    if wiki:
+        text = wiki.group(1).strip()
+    match = _ID_ONLY.fullmatch(text)
+    if not match:
+        raise VaultError(f"{field} must be a decision id or [[wikilink]]: {str(value)!r}")
+    cid = f"{match.group(1)}-{match.group(2)}"
+    if match.group(1) != "ADR":
+        raise VaultError(f"{field} must name a decision, not a task: {cid}")
+    path = _find_by_id(vault, cid)
+    if path is None:
+        raise VaultError(f"{field} names an unknown decision: {cid}")
+    return cid, path
+
+
+def _resolve_list(vault: Path, value, field: str) -> list[tuple[str, Path]]:
+    seen: set[str] = set()
+    out: list[tuple[str, Path]] = []
+    for item in _as_list(value):
+        if item is None or str(item).strip() == "":
+            continue
+        cid, path = _resolve_link(vault, item, field)
+        if cid not in seen:
+            seen.add(cid)
+            out.append((cid, path))
+    return out
+
+
+def _link_list(vault: Path, value, field: str) -> list[str]:
+    return [f"[[{path.stem}]]" for _, path in _resolve_list(vault, value, field)]
+
+
+def _find_chain(graph: dict, own: str, starts: list[str]) -> list[str] | None:
+    """Shortest depends_on chain own -> start -> ... -> own, or None. Cycle-safe."""
+    parent: dict[str, str | None] = {}
+    queue: deque[str] = deque()
+    for start in starts:
+        if start not in parent:
+            parent[start] = None
+            queue.append(start)
+    while queue:
+        node = queue.popleft()
+        for nxt in graph.get(node, []):
+            if nxt == own:
+                chain = [node]
+                cur = node
+                while parent[cur] is not None:
+                    cur = parent[cur]
+                    chain.append(cur)
+                chain.reverse()
+                return [own, *chain, own]
+            if nxt not in parent:
+                parent[nxt] = node
+                queue.append(nxt)
+    return None
+
+
+def _finalize_links(vault: Path, own_id, depends_on, related):
+    """Validate and normalize the two link lists before anything is written.
+
+    Returns (depends_on, related) as wikilinks. A target in both lists stays only in
+    depends_on. own_id is None for a new note (it cannot form a cycle yet).
+    """
+    dep_pairs = _resolve_list(vault, depends_on, "depends_on")
+    dep_ids = [cid for cid, _ in dep_pairs]
+    rel_pairs = [(cid, path) for cid, path in _resolve_list(vault, related, "related")
+                 if cid not in dep_ids]
+    if own_id is not None:
+        if own_id in dep_ids or any(cid == own_id for cid, _ in rel_pairs):
+            raise VaultError(f"{own_id} cannot link to itself")
+        if dep_ids:
+            graph = {cid: _ids_in(note["meta"].get("depends_on"))
+                     for cid, note in _decision_index(vault).items()}
+            graph[own_id] = dep_ids
+            chain = _find_chain(graph, own_id, dep_ids)
+            if chain:
+                raise VaultError(
+                    "depends_on would create a cycle (each arrow reads 'depends on'): "
+                    + " -> ".join(chain))
+    return ([f"[[{path.stem}]]" for _, path in dep_pairs],
+            [f"[[{path.stem}]]" for _, path in rel_pairs])
+
+
+def _decision_index(vault: Path) -> dict:
+    return {note["id"]: note for note in _scan(vault, "decision")}
+
+
+def _merge_link_options(args, fields: dict) -> dict:
+    for key in ("depends_on", "related"):
+        extra = getattr(args, key, None)
+        if extra:
+            fields[key] = _as_list(fields.get(key)) + list(extra)
+    return fields
+
+
 def _create_note(root, kind: str, title, body, fields: dict) -> tuple[Path, dict]:
     if kind not in KINDS:
         raise VaultError(f"kind must be decision or task, got {kind!r}")
@@ -831,6 +952,9 @@ def _create_note(root, kind: str, title, body, fields: dict) -> tuple[Path, dict
     title_s = _clean_line(title, "title", limit=200)
     norm = _normalize_fields(vault, kind, fields)
     values = {**_defaults(kind), **norm}
+    if kind == "decision":
+        values["depends_on"], values["related"] = _finalize_links(
+            vault, None, values["depends_on"], values["related"])
     note_id = _allocate_id(vault, kind)
     now = _utc_now()
     meta = {"type": kind, "id": note_id, "title": title_s,
@@ -911,6 +1035,11 @@ def update_note(root, note_id, **fields) -> Path:
     new_body = fields.pop("body", None)
     kind = "decision" if path.parent == vault / "decisions" else "task"
     norm = _normalize_fields(vault, kind, fields)
+    if kind == "decision" and ("depends_on" in norm or "related" in norm):
+        norm["depends_on"], norm["related"] = _finalize_links(
+            vault, _id_from_name(path.name),
+            norm.get("depends_on", _as_list(meta.get("depends_on"))),
+            norm.get("related", _as_list(meta.get("related"))))
     if kind == "decision" and meta.get("status") == "accepted":
         if "title" in norm and norm["title"] != meta.get("title"):
             raise VaultError("accepted decisions are immutable; use supersede()")
@@ -953,6 +1082,98 @@ def supersede(root, old_id, title, body, **fields) -> Path:
     _index_apply(vault, upserts=[old_path, new_path])
     write_memory_index(root_p)
     return new_path
+
+
+def link_note(root, note_id, *, depends_on=None, related=None, remove=None) -> Path:
+    """Add or remove decision links. Metadata only: the decision body is never touched."""
+    root_p = _root(root)
+    vault = vault_dir(root_p)
+    path = _require_note(vault, note_id)
+    if path.parent != vault / "decisions":
+        raise VaultError("only decisions can be linked")
+    add_dep = list(depends_on or [])
+    add_rel = list(related or [])
+    rem = list(remove or [])
+    if not (add_dep or add_rel or rem):
+        raise VaultError("link needs --depends-on, --related or --remove")
+    meta = _load(path)["meta"]
+    cur_dep = _as_list(meta.get("depends_on"))
+    cur_rel = _as_list(meta.get("related"))
+    removed: set[str] = set()
+    for item in rem:
+        ids = _ids_in([item])
+        if not ids:
+            raise VaultError(f"--remove expects a decision id: {item!r}")
+        removed.add(ids[0])
+    linked = set(_ids_in(cur_dep)) | set(_ids_in(cur_rel))
+    missing = sorted(removed - linked)
+    if missing:
+        raise VaultError(f"not linked from {_id_from_name(path.name)}: {', '.join(missing)}")
+
+    def keep(items: list) -> list:
+        return [item for item in items if not (set(_ids_in([item])) & removed)]
+
+    new_dep = keep(cur_dep) + _link_list(vault, add_dep, "depends_on")
+    new_rel = keep(cur_rel) + _link_list(vault, add_rel, "related")
+    return update_note(root_p, note_id, depends_on=new_dep, related=new_rel)
+
+
+def affected(root, note_id) -> dict:
+    """Decisions and tasks to re-check when this decision changes.
+
+    direct: decisions whose depends_on names it. indirect: their dependents, transitively.
+    related: decisions linked by related, either direction. tasks: tasks whose decisions name
+    it or any decision reached above. Superseded, rejected and deprecated decisions are left
+    out of the decision groups, but traversal continues through them.
+    """
+    root_p = _root(root)
+    vault = vault_dir(root_p)
+    path = _require_note(vault, note_id)
+    if path.parent != vault / "decisions":
+        raise VaultError("affected works on decisions only")
+    target = _id_from_name(path.name)
+    index = _decision_index(vault)
+    dependents: dict[str, list[str]] = {}
+    for cid, note in index.items():
+        for dep in _ids_in(note["meta"].get("depends_on")):
+            dependents.setdefault(dep, []).append(cid)
+
+    depth: dict[str, int] = {}
+    queue: deque = deque((cid, 1) for cid in dependents.get(target, []))
+    while queue:
+        node, level = queue.popleft()
+        if node == target or node in depth:
+            continue
+        depth[node] = level
+        for nxt in dependents.get(node, []):
+            queue.append((nxt, level + 1))
+
+    def visible(cid: str) -> bool:
+        return index[cid]["meta"].get("status") not in INACTIVE_DECISION_STATUSES
+
+    direct = sorted(c for c, lvl in depth.items() if lvl == 1 and visible(c))
+    indirect = sorted(c for c, lvl in depth.items() if lvl > 1 and visible(c))
+    out_rel = _ids_in(index[target]["meta"].get("related")) if target in index else []
+    in_rel = [cid for cid, note in index.items()
+              if target in _ids_in(note["meta"].get("related"))]
+    related_ids = sorted({c for c in out_rel + in_rel
+                          if c != target and c in index and visible(c)})
+    reached = {target, *depth}
+    tasks = {task["id"]: task for task in _scan(vault, "task")
+             if reached & set(_ids_in(task["meta"].get("decisions")))}
+
+    def row(cid: str) -> dict:
+        note = index.get(cid) or tasks[cid]
+        return {"id": cid, "title": note["meta"].get("title"),
+                "status": note["meta"].get("status"), "path": str(note["path"])}
+
+    return {
+        "id": target,
+        "direct": [row(c) for c in direct],
+        "indirect": [row(c) for c in indirect],
+        "related": [row(c) for c in related_ids],
+        "tasks": [row(t) for t in sorted(tasks)],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1282,6 +1503,8 @@ def _memory_text(vault: Path) -> str:
     decision_lines = [
         f"- [[{n['path'].stem}]] - {_one_line(n['meta'].get('title'), 90)}"
         + (f" ({n['meta'].get('date')})" if n["meta"].get("date") else "")
+        + (f" [depends on {', '.join(deps)}]"
+           if (deps := _ids_in(n["meta"].get("depends_on"))) else "")
         for n in accepted
     ]
     task_lines = []
@@ -1473,7 +1696,7 @@ def link_central(root, central_dir, *, name=None, home=None) -> dict:
 # CLI
 # ---------------------------------------------------------------------------
 
-_LIST_FIELDS = {"deciders", "decisions"}
+_LIST_FIELDS = {"deciders", "decisions", "depends_on", "related"}
 
 
 def _parse_sets(items) -> dict:
@@ -1518,7 +1741,7 @@ def _cmd_init(args, root):
 
 def _cmd_new(kind):
     def run(args, root):
-        fields = _parse_sets(args.set)
+        fields = _merge_link_options(args, _parse_sets(args.set))
         if args.status:
             fields["status"] = args.status
         path = write_note(root, kind, args.title, _body_arg(args.body), **fields)
@@ -1599,21 +1822,78 @@ def _cmd_memory(args, root):
     _emit(args, {"path": str(path)}, f"memory index -> {path}")
 
 
+def _refuse_subagent_done(root, note_id, fields: dict) -> None:
+    """A subagent task is closed with task_card.py finish, which checks its E2E result."""
+    if str(fields.get("status") or "").strip().lower() != "done":
+        return
+    meta = get_note(root, note_id)["meta"]
+    if meta.get("type") == "task" and meta.get("role") == "subagent":
+        raise VaultError(
+            f"{note_id} is a subagent task: its done status is set by task_card.py finish, which "
+            f"checks E2E. Use: python tools/task_card.py finish {note_id} --status done "
+            "--report-file <worker reply> (its last line must be E2E: passed), or --status blocked")
+
+
 def _cmd_update(args, root):
     fields = _parse_sets(args.set)
     if args.status:
         fields["status"] = args.status
     if args.body is not None:
         fields["body"] = _body_arg(args.body)
+    _refuse_subagent_done(root, args.id, fields)
     path = update_note(root, args.id, **fields)
     _emit(args, {"path": str(path)}, f"updated {args.id} -> {path}")
 
 
+def _affected_text(result: dict, header: str) -> str:
+    rows = []
+    seen = set()
+    for key in ("direct", "indirect", "related", "tasks"):
+        for item in result[key]:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                rows.append(f"{item['id']}  {item['status']}  {item['title']}")
+    return "\n".join([header, *rows]) if rows else ""
+
+
 def _cmd_supersede(args, root):
-    fields = _parse_sets(args.set)
+    fields = _merge_link_options(args, _parse_sets(args.set))
     path = supersede(root, args.old_id, args.title, _body_arg(args.body), **fields)
-    _emit(args, {"path": str(path)},
-          f"superseded {args.old_id} by {_note_id(path)} -> {path}")
+    result = affected(root, args.old_id)
+    text = f"superseded {args.old_id} by {_note_id(path)} -> {path}"
+    block = _affected_text(result, f"Re-check, they depend on {result['id']}:")
+    if block:
+        text = f"{text}\n{block}"
+    _emit(args, {"path": str(path), "affected": result}, text)
+
+
+def _cmd_link_decision(args, root):
+    path = link_note(root, args.id, depends_on=args.depends_on, related=args.related,
+                     remove=args.remove)
+    _emit(args, {"path": str(path)}, f"linked {args.id} -> {path}")
+
+
+def _section(title: str, rows: list[dict]) -> str:
+    body = "\n".join(f"{r['id']}  {r['status']}  {r['title']}" for r in rows) or "- none"
+    return f"{title}\n{body}"
+
+
+def _cmd_affected(args, root):
+    result = affected(root, args.id)
+    text = "\n\n".join([
+        _section("Direct dependents (depends_on):", result["direct"]),
+        _section("Indirect dependents:", result["indirect"]),
+        _section("Related decisions:", result["related"]),
+        _section("Tasks using them:", result["tasks"]),
+    ])
+    _emit(args, result, text)
+
+
+def _add_link_options(parser) -> None:
+    parser.add_argument("--depends-on", dest="depends_on", action="append", metavar="ID",
+                        default=None, help="decision this one depends on (repeatable)")
+    parser.add_argument("--related", dest="related", action="append", metavar="ID",
+                        default=None, help="related decision (repeatable)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1641,6 +1921,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--body", default=None, help="body text (default: stdin)")
         p.add_argument("--status", default=None)
         p.add_argument("--set", action="append", metavar="KEY=VALUE")
+        if kind == "decision":
+            _add_link_options(p)
         p.set_defaults(func=_cmd_new(kind))
     p = new("get")
     p.add_argument("id")
@@ -1681,16 +1963,28 @@ def build_parser() -> argparse.ArgumentParser:
     new("memory")
     p = new("update")
     p.add_argument("id")
-    p.add_argument("--status", default=None)
+    p.add_argument("--status", default=None,
+                   help="new status; done is refused for subagent tasks (use task_card.py finish)")
     p.add_argument("--body", default=None)
-    p.add_argument("--set", action="append", metavar="KEY=VALUE")
+    p.add_argument("--set", action="append", metavar="KEY=VALUE",
+                   help="set a field; status=done is refused for subagent tasks (use task_card.py finish)")
     p.set_defaults(func=_cmd_update)
     p = new("supersede")
     p.add_argument("old_id")
     p.add_argument("--title", required=True)
     p.add_argument("--body", default=None)
     p.add_argument("--set", action="append", metavar="KEY=VALUE")
+    _add_link_options(p)
     p.set_defaults(func=_cmd_supersede)
+    p = new("link")
+    p.add_argument("id")
+    _add_link_options(p)
+    p.add_argument("--remove", action="append", metavar="ID", default=None,
+                   help="drop a link to this decision (repeatable)")
+    p.set_defaults(func=_cmd_link_decision)
+    p = new("affected")
+    p.add_argument("id")
+    p.set_defaults(func=_cmd_affected)
 
     handlers = {
         "init": _cmd_init, "get": _cmd_get, "list": _cmd_list, "search": _cmd_search,

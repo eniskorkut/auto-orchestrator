@@ -642,3 +642,282 @@ def test_update_reports_when_no_extractor_can_be_loaded(repo: Path, monkeypatch,
     assert not code_graph.db_path(repo).exists()
     assert code_graph.main(["--root", str(repo), "update"]) == 1
     assert "no_such_graph_module_xyz" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- language scope (real extractors)
+
+@pytest.mark.skipif(not _ts_available(), reason="tree-sitter packages not installed")
+def test_js_reject_does_not_resolve_to_python_reject(tmp_path: Path):
+    import graph_treesitter
+    root = tmp_path / "proj"
+    _write(root, "a.py", "def reject():\n    pass\n\ndef use():\n    reject()\n")
+    _write(root, "b.js", "function go() { return new Promise((resolve, reject) => { reject(); }); }\n")
+    graph_treesitter.register_all(code_graph.register)
+    code_graph.update(root)
+    rows = code_graph.callers(root, "reject")
+    assert [(r["path"], r["line"]) for r in rows] == [("a.py", 5)]
+    assert code_graph.callers(root, "reject", depth=3) == rows
+
+
+@pytest.mark.skipif(not _ts_available(), reason="tree-sitter packages not installed")
+def test_python_name_also_defined_in_js_resolves_to_python(tmp_path: Path):
+    import graph_treesitter
+    root = tmp_path / "proj"
+    _write(root, "a.py", "def score():\n    pass\n\ndef use():\n    score()\n")
+    _write(root, "c.js", "function score() { return 1; }\nfunction other() { return score(); }\n")
+    graph_treesitter.register_all(code_graph.register)
+    code_graph.update(root)
+    rows = code_graph.callers(root, "score")
+    resolved = {r["path"]: r["resolved_dst"] for r in rows}
+    assert resolved == {"a.py": "a.py::score", "c.js": "c.js::score"}
+
+
+# ---------------------------------------------------------------- install manifest exclusion
+
+def test_manifest_excludes_installed_files_and_removes_them_later(tmp_path: Path):
+    root = tmp_path / "proj"
+    _write(root, "a.py", "def mine():\n    pass\n")
+    _write(root, "tools/x.py", "def installed():\n    pass\n")
+    stats = code_graph.update(root)
+    assert stats["skipped_installed"] == 0
+    assert [r["path"] for r in code_graph.find(root, "installed")] == ["tools/x.py"]
+
+    _write(root, ".auto-orchestrator/install-manifest.json",
+           json.dumps({"version": 1, "files": {"tools/x.py": "abc"}}))
+    stats = code_graph.update(root)
+    assert stats["skipped_installed"] == 1
+    assert stats["removed"] == 1
+    assert code_graph.find(root, "installed") == []
+    assert not code_graph.is_indexed_path(root, "tools/x.py")
+    assert [r["path"] for r in code_graph.find(root, "mine")] == ["a.py"]
+
+
+def test_manifest_applies_to_paths_mode(tmp_path: Path):
+    root = tmp_path / "proj"
+    _write(root, "tools/x.py", "def installed():\n    pass\n")
+    code_graph.update(root)
+    _write(root, ".auto-orchestrator/install-manifest.json",
+           json.dumps({"version": 1, "files": {"tools/x.py": "abc"}}))
+    stats = code_graph.update(root, ["tools/x.py"])
+    assert stats["skipped_installed"] == 1
+    assert stats["removed"] == 1
+    assert code_graph.find(root, "installed") == []
+
+
+def test_manifest_keys_are_normalised_to_posix(tmp_path: Path):
+    root = tmp_path / "proj"
+    _write(root, "tools/x.py", "def installed():\n    pass\n")
+    _write(root, ".auto-orchestrator/install-manifest.json",
+           json.dumps({"files": {"tools\\x.py": "abc"}}))
+    stats = code_graph.update(root)
+    assert stats["skipped_installed"] == 1
+    assert code_graph.find(root, "installed") == []
+
+
+@pytest.mark.parametrize("content", ["{not json", "", "[]", '{"files": ["tools/x.py"]}', '{"version": 1}'])
+def test_malformed_manifest_excludes_nothing(tmp_path: Path, content):
+    root = tmp_path / "proj"
+    _write(root, "tools/x.py", "def installed():\n    pass\n")
+    _write(root, ".auto-orchestrator/install-manifest.json", content)
+    stats = code_graph.update(root)
+    assert stats["error"] is None
+    assert stats["skipped_installed"] == 0
+    assert [r["path"] for r in code_graph.find(root, "installed")] == ["tools/x.py"]
+
+
+# ---------------------------------------------------------------- update --if-consented
+
+def test_if_consented_unset_builds_nothing(tmp_path: Path, capsys):
+    root = tmp_path / "proj"
+    _write(root, "a.py", "def f():\n    pass\n")
+    assert code_graph.main(["--root", str(root), "update", "--if-consented"]) == 0
+    out = capsys.readouterr().out
+    assert "consent is unset" in out and out.count("\n") == 1
+    assert not code_graph.db_path(root).exists()
+    assert not (root / ".auto-orchestrator").exists()
+
+
+def test_if_consented_json_reason(tmp_path: Path, capsys):
+    root = tmp_path / "proj"
+    _write(root, "a.py", "def f():\n    pass\n")
+    assert code_graph.main(["--root", str(root), "--json", "update", "--if-consented"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"skipped": "consent unset"}
+    assert not code_graph.db_path(root).exists()
+
+
+def test_if_consented_never_builds_nothing(tmp_path: Path, capsys):
+    root = tmp_path / "proj"
+    _write(root, "a.py", "def f():\n    pass\n")
+    code_graph.set_consent(root, "never")
+    assert code_graph.main(["--root", str(root), "--json", "update", "--if-consented"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"skipped": "consent never"}
+    assert not code_graph.db_path(root).exists()
+
+
+def test_if_consented_with_project_consent_updates(tmp_path: Path, capsys):
+    root = tmp_path / "proj"
+    _write(root, "a.py", "def f():\n    pass\n")
+    code_graph.set_consent(root, "project")
+    assert code_graph.main(["--root", str(root), "update", "--if-consented"]) == 0
+    assert code_graph.db_path(root).exists()
+    assert "scanned 1" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- git hook CLI wiring (fake module)
+
+class _FakeHookError(ValueError):
+    pass
+
+
+@pytest.fixture
+def fake_hook(monkeypatch):
+    calls = []
+    state = {"error": None}
+    original = code_graph._import_bundled
+    module = type("FakeGraphHook", (), {})()
+    module.HookError = _FakeHookError
+
+    def install(root, dry_run=False):
+        calls.append(("install", dry_run))
+        if state["error"]:
+            raise _FakeHookError(state["error"])
+        hooks = [{"name": "post-commit", "path": "/x/post-commit", "state": "installed"},
+                 {"name": "post-merge", "path": "/x/post-merge", "state": "missing"}]
+        if state.get("warning"):
+            hooks[0]["warning"] = state["warning"]
+        return {"hooks": hooks}
+
+    def uninstall(root, dry_run=False):
+        calls.append(("uninstall", dry_run))
+        return {"hooks": [{"name": "post-commit", "path": "/x/post-commit", "state": "absent"}]}
+
+    def status(root):
+        calls.append(("status", None))
+        return {"hooks": [{"name": "post-commit", "path": "/x/post-commit", "state": "installed"}]}
+
+    module.install, module.uninstall, module.status = install, uninstall, status
+
+    def fake_import(name):
+        if name == "graph_hook":
+            return (module, "") if state.get("present", True) else (None, "no such module")
+        return original(name)
+
+    monkeypatch.setattr(code_graph, "_import_bundled", fake_import)
+    return calls, state
+
+
+def test_install_hook_refused_without_consent(tmp_path: Path, fake_hook, capsys):
+    calls, _ = fake_hook
+    root = tmp_path / "proj"
+    root.mkdir()
+    assert code_graph.main(["--root", str(root), "install-hook"]) == 1
+    assert calls == []
+    assert "consent" in capsys.readouterr().err
+
+
+def test_install_hook_refused_when_never(tmp_path: Path, fake_hook, capsys):
+    calls, _ = fake_hook
+    root = tmp_path / "proj"
+    root.mkdir()
+    code_graph.set_consent(root, "never")
+    assert code_graph.main(["--root", str(root), "install-hook", "--dry-run"]) == 1
+    assert calls == []
+
+
+def test_install_hook_with_consent_prints_one_line_per_hook(tmp_path: Path, fake_hook, capsys):
+    calls, _ = fake_hook
+    root = tmp_path / "proj"
+    root.mkdir()
+    code_graph.set_consent(root, "project")
+    assert code_graph.main(["--root", str(root), "install-hook"]) == 0
+    assert calls == [("install", False)]
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == ["post-commit  installed  /x/post-commit", "post-merge  missing  /x/post-merge"]
+
+
+def test_install_hook_dry_run_is_passed_through(tmp_path: Path, fake_hook):
+    calls, _ = fake_hook
+    root = tmp_path / "proj"
+    root.mkdir()
+    code_graph.set_consent(root, "all")
+    assert code_graph.main(["--root", str(root), "install-hook", "--dry-run"]) == 0
+    assert calls == [("install", True)]
+
+
+def test_uninstall_hook_dry_run_needs_no_consent(tmp_path: Path, fake_hook, capsys):
+    calls, _ = fake_hook
+    root = tmp_path / "proj"
+    root.mkdir()
+    assert code_graph.main(["--root", str(root), "uninstall-hook", "--dry-run"]) == 0
+    assert calls == [("uninstall", True)]
+    assert capsys.readouterr().out.strip() == "post-commit  absent  /x/post-commit"
+
+
+def test_hook_status_json(tmp_path: Path, fake_hook, capsys):
+    root = tmp_path / "proj"
+    root.mkdir()
+    assert code_graph.main(["--root", str(root), "--json", "hook-status"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["hooks"][0]["state"] == "installed"
+
+
+def test_hook_error_exits_one(tmp_path: Path, fake_hook, capsys):
+    _, state = fake_hook
+    state["error"] = "not a git repository"
+    root = tmp_path / "proj"
+    root.mkdir()
+    code_graph.set_consent(root, "project")
+    assert code_graph.main(["--root", str(root), "install-hook"]) == 1
+    assert "not a git repository" in capsys.readouterr().err
+
+
+def test_missing_hook_module_fails_clearly(tmp_path: Path, fake_hook, capsys):
+    _, state = fake_hook
+    state["present"] = False
+    root = tmp_path / "proj"
+    root.mkdir()
+    assert code_graph.main(["--root", str(root), "hook-status"]) == 1
+    assert "graph_hook" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- advise: Turkish change/impact cues
+
+@pytest.mark.parametrize("question, tool", [
+    ("bu fonksiyonu değiştirirsem ne bozulur", "graph"),
+    ("parse_config'i silersem ne olur", "graph"),
+    ("bunu kim kullanıyor", "graph"),
+    ("nerelerde kullanılıyor", "graph"),
+    ("what happens if I change parse_config", "graph"),
+    ("who uses parse_config?", "graph"),
+    ("BU FONKSİYONU DEĞİŞTİRİRSEM NE BOZULUR", "graph"),
+    ("vault yazma fonksiyonu nerede", "grep"),
+    ("bu hata mesajı nereden geliyor", "grep"),
+    ("KeyError: 'x' hatası", "grep"),
+])
+def test_advise_change_and_usage_questions(question, tool):
+    assert code_graph.advise(question)["tool"] == tool
+
+
+# ---------------------------------------------------------------- status keys
+
+def test_status_cli_text_shows_external_and_ambiguous(repo: Path, capsys):
+    _write(repo, "pkg/extra.py", "def run():\n    pass\n")
+    code_graph.update(repo)
+    assert code_graph.main(["--root", str(repo), "status"]) == 0
+    out = capsys.readouterr().out
+    assert "external" in out and "ambiguous" in out
+
+
+def test_install_hook_prints_warning_line_only_when_present(tmp_path: Path, fake_hook, capsys):
+    _, state = fake_hook
+    root = tmp_path / "proj"
+    root.mkdir()
+    code_graph.set_consent(root, "project")
+    assert code_graph.main(["--root", str(root), "install-hook"]) == 0
+    assert "warning" not in capsys.readouterr().out
+    state["warning"] = "existing post-commit hook is not ours"
+    assert code_graph.main(["--root", str(root), "install-hook"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == ["post-commit  installed  /x/post-commit",
+                     "  warning: existing post-commit hook is not ours",
+                     "post-merge  missing  /x/post-merge"]

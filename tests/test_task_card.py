@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools import model_registry as registry
 from tools import task_card as tc
@@ -198,7 +199,7 @@ class LifecycleTests(TaskCardTestCase):
         tc.start_task(self.root, task_id, session_id="sess-1")
         meta = self.task_meta(task_id)
         self.assertEqual((meta["status"], meta["session_id"]), ("doing", "sess-1"))
-        tc.finish_task(self.root, task_id, status="done", summary="Login works.")
+        tc.finish_task(self.root, task_id, status="done", summary="Login works.", e2e="passed")
         meta = self.task_meta(task_id)
         self.assertEqual(meta["status"], "done")
         body = vault.get_note(self.root, task_id)["body"]
@@ -219,7 +220,7 @@ class LifecycleTests(TaskCardTestCase):
         task_id = self.new_task()["task_id"]
         with self.assertRaises(tc.TaskCardError):
             tc.finish_task(self.root, task_id, status="doing")
-        tc.finish_task(self.root, task_id, status="done")
+        tc.finish_task(self.root, task_id, status="done", e2e="passed")
         with self.assertRaises(tc.TaskCardError):
             tc.start_task(self.root, task_id)
 
@@ -318,7 +319,7 @@ class CliTests(TaskCardTestCase):
                                        "--session", "s9"])[0], 0)
         self.assertEqual(self.task_meta("T-0001")["status"], "doing")
         self.assertEqual(self.run_cli(["--root", str(self.root), "finish", "T-0001",
-                                       "--status", "done", "--summary", "ok"])[0], 0)
+                                       "--status", "done", "--summary", "ok", "--e2e", "passed"])[0], 0)
         self.assertEqual(self.task_meta("T-0001")["status"], "done")
         _, review_out, _ = self.run_cli(["--root", str(self.root), "review"])
         self.assertIn("Adopt X", review_out)
@@ -346,6 +347,186 @@ class CliTests(TaskCardTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("# T-0001 Script", proc.stdout)
         self.assertIn(f"{tc.vault_command(self.root)} inbox-add", proc.stdout)
+
+
+class FinishE2EGateTests(TaskCardTestCase):
+    """finish_task refuses done for subagent tasks without a passed (or not required) E2E result."""
+
+    def task_body(self, task_id):
+        return vault.get_note(self.root, task_id)["body"]
+
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tc.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def log_text(self):
+        return "\n".join(p.read_text(encoding="utf-8") for p in (self.root / ".vault" / "log").glob("*.md"))
+
+    def assert_untouched(self, task_id, status, body, log):
+        self.assertEqual(self.task_meta(task_id)["status"], status)
+        self.assertEqual(self.task_body(task_id), body)
+        self.assertEqual(self.log_text(), log)
+
+    def test_subagent_done_without_evidence_is_refused_and_changes_nothing(self):
+        task_id = self.new_task(e2e="run X, expect 108.00 TL")["task_id"]
+        body, log = self.task_body(task_id), self.log_text()
+        with self.assertRaisesRegex(tc.TaskCardError, "E2E not reported"):
+            tc.finish_task(self.root, task_id, status="done", summary="fine")
+        self.assert_untouched(task_id, "todo", body, log)
+
+    def test_failed_report_is_refused_and_names_the_result(self):
+        task_id = self.new_task(e2e="run X, expect 108.00 TL")["task_id"]
+        body, log = self.task_body(task_id), self.log_text()
+        with self.assertRaises(tc.TaskCardError) as ctx:
+            tc.finish_task(self.root, task_id, status="done",
+                           report="Done.\n\n**E2E: failed - got 107.00 TL**")
+        self.assertIn("107.00 TL", str(ctx.exception))
+        self.assertIn("--report-file", str(ctx.exception))
+        self.assertIn("--status blocked", str(ctx.exception))
+        self.assert_untouched(task_id, "todo", body, log)
+
+    def test_passed_report_makes_done_and_records_the_line(self):
+        task_id = self.new_task(e2e="run X, expect 108.00 TL")["task_id"]
+        tc.finish_task(self.root, task_id, status="done", summary="Total checked.",
+                       report="Done.\n\nE2E: passed")
+        self.assertEqual(self.task_meta(task_id)["status"], "done")
+        body = self.task_body(task_id)
+        self.assertIn("**E2E:** passed", body)
+        self.assertIn("**done:** Total checked.", body)
+        self.assertIn("[E2E passed]", self.log_text())
+
+    def test_bold_quoted_and_bullet_report_lines_count(self):
+        for reply in ("> **E2E: passed**", "- `E2E: passed`", "**E2E:** PASSED"):
+            with self.subTest(reply=reply):
+                task_id = self.new_task(title=f"Markup {len(reply)}", e2e="run X")["task_id"]
+                tc.finish_task(self.root, task_id, status="done", report=f"ok\n{reply}")
+                self.assertEqual(self.task_meta(task_id)["status"], "done")
+
+    def test_none_scenario_is_done_without_a_report(self):
+        task_id = self.new_task(e2e="none: docs only")["task_id"]
+        tc.finish_task(self.root, task_id, status="done")
+        self.assertEqual(self.task_meta(task_id)["status"], "done")
+        self.assertIn("**E2E:** not required - docs only", self.task_body(task_id))
+
+    def test_none_scenario_with_a_failed_report_is_refused(self):
+        task_id = self.new_task(e2e="none: docs only")["task_id"]
+        with self.assertRaisesRegex(tc.TaskCardError, "E2E failed: crash"):
+            tc.finish_task(self.root, task_id, status="done", report="E2E: failed - crash")
+        self.assertEqual(self.task_meta(task_id)["status"], "todo")
+
+    def test_subagent_without_scenario_needs_a_pass(self):
+        task_id = self.new_task()["task_id"]  # the card shows the default scenario
+        with self.assertRaises(tc.TaskCardError):
+            tc.finish_task(self.root, task_id, status="done")
+        with self.assertRaises(tc.TaskCardError):
+            tc.finish_task(self.root, task_id, status="done", report="no line here")
+        tc.finish_task(self.root, task_id, status="done", e2e="passed")
+        self.assertEqual(self.task_meta(task_id)["status"], "done")
+
+    def test_e2e_text_forms_and_prefix(self):
+        task_id = self.new_task(e2e="run X")["task_id"]
+        tc.finish_task(self.root, task_id, status="blocked", e2e="E2E: failed - login 500")
+        self.assertIn("**E2E:** failed - login 500", self.task_body(task_id))
+        for bad in ("maybe", "passedish", "failed", "not run -", "", "   "):
+            with self.subTest(e2e=bad):
+                with self.assertRaises(tc.TaskCardError):
+                    tc.finish_task(self.root, task_id, status="blocked", e2e=bad)
+
+    def test_report_and_e2e_together_are_refused(self):
+        task_id = self.new_task(e2e="run X")["task_id"]
+        with self.assertRaisesRegex(tc.TaskCardError, "not both"):
+            tc.finish_task(self.root, task_id, status="done", e2e="passed", report="E2E: passed")
+        self.assertEqual(self.task_meta(task_id)["status"], "todo")
+
+    def test_blocked_is_always_allowed_and_records_the_verdict(self):
+        task_id = self.new_task(e2e="run X")["task_id"]
+        tc.finish_task(self.root, task_id, status="blocked", summary="no key")
+        self.assertEqual(self.task_meta(task_id)["status"], "blocked")
+        self.assertNotIn("**E2E:**", self.task_body(task_id))
+        tc.finish_task(self.root, task_id, status="blocked", e2e="not run - no key")
+        self.assertIn("**E2E:** not run - no key", self.task_body(task_id))
+
+    def test_second_finish_replaces_the_e2e_line(self):
+        task_id = self.new_task(e2e="run X")["task_id"]
+        tc.finish_task(self.root, task_id, status="blocked", summary="first", e2e="failed - a")
+        tc.finish_task(self.root, task_id, status="blocked", e2e="not run - b")
+        body = self.task_body(task_id)
+        self.assertEqual(body.count("**E2E:**"), 1)
+        self.assertIn("**E2E:** not run - b", body)
+        self.assertIn("**blocked:** first", body)
+        tc.finish_task(self.root, task_id, status="done", e2e="passed")
+        self.assertEqual(self.task_body(task_id).count("**E2E:**"), 1)
+        self.assertIn("**E2E:** passed", self.task_body(task_id))
+
+    def test_orchestrator_done_needs_no_report_but_a_failed_one_is_refused(self):
+        task_id = self.new_task(title="Plan", role="orchestrator")["task_id"]
+        with self.assertRaises(tc.TaskCardError):
+            tc.finish_task(self.root, task_id, status="done", report="E2E: failed - plan broke")
+        tc.finish_task(self.root, task_id, status="done", summary="planned")
+        self.assertEqual(self.task_meta(task_id)["status"], "done")
+
+    def test_cli_finish_reads_report_file_and_refuses_a_failure(self):
+        task_id = self.new_task(e2e="run X, expect 108.00 TL")["task_id"]
+        ok = self.root / "reply-ok.md"
+        ok.write_text("Done.\n\nE2E: passed\n", encoding="utf-8")
+        bad = self.root / "reply-bad.md"
+        bad.write_text("Done.\n\n**E2E: failed - got 107.00 TL**\n", encoding="utf-8")
+        code, _, err = self.run_cli(["--root", str(self.root), "finish", task_id, "--status", "done",
+                                    "--report-file", str(bad)])
+        self.assertEqual(code, 2)
+        self.assertIn("task card error", err)
+        self.assertIn("107.00 TL", err)
+        self.assertEqual(self.task_meta(task_id)["status"], "todo")
+        code, _, err = self.run_cli(["--root", str(self.root), "finish", task_id, "--status", "done",
+                                    "--report-file", str(ok)])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.task_meta(task_id)["status"], "done")
+
+    def test_cli_report_file_dash_reads_stdin_and_e2e_flag_works(self):
+        task_id = self.new_task(e2e="run X")["task_id"]
+        with mock.patch.object(sys, "stdin", io.StringIO("Result.\nE2E: passed\n")):
+            code, _, err = self.run_cli(["--root", str(self.root), "finish", task_id,
+                                        "--report-file", "-"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.task_meta(task_id)["status"], "done")
+        other = self.new_task(title="Other", e2e="run Y")["task_id"]
+        code, _, _ = self.run_cli(["--root", str(self.root), "finish", other, "--e2e", "not run - no key",
+                                  "--status", "blocked"])
+        self.assertEqual(code, 0)
+        self.assertIn("**E2E:** not run - no key", self.task_body(other))
+        code, _, err = self.run_cli(["--root", str(self.root), "finish", other, "--report-file",
+                                    str(self.root / "missing.md")])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read --report-file", err)
+
+
+class VaultDoneSideDoorTests(TaskCardTestCase):
+    def test_vault_update_to_done_is_refused_for_a_subagent_task(self):
+        task_id = self.new_task(e2e="run X")["task_id"]
+        for argv in (["update", task_id, "--status", "done"],
+                     ["update", task_id, "--set", "status=done"]):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code = vault.main(argv + ["--root", str(self.root)])
+                self.assertEqual(code, 2)
+                self.assertIn("task_card.py finish", err.getvalue())
+                self.assertEqual(self.task_meta(task_id)["status"], "todo")
+
+    def test_other_statuses_and_other_roles_still_update(self):
+        task_id = self.new_task(e2e="run X")["task_id"]
+        self.assertEqual(vault.main(["update", task_id, "--status", "doing", "--root", str(self.root)]), 0)
+        self.assertEqual(vault.main(["update", task_id, "--status", "blocked", "--root", str(self.root)]), 0)
+        orch = self.new_task(title="Plan", role="orchestrator")["task_id"]
+        self.assertEqual(vault.main(["update", orch, "--status", "done", "--root", str(self.root)]), 0)
+        self.assertEqual(self.task_meta(orch)["status"], "done")
+
+    def test_python_update_note_stays_free(self):
+        task_id = self.new_task(e2e="run X")["task_id"]
+        vault.update_note(self.root, task_id, status="done")
+        self.assertEqual(self.task_meta(task_id)["status"], "done")
 
 
 if __name__ == "__main__":

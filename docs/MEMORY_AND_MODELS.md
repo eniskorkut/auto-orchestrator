@@ -80,7 +80,7 @@ when the result is `verified`. Nothing needs to be re-run by hand.
 ```
 
 Notes are Markdown with YAML-style frontmatter. Decision keys are `type, id,
-title, project, status, supersedes, superseded_by, date, deciders,
+title, project, status, supersedes, superseded_by, depends_on, related, date, deciders,
 source_task, ledger_id, ledger_status, confidence, agent, session_id, created,
 updated`. Task keys are `type, id, title, project, status, platform, role,
 model, effort, session_id, branch, decisions, created, updated`. Decision
@@ -88,6 +88,29 @@ statuses are `proposed, accepted, rejected, deprecated, superseded`; task
 statuses are `todo, doing, blocked, done`.
 
 `rebuild-index` recreates the SQLite index from the Markdown files at any time.
+
+## Decision links
+
+A decision can name the decisions it builds on (`depends_on`) and the ones it is
+loosely tied to (`related`). Both are lists of wikilinks in the frontmatter, so
+Obsidian draws them in its graph. They are stored in one direction; Obsidian
+shows the backlinks. Accepted decision text stays unchanged; links can be added
+later.
+
+```
+python tools/vault.py --root . new-decision --title "Graph store" --status accepted --depends-on ADR-0001 --related ADR-0002 --body "..."
+python tools/vault.py --root . link ADR-0002 --depends-on ADR-0001        # add a link later
+python tools/vault.py --root . link ADR-0002 --remove ADR-0001           # drop a link
+python tools/vault.py --root . affected ADR-0001                         # what to re-check if it changes
+```
+
+`affected` lists the direct dependents (decisions whose `depends_on` names it),
+the indirect ones (dependents of dependents), the related decisions and the
+tasks that use them. `supersede` prints the same list as "Re-check" after it
+creates the new decision. A link that would close a cycle is refused.
+
+The Lead sets `--depends-on` when a new decision builds on an earlier one, and
+runs `affected` before it supersedes a decision.
 
 ## Inbox and promote flow
 
@@ -119,8 +142,10 @@ has an `E2E test` section (a generic default when `--e2e` is omitted) and
 the tests and the E2E scenario itself and reports `E2E: passed`,
 `E2E: failed - <reason>` or `E2E: not run - <reason>`. For tasks delegated through
 the MCP `delegate` tool, the gateway marks the card `done` only with E2E `passed`
-or `not_required`, otherwise `blocked`. `task_card.py finish` records the status
-you pass and does not check E2E. The card points at `vault.py search`
+or `not_required`, otherwise `blocked`. `task_card.py finish` refuses `done` for a
+subagent task unless its reply (`--report-file`) or `--e2e` gives E2E `passed`, or the
+scenario is `none: <reason>`. It checks the reported line and does not run the test.
+The card points at `vault.py search`
 for more context instead of pasting a memory dump. If a card does not fit, the renderer
 shortens the goal and lists fewer decisions and files, then raises an error if
 it still exceeds the limit.

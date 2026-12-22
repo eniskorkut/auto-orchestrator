@@ -32,6 +32,13 @@ class GlobalInstallTests(unittest.TestCase):
     def tearDown(self): self.tmp.cleanup()
     def run_install(self, **kwargs):
         return execute(self.home, {'codex','opencode','antigravity'}, **kwargs)
+    def test_cursor_global_install_ships_shared_teamwork(self):
+        source = Path(__file__).resolve().parents[1]
+        execute(self.home, {'cursor'})
+        self.assertEqual((self.home/'.cursor/skills/teamwork/SKILL.md').read_bytes(),
+                         (source/'.agents/skills/teamwork/SKILL.md').read_bytes())
+        self.assertFalse((self.home/'.claude').exists())
+
     def test_all(self):
         self.run_install()
         self.assertTrue((self.home/'.codex/skills/auto-orchestrator/SKILL.md').exists())
@@ -201,8 +208,12 @@ class GlobalInstallTests(unittest.TestCase):
                          (source/'.agents/skills/ao-grill-me/SKILL.md').read_bytes())
         self.assertFalse((self.home/'.gemini/antigravity-cli/skills/grill-me').exists())
         self.assertFalse((self.home/'.gemini/config/skills/grill-me').exists())
-        self.assertTrue((self.home/'.codex/skills/teamwork/SKILL.md').is_file())
-        self.assertTrue((self.home/'.config/opencode/skills/teamwork/SKILL.md').is_file())
+        shared = (source/'.agents/skills/teamwork/SKILL.md').read_bytes()
+        self.assertEqual((self.home/'.codex/skills/teamwork/SKILL.md').read_bytes(), shared)
+        self.assertEqual((self.home/'.config/opencode/skills/teamwork/SKILL.md').read_bytes(), shared)
+        self.assertFalse((self.home/'.gemini/config/skills/teamwork').exists())
+        self.assertFalse((self.home/'.gemini/antigravity-cli/skills/teamwork').exists())
+        self.assertFalse((self.home/'.claude').exists())
         tools = {
             'codex': self.home/'.codex/auto-orchestrator/tools',
             'opencode': self.home/'.config/opencode/auto-orchestrator/tools',

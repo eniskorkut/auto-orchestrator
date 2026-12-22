@@ -303,5 +303,105 @@ class CodeGraphTests(GraphTestCase):
             runner.unlink(missing_ok=True)
 
 
+class OtherLanguageExtractor(FakeExtractor):
+    """Same parsing as FakeExtractor under another name and extension: a second 'language'."""
+
+    name = "other"
+    extensions = (".other",)
+
+
+class LanguageScopedTests(GraphTestCase):
+    def setUp(self):
+        super().setUp()
+        code_graph.register(OtherLanguageExtractor())
+
+    def test_name_does_not_resolve_into_other_language(self):
+        self.write("a.fake", "def reject\n")
+        self.write("b.other", "def go\ncall reject\n")
+        code_graph.update(self.root)
+        self.assertEqual(code_graph.callers(self.root, "reject"), [])
+        summary = code_graph.summary(self.root)
+        self.assertEqual(summary["unresolved_edges"], 1)
+        self.assertEqual(summary["external_edges"], 1)
+        self.assertEqual(summary["ambiguous_edges"], 0)
+
+    def test_name_defined_twice_in_other_language_resolves_within_its_own(self):
+        # "g" is defined in c.fake and in b.other: before, two candidates meant unresolved.
+        self.write("a.fake", "def f\ncall g\n")
+        self.write("c.fake", "def g\n")
+        self.write("b.other", "def g\n")
+        code_graph.update(self.root)
+        rows = code_graph.callers(self.root, "g")
+        self.assertEqual([(r["path"], r["resolved_dst"]) for r in rows], [("a.fake", "c.fake::g")])
+
+    def test_external_name_has_no_restriction(self):
+        # "ext_fn" has no definition in the graph, so a caller in any language is accepted.
+        self.write("a.fake", "def f\ncall ext_fn\n")
+        self.write("b.other", "def go\ncall ext_fn\n")
+        code_graph.update(self.root)
+        self.assertEqual(sorted(r["path"] for r in code_graph.callers(self.root, "ext_fn")),
+                         ["a.fake", "b.other"])
+
+    def test_callers_depth_two_does_not_cross_languages(self):
+        self.write("a.fake", "def target\n")
+        self.write("x.fake", "def mid\ncall target\n")
+        self.write("z.fake", "def near\ncall mid\n")
+        self.write("y.other", "def far\ncall mid\n")
+        code_graph.update(self.root)
+        rows = code_graph.callers(self.root, "target", depth=2)
+        by_level = sorted((r["level"], r["path"], r["symbol"]) for r in rows)
+        self.assertEqual(by_level, [(1, "x.fake", "mid"), (2, "z.fake", "near")])
+
+    def test_callers_level_two_from_other_language_root_stays_in_language(self):
+        self.write("a.other", "def top\n")
+        self.write("b.other", "def mid\ncall top\n")
+        self.write("c.fake", "def far\ncall mid\n")
+        self.write("d.other", "def far2\ncall mid\n")
+        code_graph.update(self.root)
+        rows = code_graph.callers(self.root, "top", depth=2)
+        self.assertEqual(sorted((r["level"], r["path"]) for r in rows),
+                         [(1, "b.other"), (2, "d.other")])
+
+    def test_callees_candidates_limited_to_caller_language(self):
+        self.write("a.fake", "def f\ncall h\n")
+        self.write("d.fake", "def h\n")
+        self.write("e.fake", "def h\n")
+        self.write("b.other", "def h\n")
+        code_graph.update(self.root)
+        rows = code_graph.callees(self.root, "f")
+        self.assertEqual(sorted(r["target"] for r in rows), ["d.fake::h", "e.fake::h"])
+        self.assertEqual({r["candidates"] for r in rows}, {2})
+
+    def test_callees_other_language_only_is_unresolved_with_zero_candidates(self):
+        self.write("a.fake", "def f\ncall h\n")
+        self.write("b.other", "def h\n")
+        code_graph.update(self.root)
+        rows = code_graph.callees(self.root, "f")
+        self.assertEqual([(r["target"], r["candidates"]) for r in rows], [(None, 0)])
+
+    def test_summary_external_and_ambiguous_add_up(self):
+        self.write("a.fake", "def f\ncall g\ncall nothing_here\n")
+        self.write("b.fake", "def g\n")
+        self.write("c.fake", "def g\n")
+        self.write("d.fake", "def h\n")
+        self.write("e.fake", "def caller\ncall h\n")
+        code_graph.update(self.root)
+        summary = code_graph.summary(self.root)
+        self.assertEqual(summary["unresolved_edges"], 2)
+        self.assertEqual(summary["external_edges"], 1)   # nothing_here
+        self.assertEqual(summary["ambiguous_edges"], 1)  # g, two candidates
+        self.assertEqual(summary["external_edges"] + summary["ambiguous_edges"],
+                         summary["unresolved_edges"])
+
+    def test_resolve_counts_match_rows(self):
+        self.write("a.fake", "def f\ncall g\n")
+        self.write("b.fake", "def g\n")
+        self.write("c.other", "def g\ncall g\n")
+        stats = code_graph.update(self.root)
+        # a.fake -> b.fake::g and c.other's own call -> c.other::g: one candidate each, both resolved
+        self.assertEqual(stats["resolved"], 2)
+        self.assertEqual(code_graph.summary(self.root)["unresolved_edges"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

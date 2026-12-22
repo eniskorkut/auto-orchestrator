@@ -390,7 +390,7 @@ class NativeCliTests(unittest.TestCase):
         self.assertTrue(any(item["decision"] == "JWT" for item in decisions))
 
     def test_codex_skill_recommends_native_execution_and_no_second_provider(self):
-        text = (Path(__file__).resolve().parents[1] / ".codex" / "skills" /
+        text = (Path(__file__).resolve().parents[1] / ".agents" / "skills" /
                 "teamwork" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("--native", text)
         self.assertIn("approve-plan", text)

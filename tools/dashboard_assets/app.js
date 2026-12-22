@@ -2719,6 +2719,7 @@
   }
 
   function platformLabel(value) {
+    if (value === 'claude') return 'Claude Code';
     return String(value || 'unknown').toUpperCase();
   }
 

@@ -30,7 +30,7 @@ questions (grill-me)".
 
 The rules below apply only to managed Teamwork (`/teamwork`) and to the engine
 subcommands. Use the local `tools/universal_teamwork.py` command. This skill is
-portable across OpenCode, Codex, Cursor and Antigravity; the same project memory
+portable across OpenCode, Codex, Cursor, Claude Code and Antigravity; the same project memory
 is used when the IDE changes.
 
 ### Rules
@@ -100,6 +100,8 @@ This is an import bridge, not a second `/grill-me` command.
   invocation; otherwise reference `.agents/skills/grill-me/SKILL.md`). Codex
   uses native plans and native subagents.
 - Cursor: skills are discovered from `.agents/skills/` and `.cursor/skills/`.
+- Claude Code: invoke this skill as `/grill-me`. The installer copies it to
+  `.claude/skills/grill-me/`, byte for byte the same as this file.
 - Antigravity: native `/teamwork-preview` and native `/grill-me` are
   authoritative. Do not install a second `grill-me` under Antigravity's skill
   roots; `ao-grill-me` is an explicit import bridge only.

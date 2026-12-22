@@ -25,6 +25,12 @@ Sihirbaz Python 3.11+, git ve IDE CLI'lerinizi kontrol eder, projeye kurar ve
 her değişiklikten önce sorar. `--dry-run` yalnızca planı yazdırır. Ayrıntılı
 kılavuz: [KURULUM.md](KURULUM.md) (Türkçe) ve [SETUP.md](SETUP.md) (İngilizce).
 
+Kurulumu yapay zekâ ajanınıza bırakmak isterseniz IDE sohbetine şunu yazın.
+`<auto-orchestrator klasörü>` yerine bu deponun klonlandığı ya da zip'ten
+açıldığı klasörü yazın:
+`<auto-orchestrator klasörü>/docs/AI_INSTALL.md dosyasını oku ve Auto-Orchestrator'ı bu projeye kur.`
+Ajan adımları [AI_INSTALL.md](AI_INSTALL.md) içinden izler ve size soruları tek tek sorar.
+
 ## 1. Ne işe yarar?
 
 - **Gereksinim netleştirme:** Riskli veya belirsiz işlerde tek seferde tek soru
@@ -52,6 +58,14 @@ kılavuz: [KURULUM.md](KURULUM.md) (Türkçe) ve [SETUP.md](SETUP.md) (İngilizc
 | **OpenCode V2** | `/teamwork`, `/grill-me`, plugin, agent'lar | Native plan + managed çalışma | Komut + skill | Canlı doğrulanmış | Arka plan child tamamlanması desteklenmez |
 | **Cursor** | agent'lar + skill + agent CLI | Protokol hazır | Skill | Simüle | Bu makinede `blocked-auth` |
 | **Antigravity** | native `/teamwork-preview`, `/grill-me` | Köprü sınırlı | Native komut | Simüle | `contract-only` |
+| **Claude Code** | `CLAUDE.md`, `.claude/skills` (`/teamwork`, `/grill-me`), MCP (`claude mcp add`), `.claude/settings.local.json` içinde gözlem hook'ları | Kurulum dosyaları ve MCP kaydı | Skill | Kurulum ve sözleşme testleri | Windows'ta bir canlı oturum (2026-12-22): alt ajan başlangıcı ve bitişi ile oturum sonu Office ekranına ulaştı |
+
+Her IDE'de `teamwork` ve `grill-me` aynı içerikle bulunur. Çağırma biçimi:
+Claude Code ve Cursor'da `/teamwork` ve `/grill-me`, Codex'te `$teamwork` ve
+`$grill-me`. OpenCode'da komut dosyaları vardır; `/teamwork` kendi yönetilen
+varsayılanını korur. Antigravity'de yerel `/grill-me` ve `teamwork` skill'i adıyla
+kullanılır. Cursor ve Codex çağrıları kendi belgelerinden alınmıştır; canlı
+çalıştırılmadı.
 
 Ayrıntılı ve makine-okunur tablo: [Capability matrix](CAPABILITY_MATRIX.md).
 Hiçbir IDE'yi başka bir IDE başlatmaz. Native child kimliği uydurulmaz.
@@ -151,6 +165,8 @@ dosyasına yazılır ve `--request-file` ile iletilir.
 `/grill-me`, riskli veya belirsiz bir işe başlamadan önce gereksinimleri
 netleştiren kalıcı bir görüşmedir. Aynı anda yalnızca bir soru sorar; sorunun
 gerekçesini, önerilen seçeneği ve alternatifleri gösterir.
+
+`task_card.py finish --status done` komutu, son `E2E:` satırı `passed` (ya da görev senaryosu `none: <neden>`) değilse alt ajan görevini tamamlandı saymaz. Bu komut yalnızca bildirilen satırı denetler; testi kendisi çalıştırmaz.
 
 Varsayılan iki rollü iş akışında Yönetici, İşçi başlatmadan önce aynı tür soruları sohbet içinde sorar; bu durumda `/grill-me` motoru çalıştırılmaz. Yönetilen `/teamwork` modunda ise yukarıdaki komutlar kullanılır. Ayrıntı için [KURULUM.md](KURULUM.md) dosyasındaki "Plan ve sorular" bölümüne bakın.
 

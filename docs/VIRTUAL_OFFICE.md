@@ -172,6 +172,23 @@ Managed completion is observed from the managed adapter stream; it is **not** a
 native stop. The inspector explicitly says that native stop is not claimed, and
 the native/unlinked evidence path is unchanged.
 
+## Claude Code agents
+
+The installer for the `claude` platform writes four observation hooks into the
+project's `.claude/settings.local.json`: `SessionStart`, `SubagentStart`,
+`SubagentStop` and `SessionEnd`. Each calls `tools/hook_bridge.py`. The hooks
+keep the user's other settings; uninstall removes only these hook entries.
+
+What is stored: opaque ids (hashes), times and the platform. What is not stored:
+prompts, messages, transcript paths and the agent type. `Stop` is not used,
+because it can fire while background subagents still run.
+
+Evidence so far: two Claude Code 2.1.355 sessions on Windows, 2026-12-22. In the
+first, the subagent start and stop and the session end were recorded. In the
+second, watched through the Office API, the subagent was `working` while it ran,
+`unknown` after its stop and `completed` after the session end. A stop is not
+proof of success. No other Claude Code behaviour has been tested live.
+
 ## Controls and accessibility
 
 - **Room chips** filter the map and the roster by department. Filtering is visual only.

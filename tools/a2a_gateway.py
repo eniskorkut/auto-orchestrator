@@ -94,6 +94,9 @@ if __package__ in (None, ""):  # run as `python tools/a2a_gateway.py`: make the 
 from tools import a2a_protocol as proto  # noqa: E402
 from tools import agent_runner, model_registry, run_owner, task_card, vault  # noqa: E402
 from tools.acp_client import DEFAULT_PERMISSION_MODE, PERMISSION_MODES  # noqa: E402
+# The E2E verdict lives in task_card (one implementation); these names stay importable from here.
+from tools.task_card import (E2E_DETAIL_LIMIT, E2E_PASSING, SUBAGENT_ROLE, e2e_problem,  # noqa: E402,F401
+                             e2e_verdict, parse_e2e_line)
 
 GATEWAY_VERSION = "1.0.0"
 CHILD_ENV_PREFIX = "AO_"
@@ -115,13 +118,6 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 CANCEL_REASONS = ("cancelled", "canceled")
 VAULT_AGENT = "a2a-gateway"
 CODE_SKILL_ID = "code-task"
-SUBAGENT_ROLE = "subagent"  # only these tasks carry an E2E verdict
-E2E_PASSING = ("passed", "not_required")  # the vault card is done only with one of these
-E2E_DETAIL_LIMIT = 200
-_E2E_MARKUP = re.compile(r"[*_`]")  # bold, italics and code marks around the E2E line
-_E2E_LEADING = re.compile(r"^[\s>#-]+")  # quote, heading and bullet marks before it
-_E2E_LINE = re.compile(r"E2E\s*:\s*(?P<state>passed|failed|not\s+run)\b(?P<rest>.*)", re.IGNORECASE)
-_DETAIL_SEPARATORS = "-\u2013\u2014:."  # hyphen, en dash, em dash, colon, full stop
 AGENT_PATH = re.compile(r"/agents/(?P<agent>[^/]+)(?P<rest>/\.well-known/agent-card\.json|/)")
 STREAMING_METHODS = (proto.METHOD_SEND_STREAMING_MESSAGE, proto.METHOD_SUBSCRIBE_TO_TASK)
 SEND_METHODS = (proto.METHOD_SEND_MESSAGE, proto.METHOD_SEND_STREAMING_MESSAGE)
@@ -238,9 +234,7 @@ def _iso_after(seconds: float) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _one_line(text: Any, limit: int) -> str:
-    flat = " ".join(str(text).split())
-    return flat if len(flat) <= limit else flat[:limit - 3] + "..."
+_one_line = task_card.one_line
 
 
 def _approval_subject(request: dict) -> str:
@@ -259,46 +253,16 @@ def _meta_str_list(metadata: dict, key: str) -> list[str]:
     return value
 
 
-def parse_e2e_line(text: Any) -> tuple[str, str] | None:
-    """The last ``E2E: passed | failed | not run`` line of a reply as (status, detail), else None.
-
-    Tolerates case, surrounding spaces, bold/italic/code marks, quote or bullet marks and
-    hyphen, en dash or em dash before the detail.
-    """
-    for raw in reversed(str(text or "").splitlines()):
-        clean = _E2E_LEADING.sub("", _E2E_MARKUP.sub("", raw).strip())
-        match = _E2E_LINE.match(clean)
-        if match is None:
-            continue
-        status = "_".join(match.group("state").lower().split())
-        detail = match.group("rest").strip().lstrip(_DETAIL_SEPARATORS).strip()
-        if not detail and status != "passed":
-            detail = "no reason given"
-        return status, _one_line(detail, E2E_DETAIL_LIMIT)
-    return None
-
-
-def e2e_verdict(text: Any, scenario: str | None) -> dict:
-    """E2E status of one subagent run: ``{"status", "detail"}``.
-
-    ``scenario`` is the task's ``e2e`` input. A ``none: <reason>`` scenario is ``not_required``
-    unless the worker reports a pass or a failure.
-    """
-    reason = task_card.e2e_reason(scenario)
-    found = parse_e2e_line(text)
-    if found is None:
-        if reason is not None:
-            return {"status": "not_required", "detail": _one_line(reason, E2E_DETAIL_LIMIT)}
-        return {"status": "not_reported", "detail": "the reply has no E2E line"}
-    status, detail = found
-    if reason is not None and status == "not_run":
-        return {"status": "not_required", "detail": _one_line(reason, E2E_DETAIL_LIMIT)}
-    return {"status": status, "detail": detail}
-
-
-def e2e_problem(verdict: dict) -> str:
-    """A verdict that does not pass, as one line that starts with the status: ``E2E not run: ...``."""
-    return f"E2E {verdict['status'].replace('_', ' ')}: {verdict['detail']}"
+def _vault_e2e(verdict: dict | None) -> str | None:
+    """The E2E status text for task_card.finish_task. None lets the card derive it (not_required)."""
+    if verdict is None:
+        return None
+    status = verdict["status"]
+    if status == "passed":
+        return "passed"
+    if status in ("failed", "not_run"):
+        return f"{status.replace('_', ' ')} - {verdict['detail']}"
+    return None  # not_reported has no status text; the summary carries the problem
 
 
 class ApprovalError(Exception):
@@ -952,13 +916,14 @@ class Gateway:
                 vault_status = "blocked"
             self._release_approvals_locked(task_id, reason="task ended")
             if rec["vault_id"]:
-                self._vault_finish(rec, rec["vault_id"], vault_status, summary)
+                self._vault_finish(rec, rec["vault_id"], vault_status, summary, e2e=_vault_e2e(e2e))
         return True
 
-    def _vault_finish(self, rec: dict, vault_id: str, status: str, summary: str) -> None:
+    def _vault_finish(self, rec: dict, vault_id: str, status: str, summary: str,
+                      e2e: str | None = None) -> None:
         """Finish the vault card. Callers hold ``self._cond`` (re-entrant) so state and card agree."""
         try:
-            task_card.finish_task(self.root, vault_id, status=status, summary=summary or None)
+            task_card.finish_task(self.root, vault_id, status=status, summary=summary or None, e2e=e2e)
         except Exception as exc:
             rec["warnings"].append(f"vault finish failed: {exc}")
             self._persist_locked(rec)

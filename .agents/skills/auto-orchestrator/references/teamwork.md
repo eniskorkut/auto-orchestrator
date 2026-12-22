@@ -58,7 +58,7 @@ process:
 
 - **OpenCode** keeps `/teamwork` and `/grill-me`. Report origin platform,
   execution provider, mode and whether execution is native or managed.
-- **Codex** uses `.codex/skills/teamwork/SKILL.md` and native subagents. Sandbox
+- **Codex** uses the shared `.agents/skills/teamwork/SKILL.md` and native subagents. Sandbox
   and approval belong to the parent session; per-agent sandbox keys are not
   claimed. There is no Codex `/teamwork` file.
 - **Cursor** uses `.cursor/agents/` for planner, implementer, tester and

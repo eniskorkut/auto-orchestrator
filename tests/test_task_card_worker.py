@@ -315,7 +315,7 @@ class WorkerCardTests(WorkerCardTestCase):
 
     def test_finishing_keeps_the_new_sections(self):
         result = self.new_task(docs=[], tests=["t1"], e2e="scenario")
-        tc.finish_task(self.root, result["task_id"], status="done", summary="ok")
+        tc.finish_task(self.root, result["task_id"], status="done", summary="ok", e2e="passed")
         note = vault.get_note(self.root, result["task_id"])
         self.assertIn("## Tests\n\n- t1", note["body"])
         self.assertIn("## E2E\n\nscenario", note["body"])

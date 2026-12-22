@@ -131,6 +131,16 @@ Cursor have no external managed-session integration in this version.
 - An unmatched stop, a different ID, or a stop with no ID leaves the task reserved. Task text, subagent type and transcript paths are never used to guess identity.
 - User-level Cursor hooks are intentionally not enabled by the global installer because their stdin does not attest a workspace. Project-local hooks are required for observation.
 
+### Claude Code
+
+**Evidence source:** project-local `.claude/settings.local.json` → `tools/hook_bridge.py` (`SessionStart`, `SubagentStart`, `SubagentStop`, `SessionEnd`), installed by `install.py --platform claude`. The hooks are observation only and print nothing to stdout. The matrix above does not have a Claude column; this section is the Claude record.
+
+- `SubagentStart` and `SubagentStop` carry `agent_id`. A stop counts only when a start with the same id was recorded in the same run. A stop with no start creates no run.
+- `SessionEnd` closes the run. `Stop` is not used, because it can fire while background subagents still run.
+- Stored: opaque hashed ids, times and platform. Not stored: prompts, messages, transcript paths or the agent type.
+- Two live sessions (Claude Code 2.1.355, Windows, 2026-12-22) recorded subagent start and stop and the session end. In the second, watched through the Office API, the subagent was `working` while it ran, `unknown` after its stop and `completed` after the session end. A stop is not proof of success.
+- Not tested live: other Claude Code versions or platforms, background subagents beyond that session, native spawn or cancel.
+
 ## Real IDE smoke tests vs simulated tests
 
 This repository's Python and Node tests replay documented hook and plugin payloads. They exercise parsing, matching, fail-closed transitions, installer behavior and UI contracts. They **do not** launch, authenticate to or drive Codex, OpenCode, Antigravity or Cursor. A green hosted test run is not native end-to-end evidence.
@@ -198,7 +208,7 @@ surface, not a live session. Statuses are `native-skill`, `native-slash`,
 
 | Platform | Entry status | Shipped surface | Binding limit |
 |---|---|---|---|
-| Codex | `native-skill` | `.codex/skills/teamwork/SKILL.md`, `.codex/agents/*.toml`; no `/teamwork` slash file | Trusted matching hook start+stop only; parent session owns sandbox/approval |
+| Codex | `native-skill` | `.agents/skills/teamwork/SKILL.md` (shared), `.codex/agents/*.toml`; no `/teamwork` slash file | Trusted matching hook start+stop only; parent session owns sandbox/approval |
 | OpenCode V2 | `plugin-command` | `/teamwork`, `/grill-me`, V2 plugin | Foreground subagent tool-call only; background dispatch is not completion |
 | Antigravity | `native-slash` | Native `/teamwork-preview` and native `/grill-me`; `ao-grill-me` for memory/contracts | Unsupported per-child binding; no second supervisor |
 | Cursor | `contract-only` | `.cursor/agents/*`, shared skill, universal CLI | Start ID only; matching stop required, no invented command file |
@@ -361,7 +371,7 @@ negative; `true` means the probe observed the positive.
 
 | Platform | Local probes | Auth probe |
 |---|---|---|
-| Codex | `shutil.which("codex")`; `codex --version`; `.codex/skills/teamwork/SKILL.md`; `.codex/agents/*.toml`; `.agents/skills/grill-me` | `codex login status`; “Logged in” ⇒ `true`, “Not logged in”/login marker ⇒ `false` |
+| Codex | `shutil.which("codex")`; `codex --version`; `.agents/skills/teamwork/SKILL.md`; `.codex/agents/*.toml`; `.agents/skills/grill-me` | `codex login status`; “Logged in” ⇒ `true`, “Not logged in”/login marker ⇒ `false` |
 | OpenCode | `shutil.which("opencode")`; `opencode --version`; `.opencode/commands/teamwork.md`; `.opencode/skills/teamwork`; `adapters/opencode-v2/auto_orchestrator.js` | `opencode auth list`; “stored”/API-key marker ⇒ `true`, “No credentials”/“not authenticated” ⇒ `false`, empty ⇒ `null` |
 | Cursor | PATH `cursor-agent`/`cursor`, `~/.local/bin/cursor-agent`, `/Applications/Cursor.app/Contents/Resources/app/bin/cursor`; `cursor agent --version` or `cursor agent --help` support check | `cursor agent --list-models` with a short timeout. Exit 0 with a model list ⇒ `true`; an “Authentication required”/login marker ⇒ `false`; timeout or unclear ⇒ `null`. No `--api-key` is passed. |
 | Antigravity | `/Applications/Antigravity.app`; PATH `antigravity` | none. No CLI ⇒ `cli_available: false`, `authenticated: null`, `lifecycle_observable: false`, `live_e2e_verified: false`; native commands are unobservable |

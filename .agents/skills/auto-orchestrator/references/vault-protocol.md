@@ -20,12 +20,19 @@ the relevant accepted decisions.
    first.
 3. Hand the printed card to the Worker as its entire briefing.
 4. Mark the work: `python tools/task_card.py start T-0007 --session <id>`.
-5. When the Worker returns, close it:
-   `python tools/task_card.py finish T-0007 --status done --summary "..."`
-   Use `--status blocked` when the work could not be completed. The command
-   records the status you pass; it does not check E2E. For tasks delegated
-   through the MCP `delegate` tool, the gateway sets the card to `done` only
-   when the E2E status is `passed` or `not_required`, otherwise to `blocked`.
+5. When the Worker returns, close it. Save the Worker's final reply to a file
+   and pass it with `--report-file` (`-` reads stdin):
+   `python tools/task_card.py finish T-0007 --status done --summary "..." --report-file reply.md`
+   `finish` reads the reply's last `E2E:` line. `done` is refused unless that
+   line says `E2E: passed`, or the task's scenario is `none: <reason>`. The
+   refusal names the E2E result, and the task and its log stay unchanged. Pass
+   `--e2e passed` instead of a reply only when you ran the E2E check yourself.
+   Use `--status blocked` when the work could not be completed; it is always
+   allowed and records the `--e2e` or reply result. The tool checks the line the
+   Worker reports. It does not run the E2E test, so check the evidence yourself.
+   `vault.py update --status done` is refused for subagent tasks. For tasks
+   delegated through the MCP `delegate` tool, the gateway applies the same rule
+   and sets the card to `done` or `blocked`.
 6. Check the evidence yourself, then review findings:
    `python tools/task_card.py review`, then for each item
    `promote <name> [--kind decision|task]` or `reject <name> --reason "..."`.
@@ -54,6 +61,12 @@ the relevant accepted decisions.
 - Only the Lead promotes inbox items. Worker output is evidence, not an accepted
   decision.
 - Accepted decisions are immutable. Change them with `supersede`, not `update`.
+- Decision links: when a new decision builds on an earlier one, create it with
+  `--depends-on <id>` (and `--related <id>` for a loose link), or add the link
+  later with `vault.py link <id> --depends-on <id>`. Before you supersede a
+  decision, run `vault.py affected <id>`; `supersede` prints the same list as
+  "Re-check". Re-check each listed decision and task. A link that closes a cycle
+  is refused.
 - A card is rebuilt from the vault on every `card` call, so re-issuing it after
   new decisions land is safe.
 

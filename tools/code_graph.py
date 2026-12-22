@@ -332,8 +332,37 @@ def _module_names(path: str) -> set[str]:
     return names
 
 
+def _indexes(con) -> tuple[dict, dict]:
+    """Lookup tables keyed by (name, extractor): module keys -> file node ids, symbol names ->
+    symbol node ids. The extractor is the one of the node's file, so names never cross languages."""
+    module_index: dict[tuple[str, str], set[str]] = {}
+    for row in con.execute(
+            "SELECT n.id AS id, n.path AS path, f.extractor AS ext FROM nodes n "
+            "JOIN files f ON f.path = n.path WHERE n.kind = 'file'").fetchall():
+        for name in _module_names(row["path"]):
+            segments = name.split(".")
+            for i in range(len(segments)):
+                module_index.setdefault((".".join(segments[i:]), row["ext"]), set()).add(row["id"])
+    name_index: dict[tuple[str, str], set[str]] = {}
+    for row in con.execute(
+            "SELECT n.id AS id, n.name AS name, f.extractor AS ext FROM nodes n "
+            "JOIN files f ON f.path = n.path WHERE n.kind != 'file'").fetchall():
+        name_index.setdefault((row["name"], row["ext"]), set()).add(row["id"])
+    return module_index, name_index
+
+
+def _candidates(dst: str, ext, module_index: dict, name_index: dict) -> set[str]:
+    """Same-extractor nodes an unresolved "mod:" or "sym:" name could point to."""
+    if dst.startswith("mod:"):
+        key = dst[len("mod:"):].lstrip(".").replace("/", ".")
+        return module_index.get((key, ext), set())
+    return name_index.get((dst[len("sym:"):], ext), set())
+
+
 def resolve(con) -> int:
-    """Set resolved_dst for "mod:" and "sym:" edges when exactly one node matches by name.
+    """Set resolved_dst for "mod:" and "sym:" edges when exactly one node of the SAME extractor
+    as the edge's source file matches by name. A Python name never resolves into a JavaScript
+    file and the other way round.
 
     Ambiguous or missing names stay unresolved (resolved_dst NULL); nothing is guessed.
     Returns the number of edges that were resolved.
@@ -341,44 +370,51 @@ def resolve(con) -> int:
     con.execute("BEGIN IMMEDIATE")
     try:
         con.execute("UPDATE edges SET resolved_dst = NULL WHERE dst LIKE 'mod:%' OR dst LIKE 'sym:%'")
-        module_index: dict[str, set[str]] = {}
-        for row in con.execute("SELECT id, path FROM nodes WHERE kind = 'file'").fetchall():
-            for name in _module_names(row["path"]):
-                segments = name.split(".")
-                for i in range(len(segments)):
-                    module_index.setdefault(".".join(segments[i:]), set()).add(row["id"])
-        name_index: dict[str, set[str]] = {}
-        for row in con.execute("SELECT id, name FROM nodes WHERE kind != 'file'").fetchall():
-            name_index.setdefault(row["name"], set()).add(row["id"])
-
-        resolved = 0
-        dsts = [r[0] for r in con.execute(
-            "SELECT DISTINCT dst FROM edges WHERE dst LIKE 'mod:%' OR dst LIKE 'sym:%'").fetchall()]
-        for dst in dsts:
-            if dst.startswith("mod:"):
-                key = dst[len("mod:"):].lstrip(".").replace("/", ".")
-                candidates = module_index.get(key, set())
-            else:
-                candidates = name_index.get(dst[len("sym:"):], set())
-            if len(candidates) != 1:
-                continue
-            target = next(iter(candidates))
-            cur = con.execute("UPDATE edges SET resolved_dst = ?, confidence = 'inferred' WHERE dst = ?",
-                              (target, dst))
-            resolved += cur.rowcount
+        module_index, name_index = _indexes(con)
+        rows = con.execute(
+            "SELECT e.rowid AS rid, e.dst AS dst, f.extractor AS ext FROM edges e "
+            "JOIN nodes n ON n.id = e.src JOIN files f ON f.path = n.path "
+            "WHERE e.dst LIKE 'mod:%' OR e.dst LIKE 'sym:%'").fetchall()
+        updates = []
+        for row in rows:
+            candidates = _candidates(row["dst"], row["ext"], module_index, name_index)
+            if len(candidates) == 1:
+                updates.append((next(iter(candidates)), row["rid"]))
+        con.executemany("UPDATE edges SET resolved_dst = ?, confidence = 'inferred' WHERE rowid = ?",
+                        updates)
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")
         raise
-    return resolved
+    return len(updates)
+
+
+def installed_paths(root) -> set[str]:
+    """Relative posix paths listed under "files" in <root>/.auto-orchestrator/install-manifest.json.
+    A missing, unreadable or malformed manifest excludes nothing."""
+    path = Path(root) / STATE_DIRNAME / "install-manifest.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, dict):
+        return set()
+    out = set()
+    for key in files:
+        if isinstance(key, str) and key.strip():
+            out.add(PurePosixPath(key.strip().replace("\\", "/")).as_posix())
+    return out
 
 
 def update(root, paths=None) -> dict:
-    """Incrementally index ``root`` (or only the given relative paths) and resolve names."""
+    """Incrementally index ``root`` (or only the given relative paths) and resolve names.
+    Files listed in the install manifest (files our installer wrote into the project) are not indexed."""
     root = Path(root).resolve()
     stats = {
         "scanned": 0, "changed": 0, "removed": 0, "skipped_no_extractor": 0,
-        "skipped": 0, "errors": 0, "resolved": 0, "unavailable": {}, "error": None,
+        "skipped": 0, "skipped_installed": 0, "errors": 0, "resolved": 0,
+        "unavailable": {}, "error": None,
     }
     if not _ORDER:
         load_default_extractors()
@@ -409,6 +445,12 @@ def update(root, paths=None) -> dict:
     if not paths:
         scope = None
         candidates = _walk(root, root)
+
+    installed = installed_paths(root)
+    if installed:
+        excluded = {rel for rel in candidates if rel in installed}
+        stats["skipped_installed"] = len(excluded)
+        candidates = [rel for rel in candidates if rel not in excluded]
 
     con = _open(root, create=True)
     try:
@@ -469,29 +511,45 @@ def _dependents(con, path: str) -> list[dict]:
 
 # ---------------------------------------------------------------- queries
 
+def _extractor_of_node(con, node_id: str):
+    row = con.execute(
+        "SELECT f.extractor AS ext FROM nodes n JOIN files f ON f.path = n.path WHERE n.id = ?",
+        (node_id,)).fetchone()
+    return None if row is None else row["ext"]
+
+
 def callers(root, name: str, depth: int = 1) -> list[dict]:
     """Symbols that call ``name`` (by name, resolved or not), up to ``depth`` levels.
 
     One row per calling symbol (deduplicated, cycle-safe). ``line`` is the first call site in
     that symbol, ``lines`` all of them. ``level`` 1 = direct callers, 2+ = callers of callers.
+
+    Language-aware: when ``name`` has definitions, a caller counts only if its file has the same
+    extractor as one of them; a name with no definition (external) has no restriction. A caller at
+    level 2+ is only accepted from files with the same extractor as the caller it calls.
     """
     depth = _check_depth(depth)
 
     def fn(con):
         rows: list[dict] = []
         seen_src: set[str] = set()
-        seen_names = {name}
-        frontier = [name]
+        def_exts = frozenset(r["ext"] for r in con.execute(
+            "SELECT f.extractor AS ext FROM nodes n JOIN files f ON f.path = n.path "
+            "WHERE n.name = ? AND n.kind != 'file'", (name,)).fetchall())
+        root_allowed = def_exts or None
+        seen_keys = {(name, root_allowed)}
+        frontier = [(name, root_allowed)]
         for level in range(1, depth + 1):
-            next_names: list[str] = []
+            next_frontier: list[tuple[str, frozenset | None]] = []
             by_src: dict[str, dict] = {}
-            for callee in frontier:
+            for callee, allowed in frontier:
                 found = con.execute(
                     """
                     SELECT e.src AS caller, e.dst AS dst, e.line AS line, e.kind AS kind,
                            e.confidence AS confidence, e.resolved_dst AS resolved_dst,
-                           n.path AS path, n.kind AS symbol_kind, n.name AS caller_name
-                    FROM edges e JOIN nodes n ON n.id = e.src
+                           n.path AS path, n.kind AS symbol_kind, n.name AS caller_name,
+                           f.extractor AS extractor
+                    FROM edges e JOIN nodes n ON n.id = e.src JOIN files f ON f.path = n.path
                     WHERE e.kind = 'calls' AND e.dst = ?
                     ORDER BY n.path, e.src, e.line
                     """,
@@ -499,6 +557,8 @@ def callers(root, name: str, depth: int = 1) -> list[dict]:
                 ).fetchall()
                 for r in found:
                     if r["caller"] in seen_src:
+                        continue
+                    if allowed is not None and r["extractor"] not in allowed:
                         continue
                     entry = by_src.get(r["caller"])
                     if entry is None:
@@ -526,10 +586,12 @@ def callers(root, name: str, depth: int = 1) -> list[dict]:
                     "kind": r["kind"],
                     "confidence": r["confidence"],
                 })
-                if not is_file and r["caller_name"] not in seen_names:
-                    seen_names.add(r["caller_name"])
-                    next_names.append(r["caller_name"])
-            frontier = next_names
+                if not is_file:
+                    key = (r["caller_name"], frozenset({r["extractor"]}))
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        next_frontier.append(key)
+            frontier = next_frontier
             if not frontier:
                 break
         return rows
@@ -544,8 +606,9 @@ def callee_of(dst: str) -> str:
 def callees(root, name: str, depth: int = 1) -> list[dict]:
     """Symbols that the symbol(s) named ``name`` call, up to ``depth`` levels.
 
-    A call resolves to its target when the core resolved it (one candidate in the project);
-    otherwise every definition with that name is listed as a candidate. Cycle-safe.
+    A call resolves to its target when the core resolved it (one candidate of the same language);
+    otherwise every definition with that name in the caller's language is listed as a candidate.
+    Cycle-safe.
     """
     depth = _check_depth(depth)
 
@@ -566,14 +629,18 @@ def callees(root, name: str, depth: int = 1) -> list[dict]:
                     """,
                     (src,),
                 ).fetchall()
+                src_ext = _extractor_of_node(con, src)
                 for c in calls:
                     callee = callee_of(c["dst"])
                     if c["resolved_dst"]:
                         targets = [c["resolved_dst"]]
+                    elif src_ext is None:
+                        targets = []
                     else:
                         targets = [r["id"] for r in con.execute(
-                            "SELECT id FROM nodes WHERE name = ? AND kind != 'file' ORDER BY path, line",
-                            (callee,))]
+                            "SELECT n.id AS id FROM nodes n JOIN files f ON f.path = n.path "
+                            "WHERE n.name = ? AND n.kind != 'file' AND f.extractor = ? "
+                            "ORDER BY n.path, n.line", (callee, src_ext))]
                     if not targets:
                         rows.append({"level": level, "caller": src, "symbol": _qualname(src),
                                      "callee": callee, "target": None, "target_file": None,
@@ -682,6 +749,25 @@ def impact_target(root, target: str, depth: int = 3) -> tuple[str, object]:
     return "symbol", symbol_impact(root, target, depth)
 
 
+def _classify_unresolved(con) -> tuple[int, int]:
+    """(external, ambiguous) counts of the unresolved "mod:"/"sym:" edges. An edge is ambiguous when
+    two or more nodes of its source file's extractor match its name, external when none does
+    (builtins, libraries). After resolve() no single-candidate edge is left unresolved."""
+    module_index, name_index = _indexes(con)
+    groups = con.execute(
+        "SELECT e.dst AS dst, f.extractor AS ext, COUNT(*) AS cnt FROM edges e "
+        "LEFT JOIN nodes n ON n.id = e.src LEFT JOIN files f ON f.path = n.path "
+        "WHERE e.resolved_dst IS NULL AND (e.dst LIKE 'mod:%' OR e.dst LIKE 'sym:%') "
+        "GROUP BY e.dst, f.extractor").fetchall()
+    external = ambiguous = 0
+    for g in groups:
+        if len(_candidates(g["dst"], g["ext"], module_index, name_index)) >= 2:
+            ambiguous += g["cnt"]
+        else:
+            external += g["cnt"]
+    return external, ambiguous
+
+
 def summary(root) -> dict:
     """Counts of files, nodes and edges, by kind and by confidence."""
     def fn(con):
@@ -691,6 +777,7 @@ def summary(root) -> dict:
         def grouped(sql):
             return {r[0]: r[1] for r in con.execute(sql).fetchall()}
 
+        external, ambiguous = _classify_unresolved(con)
         return {
             "files": count("SELECT COUNT(*) FROM files"),
             "nodes": count("SELECT COUNT(*) FROM nodes"),
@@ -699,6 +786,8 @@ def summary(root) -> dict:
             "unresolved_edges": count(
                 "SELECT COUNT(*) FROM edges WHERE resolved_dst IS NULL "
                 "AND (dst LIKE 'mod:%' OR dst LIKE 'sym:%')"),
+            "external_edges": external,
+            "ambiguous_edges": ambiguous,
             "nodes_by_kind": grouped("SELECT kind, COUNT(*) FROM nodes GROUP BY kind ORDER BY kind"),
             "edges_by_kind": grouped("SELECT kind, COUNT(*) FROM edges GROUP BY kind ORDER BY kind"),
             "edges_by_confidence": grouped(
@@ -836,7 +925,13 @@ def search_text(root, pattern: str, regex: bool = False, lang: str | None = None
 _GRAPH_CUES = re.compile(
     r"çağıran|çağır|caller|callee|who calls|kim.{0,30}çağır|etkile|impact|"
     r"what breaks|kırıl|zincir|chain|bağımlı|dependenc|depends on|refactor|"
-    r"imza|signature")
+    r"imza|signature|"
+    # change / remove impact (Turkish conditionals, English "what happens if I change X")
+    r"değiştirirs(?:em|en|e|ek)|silersem|silersek|kaldırırs(?:am|an|a|ak)|"
+    r"yeniden adlandırırs|ne bozul|neler bozul|"
+    r"what happens if (?:i|we) (?:change|remove|delete|rename)|"
+    # who uses it (Turkish kullanan/kullanıyor, English "who uses")
+    r"kim(?:ler)? (?:bunu |onu |şunu )?kullan|nerelerde kullan|nerede kullan|who uses")
 _GREP_CUES = re.compile(
     r"\berror|\bexception|traceback|stack ?trace|\blog|\bmesaj|\bmessage|"
     r"\bhata|\buyar|\bwarning|\bnerede|\bnereden|geçiyor|\bstatus|\bhttp|"
@@ -845,7 +940,9 @@ _QUOTE_RE = re.compile(r"[\"'“”‘’`][^\"'“”‘’`\n]{3,}[\"'“”�
 
 
 def _fold(text: str) -> str:
-    return text.replace("̇", "").lower()
+    """Lower-case, dropping the combining dot that Python adds to "İ" ("DEĞİŞTİRİRSEM" becomes
+    "değiştirirsem"). Dotless "ı" is kept: cues such as "çağıran" contain it."""
+    return text.lower().replace("\u0307", "")
 
 
 def advise(question: str) -> dict:
@@ -962,6 +1059,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("update", parents=[json_parent], help="index changed files and resolve names")
     p.add_argument("--paths", nargs="*", default=None, help="only these relative paths")
+    p.add_argument("--if-consented", action="store_true",
+                   help="build nothing unless consent is project or all (for hooks and agents)")
 
     sub.add_parser("status", parents=[json_parent], help="counts of files, nodes and edges")
 
@@ -998,6 +1097,13 @@ def _build_parser() -> argparse.ArgumentParser:
     group = p.add_mutually_exclusive_group()
     group.add_argument("--status", action="store_true", help="print unset, project, all or never (default)")
     group.add_argument("--set", dest="choice", choices=CONSENT_CHOICES, default=None)
+
+    p = sub.add_parser("install-hook", parents=[json_parent],
+                       help="install the post-commit/post-merge git hook (needs consent)")
+    p.add_argument("--dry-run", action="store_true", help="show what would change, write nothing")
+    p = sub.add_parser("uninstall-hook", parents=[json_parent], help="remove the graph git hook")
+    p.add_argument("--dry-run", action="store_true", help="show what would change, write nothing")
+    sub.add_parser("hook-status", parents=[json_parent], help="state of the graph git hook")
     return parser
 
 
@@ -1027,8 +1133,51 @@ def main(argv=None) -> int:
         return 2
 
 
+def _hook_command(args, root: Path) -> int:
+    """install-hook, uninstall-hook and hook-status: thin wrappers over tools/graph_hook.py."""
+    module, why = _import_bundled("graph_hook")
+    if module is None:
+        return _fail(args, f"git hook module tools/graph_hook.py is not available: {why}")
+    hook_error = getattr(module, "HookError", ValueError)
+    try:
+        if args.cmd == "install-hook":
+            status = consent_status(root)
+            if status in ("unset", "never"):
+                return _fail(args, f"refusing to install the git hook: graph consent is {status}. "
+                                   "Ask the human first (consent --status); consent --set project records a yes.")
+            data = module.install(root, dry_run=args.dry_run)
+        elif args.cmd == "uninstall-hook":
+            data = module.uninstall(root, dry_run=args.dry_run)
+        else:
+            data = module.status(root)
+    except hook_error as exc:
+        return _fail(args, str(exc))
+
+    def text():
+        hooks = data.get("hooks") or []
+        if not hooks:
+            print("(no hooks)")
+        for h in hooks:
+            print(f"{h['name']}  {h['state']}  {h['path']}")
+            if h.get("warning"):
+                print(f"  warning: {h['warning']}")
+    _emit(args, data, text)
+    return 0
+
+
 def _dispatch(args, root: Path) -> int:
+    if args.cmd in ("install-hook", "uninstall-hook", "hook-status"):
+        return _hook_command(args, root)
+
     if args.cmd == "update":
+        if args.if_consented:
+            status = consent_status(root)
+            if status in ("unset", "never"):
+                data = {"skipped": f"consent {status}"}
+                _emit(args, data, lambda: print(
+                    f"skipped: graph consent is {status}, no graph built "
+                    "(ask the human; consent --set project records a yes)"))
+                return 0
         stats = update(root, args.paths or None)
         if stats["error"]:
             return _fail(args, stats["error"])
@@ -1037,6 +1186,9 @@ def _dispatch(args, root: Path) -> int:
             print(f"scanned {stats['scanned']}, changed {stats['changed']}, removed {stats['removed']}, "
                   f"skipped {stats['skipped']} (no extractor: {stats['skipped_no_extractor']}), "
                   f"errors {stats['errors']}, resolved {stats['resolved']} edges")
+            if stats["skipped_installed"]:
+                print(f"skipped {stats['skipped_installed']} files installed by auto-orchestrator "
+                      "(listed in .auto-orchestrator/install-manifest.json)")
             for name, why in sorted(stats["unavailable"].items()):
                 print(f"unavailable extractor {name}: {why}")
         _emit(args, stats, text)
@@ -1047,7 +1199,8 @@ def _dispatch(args, root: Path) -> int:
 
         def text():
             print(f"files {data['files']}, nodes {data['nodes']}, edges {data['edges']}, "
-                  f"unresolved {data['unresolved_edges']}, with errors {data['files_with_errors']}")
+                  f"unresolved {data['unresolved_edges']} (external {data['external_edges']}, "
+                  f"ambiguous {data['ambiguous_edges']}), with errors {data['files_with_errors']}")
             print("edges by confidence: " + json.dumps(data["edges_by_confidence"]))
         _emit(args, data, text)
         return 0

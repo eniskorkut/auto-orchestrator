@@ -52,7 +52,7 @@ except ModuleNotFoundError:
         context_selector = None  # type: ignore
 
 DEFAULT_PLATFORM = os.environ.get("AO_PLATFORM", "unknown")
-NATIVE_PLATFORMS = ("opencode", "codex", "cursor", "antigravity")
+NATIVE_PLATFORMS = ("opencode", "codex", "cursor", "antigravity", "claude")
 NATIVE_OWNER_TTL = 14_400  # 4h; refreshed by owner commands and `ide heartbeat`
 IDE_HANDOFF_COMMANDS = ("status", "activate", "heartbeat", "prepare",
                         "accept", "release", "recover")
@@ -76,8 +76,8 @@ def _root(value):
 
 def _platform(args):
     value = getattr(args, "platform", None) or DEFAULT_PLATFORM
-    if value not in ("opencode", "codex", "cursor", "antigravity", "unknown"):
-        raise UniversalError("platform must be opencode, codex, cursor, antigravity or unknown")
+    if value not in ("opencode", "codex", "cursor", "antigravity", "claude", "unknown"):
+        raise UniversalError("platform must be opencode, codex, cursor, antigravity, claude or unknown")
     return value
 
 
@@ -85,8 +85,8 @@ def _native_platform(args):
     platform = _platform(args)
     if platform not in NATIVE_PLATFORMS:
         raise UniversalError(
-            "native execution requires platform opencode, codex, cursor or "
-            "antigravity")
+            "native execution requires platform opencode, codex, cursor, "
+            "antigravity or claude")
     return platform
 
 
@@ -1159,7 +1159,7 @@ def _require_ide_platform(args):
     if platform not in NATIVE_PLATFORMS:
         raise UniversalError(
             "ide commands require an explicit platform: opencode, codex, "
-            "cursor or antigravity")
+            "cursor, antigravity or claude")
     return platform
 
 

@@ -41,7 +41,7 @@ This step is part of the default workflow. It runs before any code is written, a
 4. **Important questions block work.** No code is written and no Worker starts while an important question is open. The Lead does not build several variants to avoid the question. A question is important when its answer changes behaviour, data, security, cost, a public interface or the E2E expected result. If the user says "you decide", the Lead takes the recommended option and records that the user left the choice to it. A small detail with a conventional default is not asked; the Lead names the default in the plan.
 5. **Answers become accepted decisions.** Each answer is saved as one accepted decision, so Workers can read it:
    `python tools/vault.py new-decision --title "..." --status accepted --body "..."`
-   A question that must wait is saved with `--status proposed` and accepted later with `python tools/vault.py update <id> --status accepted --body "<the answer>"` (the answer goes in the body). If an answer changes a decision that is already accepted, use `python tools/vault.py supersede <old-id> --title "..." --body "..." --set status=accepted`. The Lead passes only accepted decision ids in the task's `docs`; `task_card.py` and `delegate` refuse any other decision.
+   A question that must wait is saved with `--status proposed` and accepted later with `python tools/vault.py update <id> --status accepted --body "<the answer>"` (the answer goes in the body). If an answer changes a decision that is already accepted, use `python tools/vault.py supersede <old-id> --title "..." --body "..." --set status=accepted`. The Lead passes only accepted decision ids in the task's `docs`; `task_card.py` and `delegate` refuse any other decision. When a new decision builds on an earlier one, add `--depends-on <id>` (and `--related <id>` for a loose link). Before you supersede a decision, run `python tools/vault.py affected <old-id>` and re-check each listed decision and task.
 6. **Approval.** The Lead shows the final plan and gets the user's go-ahead when it asked any question, when the job is split into two or more tasks, or when it is risky (data loss, security, migration, public interface). A clear, small job needs no question and no approval: the Lead states the plan in one or two lines and starts.
 7. **No answer, no guess.** If the user cannot answer (for example, in a non-interactive run), the Lead does not guess. It returns the open question and stops.
 8. **Only the Lead asks.** A Worker never interviews the user. It stops as blocked, or lists an `Assumption:` line. A new gray area that a Worker finds goes back to the Lead, which asks the user.
@@ -54,7 +54,7 @@ Flow:
 4. The Lead creates each task with the brief fields (`task_card.py new --doc ... --accept ... --test ... --e2e ...`, or the MCP `delegate` inputs `docs`, `acceptance`, `tests`, `e2e`) and hands the card to the Worker.
 5. The Worker does the task. The Lead checks the result and the E2E status.
 6. On a failed result, the Lead sends the same Worker task back with the concrete failure. At most two retries, then the Lead asks the user.
-7. A task is `done` only when its E2E status is `passed` or `not_required`; otherwise it is `blocked`.
+7. A task is `done` only when its E2E status is `passed` or `not_required`; otherwise it is `blocked`. `task_card.py finish` refuses `done` for a subagent task without `E2E: passed` or `none: <reason>`; it checks the reported line, not the test itself, so the Lead still checks the evidence.
 
 Managed teamwork roles (planner, implementer, tester, reviewer, explorer and the other profiles, and the `/teamwork` modes) are opt-in. Use them only when the user explicitly asks for them or for that mode. See V7.7 below.
 
@@ -64,7 +64,7 @@ Use `python tools/code_graph.py --root .` for code navigation. Full guide: `refe
 
 - **Grep:** error-log text, exception messages, exact strings, config keys, a name already known in one file, any single-step lookup. Needs no graph.
 - **Graph:** who calls X, what X calls, what breaks if a signature changes, call chains across 3+ files, indirect impact, refactors.
-- **Consent first:** run `consent --status`. If `unset`, ask the human before any graph command; if `never`, use grep only. Never build the graph without agreement.
+- **Consent first:** run `consent --status`. If `unset`, ask the human before any graph command; if `never`, use grep only. Never build the graph without agreement. After consent, run `update`; install the commit hook (`install-hook`) only on the human's yes.
 - **Bug from a log:** grep the message, get the enclosing symbol, graph `callers` or `impact` on it, then read only the needed functions.
 - **Switch:** if grep hits span more than about 3 files and you need the relationships, use graph.
 - **Fallback:** if graph returns nothing (name not indexed, other language, dynamic call), use grep and say so. The graph is name-based: verify important graph results by reading the code.
@@ -232,14 +232,16 @@ contracts. The parent session verifies the integrated result.
 
 ### Platform entry points
 
-- **OpenCode:** `/teamwork` and `/grill-me` command files plus the V2 plugin.
+- **Every IDE:** `teamwork` and `grill-me` with the same content (ADR-0008). Call them as `/teamwork` and `/grill-me` in Claude Code and Cursor, as `$teamwork` and `$grill-me` in Codex, through the command files in OpenCode, and with the native `/grill-me` plus the `teamwork` skill by name in Antigravity. The Cursor and Codex calls come from their docs; they were not run live.
+- **Claude Code:** the `teamwork` and `grill-me` skills. Observation hooks in `.claude/settings.local.json` feed the dashboard Office view (subagent start and stop, session end); no prompts or messages are stored.
+- **OpenCode:** `/teamwork` and `/grill-me` command files plus the V2 plugin. `/teamwork` keeps its managed default.
   Report `origin_platform`, `execution_provider` and `native_or_managed`.
   Foreground tool-call spans are native evidence; managed sessions are separate
   managed evidence. Background dispatch is not child completion.
 - **Codex:** the `teamwork` skill and `.codex/agents/*.toml`. Use Codex-native
   subagent delegation. Sandbox and approval are parent-session settings; the
-  shipped agent files do not claim per-agent `sandbox_mode`. No `/teamwork`
-  slash command is shipped for Codex.
+  shipped agent files do not claim per-agent `sandbox_mode`. Codex has no
+  slash command for them; call the skills as `$teamwork` and `$grill-me`.
 - **Cursor:** `.cursor/agents/*` plus this shared skill. Planner, implementer,
   tester and reviewer roles are file contracts; no managed adapter or live
   Cursor run is claimed. Use the universal CLI for durable state.

@@ -98,7 +98,7 @@ DEFAULT_MODEL = os.environ.get("AO_TEAMWORK_MODEL",
                                "opencode-go/deepseek-v4.1-flash")
 TERMINAL_RUNS = ("passed", "failed", "cancelled")
 HEARTBEAT_STALE_SECONDS = 300.0
-NATIVE_PLATFORMS = ("opencode", "codex", "cursor", "antigravity")
+NATIVE_PLATFORMS = ("opencode", "codex", "cursor", "antigravity", "claude")
 APPROVAL_DIR = "approvals"
 RECOVERY_STATES = {
     "active", "runner_disconnected", "reconciling", "orphaned",
@@ -766,13 +766,13 @@ def start(args, *, initialize: bool = True,
             if platform not in NATIVE_PLATFORMS:
                 raise ChatError(
                     "native execution requires platform opencode, codex, "
-                    "cursor or antigravity")
+                    "cursor, antigravity or claude")
             # The deterministic planner only knows the two managed provider
             # identifiers; the native plan is rewritten below so no provider
             # process is implied or launched.
             provider = "codex" if platform == "codex" else "opencode"
         elif provider is None:
-            if platform in ("codex", "cursor", "antigravity"):
+            if platform in ("codex", "cursor", "antigravity", "claude"):
                 raise ChatError(
                     f"no managed execution adapter is selected for {platform}; "
                     "use `start --native` for the platform's native subagents, "
@@ -1190,7 +1190,7 @@ def main(argv=None) -> int:
     start_p.add_argument("--native", action="store_true")
     start_p.add_argument("--origin-platform", default="unknown",
                          choices=["opencode", "codex", "cursor",
-                                  "antigravity", "unknown"])
+                                  "antigravity", "claude", "unknown"])
     sub.add_parser("request-path")
     for name in ("status", "agents", "milestones", "cancel", "resume"):
         command = sub.add_parser(name)

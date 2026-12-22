@@ -27,7 +27,11 @@ An agent never builds the graph before the human agrees.
    1. Only this project (recommended)  2. Every project I open  3. No"
    In a non-interactive run, do not ask: return the open question and stop.
 3. If it prints `never`, use grep only.
-4. After consent, run `update` before and after a task so the graph is current.
+4. After consent (`project` or `all`), run `update` so the graph is current. Then ask the human:
+   "Refresh the code graph at each commit?" If yes, run `install-hook`; if no, do not install it.
+   The hook runs `update --if-consented` after each commit and merge. It keeps the existing hook
+   content. `uninstall-hook` removes it; `hook-status` shows whether it is installed.
+   Run `update` again before and after a task when the hook is not installed.
 
 Set the answer with `consent --set project|all|never`.
 
@@ -65,7 +69,14 @@ python tools/code_graph.py --root DIR <command>
 - `symbols PATH`: list the symbols defined in one file.
 - `consent --status | --set project|all|never`: read or store the consent answer.
 - `update`: build or refresh the graph incrementally (unchanged files are skipped).
+  `update --if-consented` does nothing unless consent is `project` or `all`.
 - `status`: show graph state.
+- `install-hook`, `uninstall-hook`, `hook-status`: manage the commit hook block
+  (`post-commit` and `post-merge`). Run `install-hook` only after consent and only
+  on the human's yes.
+
+The MCP tools `code_grep` and `code_graph` offer the same searches to IDE agents.
+`code_graph` refreshes the graph itself after consent; the CLI does not.
 
 Add `--json` to a query command when another tool or script will parse the output.
 

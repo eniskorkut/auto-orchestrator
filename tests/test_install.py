@@ -55,7 +55,8 @@ class InstallerTests(unittest.TestCase):
                 (self.dest/f'.cursor/agents/auto_{role}.md').is_file(), role)
             self.assertTrue(
                 (self.dest/f'.agents/agents/auto_{role}.md').is_file(), role)
-        self.assertTrue((self.dest/'.codex/skills/teamwork/SKILL.md').exists())
+        self.assertTrue((self.dest/'.agents/skills/teamwork/SKILL.md').exists())
+        self.assertFalse((self.dest/'.codex/skills/teamwork/SKILL.md').exists())
         self.assertTrue((self.dest/'.opencode/skills/teamwork/SKILL.md').exists())
         self.assertTrue((self.dest/'tools/perf.py').exists())
         source = ROOT/'.agents/skills/web-research'
@@ -568,8 +569,28 @@ class ModelVaultInstallTests(unittest.TestCase):
         self.assertIn('.env', lines)
         for line in IGNORE_LINES:
             self.assertEqual(lines.count(line), 1, line)
+        self.assertEqual(lines.count('.claude/settings.local.json'), 1)
         results = dict(self.call(platform='opencode'))
         self.assertEqual(results['.gitignore'], 'unchanged')
+
+    def test_gitignore_claude_settings_line_is_added_and_removed_keeping_user_lines(self):
+        gitignore = self.dest / '.gitignore'
+        gitignore.write_text('.env\n.auto-orchestrator/\n'
+                             '.auto-orchestrator/*\n'
+                             '!.auto-orchestrator/project.json\n'
+                             '!.auto-orchestrator/models.toml\n'
+                             'dist/\n', encoding='utf-8')
+        self.call(platform='codex')
+        lines = gitignore.read_text().splitlines()
+        self.assertIn('.claude/settings.local.json', lines)
+        self.assertIn('.env', lines)
+        self.assertIn('dist/', lines)
+        uninstall(self.dest)
+        remaining = gitignore.read_text().splitlines()
+        self.assertNotIn('.claude/settings.local.json', remaining)
+        self.assertNotIn('.auto-orchestrator/*', remaining)
+        self.assertIn('.env', remaining)
+        self.assertIn('dist/', remaining)
 
     def test_gitignore_uninstall_keeps_user_lines_after_upgrade(self):
         gitignore = self.dest / '.gitignore'
