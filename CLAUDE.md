@@ -24,3 +24,11 @@ The canonical definition is in `.agents/skills/auto-orchestrator/SKILL.md`, sect
 - The lead writes each E2E test as exact steps with a concrete expected result (for example, "run X, expect `108.00 TL`"), clarifies any ambiguous Markdown rule before delegating (asking the owner if needed), and checks the `Assumption:` lines before accepting a result.
 - `none: <reason>` is the only E2E value without a scenario, and only for docs or read-only tasks.
 - There is no separate reviewer or explorer agent. Other profiles (planner, implementer, tester, reviewer, explorer) and the `/teamwork` modes run only when the owner explicitly asks for them.
+
+## Pushing to main without CI
+
+Standing request from the project owner: always push to `main` without CI.
+
+- Push directly to `main`; do not open a pull request and do not wait for CI.
+- Put `[skip ci]` in the commit message of the last (head) commit of every push.
+- Skipped CI checks nothing, so run the relevant tests locally before pushing and report any failure.
