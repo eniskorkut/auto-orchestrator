@@ -30,7 +30,7 @@ The agent asks one question at a time. Steps and commands: [docs/AI_INSTALL.md](
 ## What it is
 
 Auto-Orchestrator is a local coordination layer for IDE-native coding agents. It
-gives **OpenCode V2, Codex, Cursor and Google Antigravity** one shared workflow
+gives **OpenCode V2, Codex, Cursor, Google Antigravity and Claude Code** one shared workflow
 for requirements, planning, file ownership, native dispatch, verification and
 continuity — without hosting a model, proxying provider traffic or launching
 another IDE.

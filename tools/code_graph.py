@@ -287,6 +287,10 @@ def _index_file(con, root: Path, rel: str, stats: dict) -> bool:
     extractor = get_for(rel)
     if extractor is None:
         stats["skipped_no_extractor"] += 1
+        if os.path.splitext(rel)[1].lower() in _BY_EXT:
+            # Registered but unavailable here (e.g. tree-sitter missing): keep the rows another Python indexed.
+            stats["unavailable_files"] += 1
+            return True
         return False
     full = root / rel
     try:
@@ -414,7 +418,7 @@ def update(root, paths=None) -> dict:
     stats = {
         "scanned": 0, "changed": 0, "removed": 0, "skipped_no_extractor": 0,
         "skipped": 0, "skipped_installed": 0, "errors": 0, "resolved": 0,
-        "unavailable": {}, "error": None,
+        "unavailable": {}, "unavailable_files": 0, "error": None,
     }
     if not _ORDER:
         load_default_extractors()
@@ -1191,6 +1195,9 @@ def _dispatch(args, root: Path) -> int:
                       "(listed in .auto-orchestrator/install-manifest.json)")
             for name, why in sorted(stats["unavailable"].items()):
                 print(f"unavailable extractor {name}: {why}")
+            if stats["unavailable_files"]:
+                print(f"kept the last indexed data of {stats['unavailable_files']} file(s) "
+                      "(files never indexed have none); they are not refreshed until the extractor is available")
         _emit(args, stats, text)
         return 0
 

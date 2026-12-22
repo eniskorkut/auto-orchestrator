@@ -322,7 +322,7 @@ class GatewayBackedTests(unittest.TestCase):
         result = self.bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "say hi",
                                                     "files": ["a.py"]})
         self.assertFalse(result["isError"])
-        task_id = result["structuredContent"]["taskId"]
+        task_id = result["_meta"]["auto-orchestrator/data"]["taskId"]
         self.assertTrue(text_of(result).startswith(f"task {task_id} "))
         task = self.wait_done(task_id)
         self.assertEqual(task["metadata"]["depth"], 1)
@@ -333,8 +333,8 @@ class GatewayBackedTests(unittest.TestCase):
         result = bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "say hi",
                                                "wait": True, "wait_seconds": 60})
         self.assertFalse(result["isError"])
-        self.assertEqual(result["structuredContent"]["state"], "TASK_STATE_COMPLETED")
-        self.assertTrue(result["structuredContent"]["finished"])
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["state"], "TASK_STATE_COMPLETED")
+        self.assertTrue(result["_meta"]["auto-orchestrator/data"]["finished"])
         self.assertIn("fake result for codex.subagent", text_of(result))
 
     def test_delegate_passes_model_and_effort_to_executor(self):
@@ -351,27 +351,27 @@ class GatewayBackedTests(unittest.TestCase):
                                                     "wait": True, "wait_seconds": 3})
         self.assertFalse(result["isError"])
         self.assertIn("not finished after 3s", text_of(result))
-        self.assertFalse(result["structuredContent"]["finished"])
+        self.assertFalse(result["_meta"]["auto-orchestrator/data"]["finished"])
         self.assertEqual(self.clock.sleeps, [0.5, 1.0, 1.5])
         self.executor.gate.set()
 
     def test_task_status_reports_state_and_result(self):
         task_id = self.bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "x"})[
-            "structuredContent"]["taskId"]
+            "_meta"]["auto-orchestrator/data"]["taskId"]
         self.wait_done(task_id)
         result = self.bridge.call_tool("task_status", {"to": "codex.subagent", "task_id": task_id})
         self.assertFalse(result["isError"])
-        self.assertEqual(result["structuredContent"]["state"], "TASK_STATE_COMPLETED")
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["state"], "TASK_STATE_COMPLETED")
         self.assertIn("fake result for codex.subagent", text_of(result))
 
     def test_cancel_running_task_then_cancel_again_is_error(self):
         self.executor.gate = threading.Event()
         task_id = self.bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "x"})[
-            "structuredContent"]["taskId"]
+            "_meta"]["auto-orchestrator/data"]["taskId"]
         self.assertTrue(wait_until(lambda: len(self.executor.calls) >= 1))
         cancelled = self.bridge.call_tool("cancel_task", {"to": "codex.subagent", "task_id": task_id})
         self.assertFalse(cancelled["isError"])
-        self.assertEqual(cancelled["structuredContent"]["state"], "TASK_STATE_CANCELED")
+        self.assertEqual(cancelled["_meta"]["auto-orchestrator/data"]["state"], "TASK_STATE_CANCELED")
         again = self.bridge.call_tool("cancel_task", {"to": "codex.subagent", "task_id": task_id})
         self.assertTrue(again["isError"])
         self.assertIn("-32002", text_of(again))
@@ -597,15 +597,15 @@ class BridgeApprovalTests(unittest.TestCase):
         worker.join(20)
         self.assertFalse(worker.is_alive())
         self.assertFalse(outcome["isError"])
-        self.assertEqual(outcome["structuredContent"]["state"], proto.TASK_STATE_COMPLETED)
-        self.assertTrue(outcome["structuredContent"]["finished"])
+        self.assertEqual(outcome["_meta"]["auto-orchestrator/data"]["state"], proto.TASK_STATE_COMPLETED)
+        self.assertTrue(outcome["_meta"]["auto-orchestrator/data"]["finished"])
         self.assertIn("approved=True", text_of(outcome))
 
     def test_wait_deadline_while_waiting_says_a_human_must_approve(self):
         result = self.bridge.call_tool("delegate", {"to": "codex.subagent", "e2e": E2E, "goal": "run the suite",
                                                     "wait": True, "wait_seconds": 1})
         self.assertFalse(result["isError"])
-        data = result["structuredContent"]
+        data = result["_meta"]["auto-orchestrator/data"]
         self.assertEqual(data["state"], proto.TASK_STATE_INPUT_REQUIRED)
         self.assertFalse(data["finished"])
         text = text_of(result)
@@ -613,14 +613,14 @@ class BridgeApprovalTests(unittest.TestCase):
         self.assertIn("dashboard", text)
         self.assertIn("cannot approve its own request", text)
         status = self.bridge.call_tool("task_status", {"to": "codex.subagent", "task_id": data["taskId"]})
-        self.assertEqual(status["structuredContent"]["state"], proto.TASK_STATE_INPUT_REQUIRED)
+        self.assertEqual(status["_meta"]["auto-orchestrator/data"]["state"], proto.TASK_STATE_INPUT_REQUIRED)
         self.assertIn("dashboard", text_of(status))
         self.gw.decide_approval(self.pending()[0]["id"], "deny")
         self.executor.proceed.set()
         self.assertTrue(wait_until(lambda: proto.is_terminal(
             self.gw._tasks[data["taskId"]]["state"])), "task did not finish after the decision")
         final = self.bridge.call_tool("task_status", {"to": "codex.subagent", "task_id": data["taskId"]})
-        self.assertEqual(final["structuredContent"]["state"], proto.TASK_STATE_COMPLETED)
+        self.assertEqual(final["_meta"]["auto-orchestrator/data"]["state"], proto.TASK_STATE_COMPLETED)
         self.assertIn("approved=False", text_of(final))
 
 

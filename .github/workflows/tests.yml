@@ -23,11 +23,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Install pytest and tree-sitter for the graph tests
+        shell: bash
+        run: python -m pip install pytest tree-sitter tree-sitter-javascript tree-sitter-typescript
       - name: Unit and integration tests
         shell: bash
         run: |
           set -o pipefail
           python -m unittest discover -s tests -v 2>&1 | tee unittest.log
+      - name: Code graph tests (pytest)
+        shell: bash
+        run: python -m pytest -q tests/test_code_graph_nav.py
       - name: Capture failure diagnostics
         if: failure()
         shell: bash

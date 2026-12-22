@@ -132,8 +132,12 @@ the whole package.
 - No type inference: calls made through variables of unknown type, callbacks,
   and dynamic dispatch may be missing.
 - Python is parsed with the stdlib `ast` module.
-- JavaScript and TypeScript need the optional tree-sitter install
-  (`python -m pip install --user tree-sitter tree-sitter-javascript tree-sitter-typescript`).
-  Without it, `update` still works and reports that tree-sitter is missing.
+- JavaScript and TypeScript need the optional tree-sitter install in a dedicated venv, because
+  `pip install --user` fails on Homebrew and uv Pythons (PEP 668):
+  `python3 -m venv ~/.auto-orchestrator/graph-venv` then
+  `~/.auto-orchestrator/graph-venv/bin/python -m pip install tree-sitter tree-sitter-javascript tree-sitter-typescript`
+  (Windows: `py -3.11 -m venv "$HOME\.auto-orchestrator\graph-venv"`, then `Scripts\python.exe`).
+  Run `update` and `install-hook` with that Python. A Python without tree-sitter keeps the last indexed
+  JS/TS data and reports that those files were not refreshed. See `docs/GRAPH.md`.
 - Other languages are not in the graph. For them, use grep.
 - Benchmark evidence is limited; see `docs/CODE_NAVIGATION.md`.

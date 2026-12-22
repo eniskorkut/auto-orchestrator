@@ -202,13 +202,13 @@ class DelegateE2ETests(GatewayFixture):
         result = self.delegate()
         self.assertFalse(result["isError"], text_of(result))
         self.assertIn("E2E: passed", text_of(result))
-        self.assertEqual(result["structuredContent"]["e2e"], {"status": "passed", "detail": ""})
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["e2e"], {"status": "passed", "detail": ""})
         prompt = self.executor.calls[-1]["prompt"]
         self.assertIn("## Read first\n- docs/notes.md\n", prompt)
         self.assertIn("## Tests\n- python3 -m unittest tests.test_login\n", prompt)
         self.assertIn(f"## E2E test\n{E2E}\n", prompt)
         self.assertIn("login returns 200", prompt)
-        self.assertEqual(self.vault_status(result["structuredContent"]["taskId"]), "done")
+        self.assertEqual(self.vault_status(result["_meta"]["auto-orchestrator/data"]["taskId"]), "done")
 
     def test_each_reply_status_is_reported_in_text_structure_and_vault(self):
         cases = [
@@ -222,20 +222,20 @@ class DelegateE2ETests(GatewayFixture):
                 self.executor.reply = reply
                 result = self.delegate()
                 self.assertFalse(result["isError"])
-                self.assertEqual(result["structuredContent"]["state"], proto.TASK_STATE_COMPLETED)
-                self.assertEqual(result["structuredContent"]["e2e"], {"status": status, "detail": detail})
+                self.assertEqual(result["_meta"]["auto-orchestrator/data"]["state"], proto.TASK_STATE_COMPLETED)
+                self.assertEqual(result["_meta"]["auto-orchestrator/data"]["e2e"], {"status": status, "detail": detail})
                 line = f"E2E: {status} - {detail}" if detail else f"E2E: {status}"
                 self.assertIn(line, text_of(result))
-                self.assertEqual(self.vault_status(result["structuredContent"]["taskId"]), vault_status)
+                self.assertEqual(self.vault_status(result["_meta"]["auto-orchestrator/data"]["taskId"]), vault_status)
 
     def test_none_scenario_reports_not_required_and_is_done(self):
         self.executor.reply = "renamed the helper"
         result = self.delegate(e2e="none: rename only, no user-visible change", docs=[], tests=[],
                                acceptance=[])
-        self.assertEqual(result["structuredContent"]["e2e"],
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["e2e"],
                          {"status": "not_required", "detail": "rename only, no user-visible change"})
         self.assertIn("E2E: not_required - rename only, no user-visible change", text_of(result))
-        self.assertEqual(self.vault_status(result["structuredContent"]["taskId"]), "done")
+        self.assertEqual(self.vault_status(result["_meta"]["auto-orchestrator/data"]["taskId"]), "done")
         self.assertIn("Not required: rename only, no user-visible change", self.executor.calls[-1]["prompt"])
 
     def test_wait_false_reports_pending_then_task_status_reports_the_verdict(self):
@@ -243,14 +243,14 @@ class DelegateE2ETests(GatewayFixture):
         self.executor.reply = "fixed\nE2E: passed"
         result = self.delegate(wait=False)
         self.assertFalse(result["isError"])
-        self.assertIsNone(result["structuredContent"]["e2e"])
+        self.assertIsNone(result["_meta"]["auto-orchestrator/data"]["e2e"])
         self.assertIn("E2E: pending", text_of(result))
-        task_id = result["structuredContent"]["taskId"]
+        task_id = result["_meta"]["auto-orchestrator/data"]["taskId"]
         self.executor.gate.set()
         self.assertTrue(wait_until(lambda: proto.is_terminal(
             self.client.get_task("codex.subagent", task_id)["status"]["state"])))
         status = self.bridge().call_tool("task_status", {"to": "codex.subagent", "task_id": task_id})
-        self.assertEqual(status["structuredContent"]["e2e"], {"status": "passed", "detail": ""})
+        self.assertEqual(status["_meta"]["auto-orchestrator/data"]["e2e"], {"status": "passed", "detail": ""})
         self.assertIn("E2E: passed", text_of(status))
 
     def test_orchestrator_summary_has_no_e2e_line(self):
@@ -258,7 +258,7 @@ class DelegateE2ETests(GatewayFixture):
         result = self.delegate(to="codex.orchestrator", e2e="Run the plan", docs=[], tests=[],
                                acceptance=[])
         self.assertFalse(result["isError"])
-        self.assertIsNone(result["structuredContent"]["e2e"])
+        self.assertIsNone(result["_meta"]["auto-orchestrator/data"]["e2e"])
         self.assertNotIn("E2E:", text_of(result))
 
 
@@ -298,8 +298,8 @@ class PermanentEndToEndTests(GatewayFixture):
             "wait": True, "wait_seconds": 60,
         })
         self.assertFalse(result["isError"], text_of(result))
-        self.assertEqual(result["structuredContent"]["state"], proto.TASK_STATE_COMPLETED)
-        self.assertEqual(result["structuredContent"]["e2e"], {"status": "passed", "detail": ""})
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["state"], proto.TASK_STATE_COMPLETED)
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["e2e"], {"status": "passed", "detail": ""})
         self.assertIn("E2E: passed", text_of(result))
         self.assertEqual(len(self.executor.calls), 1)
         prompt = self.executor.calls[0]["prompt"]
@@ -307,7 +307,7 @@ class PermanentEndToEndTests(GatewayFixture):
         self.assertIn("## Read first\n- docs/notes.md\n", prompt)
         self.assertIn(f"## E2E test\n{E2E}\n", prompt)
         self.assertIn("## Worker rules", prompt)
-        self.assertEqual(self.vault_status(result["structuredContent"]["taskId"]), "done")
+        self.assertEqual(self.vault_status(result["_meta"]["auto-orchestrator/data"]["taskId"]), "done")
         self.assertEqual(vault.get_note(self.root, "T-0001")["meta"]["status"], "done")
 
     def test_real_stdio_run_without_an_e2e_line_leaves_the_card_blocked(self):
@@ -317,7 +317,7 @@ class PermanentEndToEndTests(GatewayFixture):
             "docs": ["docs/notes.md"], "wait": True, "wait_seconds": 60,
         })
         self.assertFalse(result["isError"], text_of(result))
-        self.assertEqual(result["structuredContent"]["e2e"],
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["e2e"],
                          {"status": "not_reported", "detail": "the reply has no E2E line"})
         self.assertIn("E2E: not_reported - the reply has no E2E line", text_of(result))
         self.assertEqual(vault.get_note(self.root, "T-0001")["meta"]["status"], "blocked")
@@ -369,9 +369,9 @@ class DecisionDocDelegateTests(GatewayFixture):
         self.executor.reply = "exported\nE2E: passed"
         result = self.delegate(docs=[adr])
         self.assertFalse(result["isError"], text_of(result))
-        self.assertEqual(result["structuredContent"]["e2e"], {"status": "passed", "detail": ""})
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["e2e"], {"status": "passed", "detail": ""})
         self.assertIn(f"get {adr}", self.executor.calls[-1]["prompt"])
-        self.assertEqual(self.vault_status(result["structuredContent"]["taskId"]), "done")
+        self.assertEqual(self.vault_status(result["_meta"]["auto-orchestrator/data"]["taskId"]), "done")
 
     def test_task_id_in_docs_is_allowed_whatever_its_status(self):
         path = vault.write_note(self.root, "task", "Earlier export work", "## Goal\n\nEarlier export.",

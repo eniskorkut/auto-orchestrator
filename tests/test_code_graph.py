@@ -403,5 +403,73 @@ class LanguageScopedTests(GraphTestCase):
         self.assertEqual(code_graph.summary(self.root)["unresolved_edges"], 0)
 
 
+class FlakyExtractor(FakeExtractor):
+    """Fake extractor whose availability a test can switch off, like a missing tree-sitter."""
+
+    name = "flaky"
+    extensions = (".flaky",)
+
+    def __init__(self):
+        self.up = True
+
+    def available(self):
+        return (self.up, "tree-sitter not installed")
+
+
+class UnavailableExtractorTests(GraphTestCase):
+    def setUp(self):
+        super().setUp()
+        self.flaky = FlakyExtractor()
+        code_graph.register(self.flaky)
+
+    def test_rows_kept_when_extractor_becomes_unavailable(self):
+        self.write("a.flaky", "def f\n")
+        self.write("b.flaky", "def g\n")
+        self.update()
+        self.flaky.up = False
+        stats = self.update()
+        self.assertEqual(stats["removed"], 0)
+        self.assertEqual(stats["unavailable_files"], 2)
+        self.assertEqual(stats["skipped_no_extractor"], 2)
+        self.assertEqual(stats["unavailable"], {"flaky": "tree-sitter not installed"})
+        self.assertEqual(len(code_graph.file_symbols(self.root, "a.flaky")), 1)
+        self.assertEqual(len(code_graph.file_symbols(self.root, "b.flaky")), 1)
+        self.assertEqual(code_graph.summary(self.root)["files"], 2)
+
+    def test_deleted_file_dropped_while_extractor_unavailable(self):
+        self.write("a.flaky", "def f\n")
+        self.write("b.flaky", "def g\n")
+        self.update()
+        self.flaky.up = False
+        (self.root / "a.flaky").unlink()
+        stats = self.update()
+        self.assertEqual(stats["removed"], 1)
+        self.assertEqual(stats["unavailable_files"], 1)
+        self.assertEqual(code_graph.file_symbols(self.root, "a.flaky"), [])
+        self.assertEqual(len(code_graph.file_symbols(self.root, "b.flaky")), 1)
+
+    def test_change_made_while_unavailable_is_reindexed_when_available(self):
+        self.write("a.flaky", "def f\n")
+        self.update()
+        self.flaky.up = False
+        self.write("a.flaky", "def f\ndef h\n")
+        stats = self.update()
+        self.assertEqual(stats["changed"], 0)
+        self.assertEqual(len(code_graph.file_symbols(self.root, "a.flaky")), 1)
+        self.flaky.up = True
+        stats = self.update()
+        self.assertEqual(stats["changed"], 1)
+        self.assertEqual(len(code_graph.file_symbols(self.root, "a.flaky")), 2)
+
+    def test_unregistered_extension_is_not_counted_as_unavailable(self):
+        self.write("a.flaky", "def f\n")
+        self.write("readme.txt", "hello\n")
+        self.update()
+        self.flaky.up = False
+        stats = self.update()
+        self.assertEqual(stats["unavailable_files"], 1)
+        self.assertEqual(stats["skipped_no_extractor"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

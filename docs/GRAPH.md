@@ -52,12 +52,36 @@ any dot-directory, files over 1 MiB, binary files. Files that the installer put 
 
 ## JS/TS (optional)
 
+Homebrew, uv and other system-managed Pythons refuse `pip install --user` (PEP 668,
+`externally-managed-environment`). Use a dedicated virtual environment instead.
+
+macOS / Linux:
+
 ```
-python -m pip install --user tree-sitter tree-sitter-javascript tree-sitter-typescript
+python3 -m venv ~/.auto-orchestrator/graph-venv
+~/.auto-orchestrator/graph-venv/bin/python -m pip install tree-sitter tree-sitter-javascript tree-sitter-typescript
 ```
 
-Without these, `update` still works and reports `tree-sitter-js: tree-sitter not installed`.
-Verified on Windows 11 (tree-sitter 0.27.0, javascript 0.25.0, typescript 0.23.2): imports such as
+Windows (PowerShell):
+
+```
+py -3.11 -m venv "$HOME\.auto-orchestrator\graph-venv"
+& "$HOME\.auto-orchestrator\graph-venv\Scripts\python.exe" -m pip install tree-sitter tree-sitter-javascript tree-sitter-typescript
+```
+
+Run `update` and `install-hook` with that Python. The hook records the Python that installed it and
+tries it first. Register the MCP bridge with the same Python (add `--apply` to run it):
+
+```
+~/.auto-orchestrator/graph-venv/bin/python tools/code_graph.py --root <project> update
+~/.auto-orchestrator/graph-venv/bin/python tools/code_graph.py --root <project> install-hook
+~/.auto-orchestrator/graph-venv/bin/python tools/mcp_bridge.py register --platform <IDE> --root <project> --python ~/.auto-orchestrator/graph-venv/bin/python
+```
+
+A Python without tree-sitter keeps the last indexed JS/TS data and reports that those files were not
+refreshed. Without tree-sitter at all, `update` still works and reports `tree-sitter-js: tree-sitter not installed`.
+Verified on macOS (Darwin 27.3, Python 3.15, tree-sitter 0.27.0, javascript 0.25.0, typescript 0.23.2) and on
+Windows 11 (tree-sitter 0.27.0, javascript 0.25.0, typescript 0.23.2): imports such as
 `./utils/fmt.js` resolve to `fmt.ts`, and calls resolve to the defining method.
 
 ## Known limit: name-based resolution

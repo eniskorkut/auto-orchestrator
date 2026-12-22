@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools import code_graph as cg
 from tools import mcp_bridge as mb
@@ -77,14 +78,14 @@ class CodeGrepTests(_Isolated):
     def test_grep_regex_and_lang_filter(self):
         result = self.call("code_grep", pattern=r"def [fg]\(", regex=True, lang="py")
         self.assertFalse(result["isError"])
-        self.assertEqual(result["structuredContent"]["total"], 2)
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["total"], 2)
         ts_only = self.call("code_grep", pattern="def f", lang="ts")
         self.assertEqual(self.text(ts_only), "no matches")
 
     def test_grep_limit_reports_truncation(self):
         result = self.call("code_grep", pattern="def", limit=1)
         self.assertFalse(result["isError"])
-        self.assertTrue(result["structuredContent"]["truncated"])
+        self.assertTrue(result["_meta"]["auto-orchestrator/data"]["truncated"])
         self.assertIn("showing 1 of 2 matches", self.text(result))
 
     def test_grep_excludes_tests_when_asked(self):
@@ -105,7 +106,7 @@ class CodeGraphConsentTests(_Isolated):
         self.assertIn("consent --set", text)
         self.assertFalse(self.db_exists())
         self.assertFalse(cg.project_consent_path(self.root).exists())
-        self.assertEqual(result["structuredContent"]["consent"], "unset")
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["consent"], "unset")
 
     def test_unset_applies_to_every_graph_action(self):
         for args in ({"action": "find", "name": "f"}, {"action": "callees", "name": "g"},
@@ -124,17 +125,17 @@ class CodeGraphConsentTests(_Isolated):
     def test_advise_needs_no_consent_and_builds_nothing(self):
         result = self.call("code_graph", action="advise", question="who calls f?")
         self.assertFalse(result["isError"])
-        self.assertEqual(result["structuredContent"]["tool"], "graph")
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["tool"], "graph")
         self.assertFalse(self.db_exists())
         grep = self.call("code_graph", action="advise", question="the error message 'boom'")
-        self.assertEqual(grep["structuredContent"]["tool"], "grep")
+        self.assertEqual(grep["_meta"]["auto-orchestrator/data"]["tool"], "grep")
 
     def test_project_consent_callers_finds_g(self):
         self.set_consent("project")
         result = self.call("code_graph", action="callers", name="f")
         self.assertFalse(result["isError"])
         self.assertIn("g", self.text(result))
-        self.assertEqual(result["structuredContent"]["total"], 1)
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["total"], 1)
         self.assertTrue(self.db_exists())
 
     def test_project_consent_find_callees_and_impact(self):
@@ -154,14 +155,14 @@ class CodeGraphConsentTests(_Isolated):
         self.assertTrue((self.home / ".auto-orchestrator" / "graph-consent.json").exists())
         result = self.call("code_graph", action="callers", name="f")
         self.assertIn("g", self.text(result))
-        self.assertEqual(result["structuredContent"]["consent"], "all")
+        self.assertEqual(result["_meta"]["auto-orchestrator/data"]["consent"], "all")
 
     def test_graph_rows_are_capped(self):
         self.set_consent("project")
         body = "".join(f"def h{i}():\n    f()\n\n\n" for i in range(35))
         (self.root / "many.py").write_text(body, encoding="utf-8")
         result = self.call("code_graph", action="callers", name="f")
-        data = result["structuredContent"]
+        data = result["_meta"]["auto-orchestrator/data"]
         self.assertEqual(data["total"], 36)
         self.assertTrue(data["truncated"])
         self.assertIn("showing 30 of 36 rows", self.text(result))
@@ -196,6 +197,65 @@ class CodeNavArgumentTests(_Isolated):
         self.assertError("code_graph", action="callers", name="f", depth=6)
         self.assertError("code_graph", action="callers", name="f", depth="2")
         self.assertFalse(self.db_exists())
+
+
+class ToolResultShapeTests(_Isolated):
+    """The answer is plain text in content; machine data is only under _meta (never structuredContent)."""
+
+    def test_results_with_data_never_send_structured_content(self):
+        self.set_consent("project")
+        results = [
+            self.call("code_grep", pattern="def f"),
+            self.call("code_grep", pattern="no_such_text_anywhere"),
+            self.call("code_graph", action="callers", name="f"),
+            self.call("code_graph", action="callers", name="no_such_symbol"),
+            self.call("code_graph", action="advise", question="who calls f?"),
+        ]
+        for result in results:
+            self.assertNotIn("structuredContent", result)
+            self.assertEqual(result["content"][0]["type"], "text")
+            self.assertIn("auto-orchestrator/data", result["_meta"])
+
+    def test_grep_hit_file_and_line_are_in_the_text(self):
+        result = self.call("code_grep", pattern="def f")
+        self.assertIn("a.py:1", self.text(result))
+        self.assertNotIn("structuredContent", result)
+
+    def test_unset_consent_question_is_in_the_text(self):
+        result = self.call("code_graph", action="callers", name="f")
+        self.assertIn(mb.GRAPH_QUESTION, self.text(result))
+        self.assertNotIn("structuredContent", result)
+
+
+class UnavailableNoteTests(_Isolated):
+    def test_unavailable_files_add_one_note_line(self):
+        self.set_consent("project")
+        self.call("code_graph", action="callers", name="f")  # build the graph for real first
+        stats = {"error": None, "unavailable_files": 2,
+                 "unavailable": {"javascript": "tree-sitter missing",
+                                 "typescript": "tree-sitter-typescript missing"}}
+        with mock.patch.object(cg, "update", return_value=stats):
+            result = self.call("code_graph", action="callers", name="f")
+        self.assertFalse(result["isError"])
+        notes = [line for line in self.text(result).splitlines() if line.startswith("note: ")]
+        self.assertEqual(notes, ["note: 2 file(s) were not refreshed: tree-sitter missing; "
+                                 "tree-sitter-typescript missing"])
+
+    def test_note_is_added_when_the_query_has_no_results(self):
+        self.set_consent("project")
+        self.call("code_graph", action="callers", name="f")
+        stats = {"error": None, "unavailable_files": 1, "unavailable": {"javascript": "tree-sitter missing"}}
+        with mock.patch.object(cg, "update", return_value=stats):
+            result = self.call("code_graph", action="callers", name="no_such_symbol")
+        self.assertEqual(self.text(result), "no results\nnote: 1 file(s) were not refreshed: tree-sitter missing")
+
+    def test_no_note_when_nothing_was_unavailable(self):
+        self.set_consent("project")
+        self.call("code_graph", action="callers", name="f")
+        stats = {"error": None, "unavailable_files": 0, "unavailable": {}}
+        with mock.patch.object(cg, "update", return_value=stats):
+            result = self.call("code_graph", action="callers", name="f")
+        self.assertNotIn("note:", self.text(result))
 
 
 class ToolListTests(unittest.TestCase):

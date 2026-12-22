@@ -43,7 +43,7 @@ Ajan adımları [AI_INSTALL.md](AI_INSTALL.md) içinden izler ve size soruları 
   kaydeder. Alt ajanı kendisi başlatmaz.
 - **Doğrulama:** Testleri gerçekten çalıştırır, sonucu commit/plan/kontrat ve
   görevle ilişkilendirir; HMAC imzalı ve tek kullanımlık bir makbuz üretir.
-- **Süreklilik:** Codex, OpenCode, Cursor ve Antigravity arasında proje
+- **Süreklilik:** Codex, OpenCode, Cursor, Antigravity ve Claude Code arasında proje
   hafızasını, kararları, açık soruları ve devir durumunu taşır.
 - **Görünürlük:** Dashboard'da run, görev, doğrulama, sahiplik ve bilinmeyen
   durumları gösterir. Kanıt görünümleri salt-okunurdur; iki yazma işlemi vardır:

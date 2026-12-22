@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools import git_memory_hook, graph_hook
 
@@ -270,6 +273,63 @@ class GraphHookTests(unittest.TestCase):
         self.assertIn("will not run", by_name["post-commit"]["warning"])
         self.assertNotIn("warning", by_name["post-merge"])
         self.assertEqual(path.read_text(encoding="utf-8").splitlines().count("exit 0"), 1)
+
+    def test_block_starts_with_the_running_interpreter_path(self):
+        odd = "/opt/my dir/it's/python3"
+        with mock.patch.object(sys, "executable", odd):
+            graph_hook.install(self.root)
+            body = graph_hook.block_body()
+        text = self.hook("post-commit").read_text(encoding="utf-8")
+        self.assertIn("for c in '/opt/my dir/it'\"'\"'s/python3' python3.11", text)
+        line = next(line for line in body.splitlines() if line.startswith("  for c in "))
+        if os.name != "nt":
+            script = line.strip()[:-len("; do")] + '; do printf "%s\\n" "$c"; break; done'
+            out = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+            self.assertEqual(out.stdout, odd + "\n")
+
+    def test_backslashes_become_forward_slashes_and_empty_executable_uses_fallbacks(self):
+        with mock.patch.object(sys, "executable", "C:\\Python311\\python.exe"):
+            self.assertIn("for c in C:/Python311/python.exe python3.11",
+                          graph_hook.block_body())
+        with mock.patch.object(sys, "executable", ""):
+            self.assertIn("for c in python3.11 python3 python py;", graph_hook.block_body())
+
+    def test_new_interpreter_updates_block_and_same_one_is_unchanged(self):
+        with mock.patch.object(sys, "executable", "/opt/py-a/python3"):
+            self.assertEqual(self.states(graph_hook.install(self.root)),
+                             {"post-commit": "installed", "post-merge": "installed"})
+        with mock.patch.object(sys, "executable", "/opt/py-b/python3"):
+            self.assertEqual(self.states(graph_hook.install(self.root)),
+                             {"post-commit": "updated", "post-merge": "updated"})
+            text = self.hook("post-commit").read_text(encoding="utf-8")
+            self.assertIn("/opt/py-b/python3", text)
+            self.assertNotIn("/opt/py-a/python3", text)
+            self.assertEqual(self.states(graph_hook.install(self.root)),
+                             {"post-commit": "unchanged", "post-merge": "unchanged"})
+
+    @unittest.skipIf(os.name == "nt", "POSIX sh only")
+    def test_hook_runs_without_python_on_path(self):
+        if sys.version_info < (3, 11):
+            self.skipTest("the stub needs Python 3.11+ (sys.executable)")
+        log = self.write_stub()
+        graph_hook.install(self.root)
+        bin_dir = Path(self.temp.name) / "bin"
+        bin_dir.mkdir()
+        for tool in ("git", "sh"):
+            found = shutil.which(tool)
+            self.assertIsNotNone(found)
+            os.symlink(found, bin_dir / tool)
+        self.assertIsNone(shutil.which("python3.11", path=str(bin_dir)))
+        env = {"PATH": str(bin_dir), "HOME": self.temp.name}
+        (self.root / "a.txt").write_text("a.txt", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "a.txt"], check=True,
+                       env=env, capture_output=True)
+        result = subprocess.run(
+            ["git", "-C", str(self.root), *GIT_ID, "commit", "-m", "a.txt"],
+            capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(log.read_text(encoding="utf-8").splitlines()[0]),
+                         ["--root", ".", "update", "--if-consented"])
 
     def test_warning_absent_for_plain_hook_and_for_exit_after_block(self):
         result = graph_hook.install(self.root)

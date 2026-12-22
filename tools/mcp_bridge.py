@@ -10,9 +10,11 @@ Protocol facts, checked against the official specification (fetched 2026-12-18):
   https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle
 * stdio transport (newline-delimited UTF-8 JSON-RPC, no embedded newlines, stdout only for
   protocol messages, stderr for logs): https://modelcontextprotocol.io/specification/2025-11-25/basic/transports
-* Tools (tools/list, tools/call, content / isError / structuredContent, unknown tool -> -32602,
+* Tools (tools/list, tools/call, content / isError / _meta, unknown tool -> -32602,
   tool execution errors -> result with isError true):
   https://modelcontextprotocol.io/specification/2025-11-25/server/tools
+  Results are plain text in content; machine data is under _meta (key auto-orchestrator/data).
+  structuredContent is never sent (see _tool_result).
 * Revisions: https://modelcontextprotocol.io/specification/2025-11-25/changelog lists 2025-06-18
   as the revision before 2025-11-25. No newer revision was found at fetch time.
 
@@ -102,10 +104,15 @@ def _rpc_error(req_id: Any, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+META_DATA_KEY = "auto-orchestrator/data"
+
+
 def _tool_result(text: str, *, error: bool = False, data: dict | None = None) -> dict:
+    """The readable answer goes in content[0].text. Machine data goes in _meta, never structuredContent:
+    Claude Code shows the model only structuredContent when it is present, which hid the text answer."""
     result: dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": bool(error)}
     if data is not None:
-        result["structuredContent"] = data
+        result["_meta"] = {META_DATA_KEY: data}
     return result
 
 
@@ -483,6 +490,17 @@ def _callee_line(row: dict) -> str:
             f"({target})  [{_tag(row)}]")
 
 
+def _unavailable_note(stats: dict) -> str:
+    """One line when code_graph.update could not refresh some JS/TS files (no tree-sitter in that Python)."""
+    count = stats.get("unavailable_files", 0)
+    if not isinstance(count, int) or count <= 0:
+        return ""
+    reasons = stats.get("unavailable") or {}
+    values = reasons.values() if isinstance(reasons, dict) else reasons
+    reason = "; ".join(str(value) for value in values) or "unknown reason"
+    return f"note: {count} file(s) were not refreshed: {reason}"
+
+
 def _graph_text(rows: list, render: Callable[[dict], str], action: str, consent: str) -> tuple[str, dict]:
     """Render graph rows capped at GRAPH_ROW_LIMIT, with the total and a truncation note."""
     if not rows:
@@ -492,6 +510,8 @@ def _graph_text(rows: list, render: Callable[[dict], str], action: str, consent:
     if truncated:
         lines.append(f"showing {GRAPH_ROW_LIMIT} of {len(rows)} rows; use a smaller depth or a more specific name")
     body, cut = _truncate("\n".join(lines))
+    if cut:
+        body += "\n[truncated]"
     return body, {"action": action, "total": len(rows), "truncated": truncated or cut, "consent": consent}
 
 
@@ -782,6 +802,8 @@ class Bridge:
             lines.append(f"showing {len(matches)} of {total} matches; raise limit (max {GREP_MAX_LIMIT}) "
                          "or narrow the pattern")
         body, truncated = _truncate("\n".join(lines))
+        if truncated:
+            body += "\n[truncated]"
         return body, {"total": total, "shown": len(matches), "truncated": result["truncated"] or truncated}
 
     def _code_graph(self, args: dict) -> tuple[str, dict]:
@@ -809,9 +831,11 @@ class Bridge:
         if stats["error"]:
             raise BridgeError(stats["error"])
         try:
-            return self._graph_query(action, name, depth, consent)
+            text, data = self._graph_query(action, name, depth, consent)
         except (code_graph.GraphMissing, code_graph.GraphStale) as exc:
             raise BridgeError(str(exc)) from None
+        note = _unavailable_note(stats)
+        return (f"{text}\n{note}" if note else text), data
 
     def _graph_query(self, action: str, name: str, depth: int, consent: str) -> tuple[str, dict]:
         root = self.root
@@ -845,6 +869,8 @@ class Bridge:
         if truncated:
             parts.append(f"showing up to {GRAPH_ROW_LIMIT} rows per section; use a smaller depth")
         body, cut = _truncate("\n".join(parts))
+        if cut:
+            body += "\n[truncated]"
         return body, {"action": action, "total": len(data["direct"]) + len(data["indirect"]),
                       "truncated": truncated or cut, "consent": consent}
 

@@ -142,6 +142,8 @@ discovers the gateway from that file and returns a `start:` hint when it is miss
 `list_agents`, `delegate`, `task_status`, `cancel_task`, `vault_search`,
 `vault_note`, `inbox_add`, `models_status`, `code_grep`, `code_graph`.
 
+Tool results are plain text in `content`, which is what the IDE shows the model. Machine data (task id, state, counts, consent) is under `_meta` (key `auto-orchestrator/data`). `structuredContent` is never sent: Claude Code shows the model only `structuredContent` when it is present, so a text answer next to it was lost.
+
 `code_grep` searches project text (literal by default) and reports the enclosing symbol. It needs no
 graph. `code_graph` takes `action` = `find`, `callers`, `callees`, `impact` or `advise`. It needs the
 human's graph consent. While consent is `unset` it builds nothing and returns the question; with `never`

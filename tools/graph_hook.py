@@ -11,32 +11,43 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 BEGIN = "# auto-orchestrator:code-graph:begin"
 END = "# auto-orchestrator:code-graph:end"
 NAMES = ("post-commit", "post-merge")
 POSIX_SHELLS = ("sh", "bash", "dash", "ksh", "zsh")
-BLOCK_BODY = "\n".join([
-    BEGIN,
-    "(",
-    "  ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0",
-    "  cd \"$ROOT\" || exit 0",
-    "  [ -f tools/code_graph.py ] || exit 0",
-    "  PY=",
-    "  for c in python3.11 python3 python py; do",
-    "    if \"$c\" -c \"import sys; sys.exit(sys.version_info < (3, 11))\" >/dev/null 2>&1; then",
-    "      PY=$c",
-    "      break",
-    "    fi",
-    "  done",
-    "  [ -n \"$PY\" ] || exit 0",
-    "  \"$PY\" tools/code_graph.py --root . update --if-consented </dev/null >/dev/null 2>&1 || true",
-    ") || true",
-    END,
-])
-BLOCK = BLOCK_BODY + "\n"
+FALLBACK_PYTHONS = ("python3.11", "python3", "python", "py")
+
+
+def block_body() -> str:
+    """The managed block. The interpreter that runs install-hook is tried first (absolute path,
+    quoted for POSIX sh), so a GUI git client with a bare system Python still finds tree-sitter."""
+    python = (sys.executable or "").replace("\\", "/")
+    candidates = ([shlex.quote(python)] if python else []) + list(FALLBACK_PYTHONS)
+    return "\n".join([
+        BEGIN,
+        "(",
+        "  ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0",
+        "  cd \"$ROOT\" || exit 0",
+        "  [ -f tools/code_graph.py ] || exit 0",
+        "  PY=",
+        "  for c in " + " ".join(candidates) + "; do",
+        "    if \"$c\" -c \"import sys; sys.exit(sys.version_info < (3, 11))\" >/dev/null 2>&1; then",
+        "      PY=$c",
+        "      break",
+        "    fi",
+        "  done",
+        "  [ -n \"$PY\" ] || exit 0",
+        "  \"$PY\" tools/code_graph.py --root . update --if-consented </dev/null >/dev/null 2>&1 || true",
+        ") || true",
+        END,
+    ])
+
+
 SHEBANG = "#!/bin/sh\n"
 EMPTY_SHELL = ("", "#!/bin/sh", "#!/usr/bin/env sh")
 TOP_LEVEL_EXIT = re.compile(r"^exit(\s+\d+)?$")
@@ -137,17 +148,18 @@ def _warning(text: str | None) -> str | None:
 
 def _install_text(existing: str | None, name: str) -> tuple[str, str]:
     if existing is None or not existing.strip():
-        return "installed", SHEBANG + BLOCK
+        return "installed", SHEBANG + block_body() + "\n"
     _check_interpreter(existing, name)
     if BEGIN in existing or END in existing:
         _check_markers(existing, name)
+        body = block_body()
         updated = re.sub(re.escape(BEGIN) + r".*?" + re.escape(END),
-                         lambda match: BLOCK_BODY, existing, flags=re.DOTALL)
+                         lambda match: body, existing, flags=re.DOTALL)
         return ("unchanged" if updated == existing else "updated"), updated
     prefix = existing
     if not prefix.endswith("\n"):
         prefix += "\n"
-    return "installed", prefix + BLOCK
+    return "installed", prefix + block_body() + "\n"
 
 
 def _uninstall_text(text: str, name: str) -> tuple[str, str | None]:
