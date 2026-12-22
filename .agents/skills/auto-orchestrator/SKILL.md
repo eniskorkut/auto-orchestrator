@@ -58,6 +58,17 @@ Flow:
 
 Managed teamwork roles (planner, implementer, tester, reviewer, explorer and the other profiles, and the `/teamwork` modes) are opt-in. Use them only when the user explicitly asks for them or for that mode. See V7.7 below.
 
+## Code navigation (grep vs graph)
+
+Use `python tools/code_graph.py --root .` for code navigation. Full guide: `references/code-navigation.md`.
+
+- **Grep:** error-log text, exception messages, exact strings, config keys, a name already known in one file, any single-step lookup. Needs no graph.
+- **Graph:** who calls X, what X calls, what breaks if a signature changes, call chains across 3+ files, indirect impact, refactors.
+- **Consent first:** run `consent --status`. If `unset`, ask the human before any graph command; if `never`, use grep only. Never build the graph without agreement.
+- **Bug from a log:** grep the message, get the enclosing symbol, graph `callers` or `impact` on it, then read only the needed functions.
+- **Switch:** if grep hits span more than about 3 files and you need the relationships, use graph.
+- **Fallback:** if graph returns nothing (name not indexed, other language, dynamic call), use grep and say so. The graph is name-based: verify important graph results by reading the code.
+
 ## Decision policy
 
 1. Classify as **small** (one isolated change, little uncertainty: one Worker, or a trivial single-step edit by the Lead) or **split** (2+ independent tasks: one Worker per task).

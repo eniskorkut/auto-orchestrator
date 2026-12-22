@@ -32,6 +32,12 @@ GUIDANCE = '''<!-- auto-orchestrator:begin -->
 
 For non-trivial development tasks, consult `.agents/skills/auto-orchestrator/SKILL.md` and follow its two-role workflow. The Lead (orchestrator) reads the project Markdown (`.vault/` decisions and tasks, relevant docs), explores the code itself and decides whether the job is small or must be split. Each Worker (subagent) gets ONE task with its related Markdown files, acceptance criteria, tests and one E2E scenario; the Worker runs the tests and the E2E scenario and ends its reply with `E2E: passed`, `E2E: failed - <reason>` or `E2E: not run - <reason>`. Workers start no agents. There is no separate reviewer or explorer by default. Run Workers in parallel only on disjoint files, at most three at a time. Follow the skill's context, file-ownership and verification rules. Do not delegate trivial work, fabricate timing data or claim unverified time savings. If subagents are unavailable, complete serially and mention the limitation. Subagents inherit the active model unless Codex-specific configuration says otherwise.
 <!-- auto-orchestrator:end -->'''
+# Claude Code pointer block for the project CLAUDE.md. It uses the same markers
+# as AGENTS.md, so the same preserve/replace/remove logic applies to it.
+CLAUDE_POINTER = '''<!-- auto-orchestrator:begin -->
+## Auto-Orchestrator (installed)
+For non-trivial work, follow the two-role workflow in `.claude/skills/auto-orchestrator/SKILL.md`. For code navigation, read `.claude/skills/auto-orchestrator/references/code-navigation.md`: grep for exact strings and error text, and use `python tools/code_graph.py --root . callers|impact NAME` for relationships. Ask the human for graph consent first (`consent --status`).
+<!-- auto-orchestrator:end -->'''
 MODEL_SETTING = {
     'inherit': '[agents]\nenabled = true\nmax_concurrent_threads_per_session = 3\n',
 }
@@ -64,12 +70,16 @@ V80_MODULES = ('native_dispatch.py', 'verification_receipt.py',
 # V8.2 model registry, setup wizard, vault and ACP-first runner.
 V82_MODULES = ('model_registry.py', 'model_setup.py', 'vault.py',
                'acp_client.py', 'agent_runner.py', 'task_card.py')
+CODE_NAV_MODULES = ('code_graph.py', 'graph_types.py', 'graph_python.py',
+                    'graph_treesitter.py')
+ALL_PLATFORMS = ('codex', 'opencode', 'antigravity', 'cursor', 'claude')
 # Installer-generated runtime and integration files may be upgraded in place
 # only while the manifest still proves the file is ours. Everything else keeps
 # the conservative opt-in rule.
 MANAGED_PREFIXES = (
     'tools/',
     '.agents/skills/',
+    '.claude/skills/',
     '.agents/agents/',
     '.codex/agents/',
     '.codex/skills/',
@@ -97,6 +107,7 @@ def _prunable_for_selection(relative: str, selected: set[str]) -> bool:
         ('.opencode/', 'opencode'),
         ('.cursor/', 'cursor'),
         ('.gemini/', 'antigravity'),
+        ('.claude/', 'claude'),
     )
     for prefix, platform in owners:
         if relative.startswith(prefix):
@@ -197,7 +208,7 @@ def write_file(dest: Path, text: str, dry_run: bool, force: bool = False,
     return 'updated' if existed else 'created'
 
 
-def patch_guidance(dest: Path, dry_run: bool) -> str:
+def patch_guidance(dest: Path, dry_run: bool, block: str = GUIDANCE) -> str:
     if dest.exists():
         old = dest.read_text(encoding='utf-8')
         if old.count(START) != old.count(END) or old.count(START) > 1:
@@ -205,12 +216,12 @@ def patch_guidance(dest: Path, dry_run: bool) -> str:
         if START in old:
             prefix = old[:old.index(START)]
             suffix = old[old.index(END) + len(END):]
-            new = prefix + GUIDANCE + suffix
+            new = prefix + block + suffix
         else:
-            new = old.rstrip() + '\n\n' + GUIDANCE + '\n'
+            new = old.rstrip() + '\n\n' + block + '\n'
     else:
         old = ''
-        new = GUIDANCE + '\n'
+        new = block + '\n'
     if old == new:
         return 'unchanged'
     if not dry_run:
@@ -351,6 +362,9 @@ def _runtime_sources() -> list[Path]:
     # handoff module on the same optional basis.
     sources.extend(ROOT/'tools'/name for name in V761_MODULES + V77_MODULES + V78_MODULES + V80_MODULES + V82_MODULES
                    if (ROOT/'tools'/name).is_file())
+    # Code navigation (ADR-0005): the graph/grep CLI and its extractors ship to
+    # every platform. references/code-navigation.md ships with the skill.
+    sources.extend(ROOT/'tools'/name for name in CODE_NAV_MODULES)
     return sources
 
 
@@ -415,7 +429,7 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
     target = target.resolve()
     if vault_central is not None:
         vault = True
-    selected = {'codex','opencode','antigravity','cursor'} if platform == 'all' else {platform}
+    selected = set(ALL_PLATFORMS) if platform == 'all' else {platform}
     sets = list(models_set or [])
     if codex_model == 'luna-max':
         sets.append(LUNA_ALIAS_SET)
@@ -463,6 +477,15 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
 
     outputs: list[tuple[Path, str]] = [
         (destination(source), rendered(source, target)) for source in sources]
+    if 'claude' in selected:
+        # Claude Code reads skills under .claude/skills/. Same files as the
+        # shared .agents copy (SKILL.md and references), different root.
+        skill_root = ROOT/'.agents/skills/auto-orchestrator'
+        claude_skill = target/'.claude/skills/auto-orchestrator'
+        claude_sources = [skill_root/'SKILL.md',
+                          *sorted((skill_root/'references').glob('*.md'))]
+        outputs.extend((claude_skill/source.relative_to(skill_root),
+                        rendered(source, target)) for source in claude_sources)
     web_research_root = ROOT/'.agents/skills/web-research'
     executable_modes = {
         destination(source): source.stat().st_mode & 0o777
@@ -513,6 +536,9 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
     guard_dest(target,target/'AGENTS.md')
     guard_dest(target,target/'.gitignore')
     guard_dest(target, manifest_path)
+    claude_md = target/'CLAUDE.md'
+    if 'claude' in selected:
+        guard_dest(target, claude_md)
     if vault:
         guard_dest(target, target / '.vault')
     if 'codex' in selected and conf.exists():
@@ -525,6 +551,12 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
         s=g.read_text(encoding='utf-8')
         if s.count(START)!=s.count(END) or s.count(START)>1:
             raise Conflict(f'Invalid markers in {g}; nothing changed.')
+    if 'claude' in selected and claude_md.exists():
+        if not claude_md.is_file():
+            raise Conflict(f'Not a normal file: {claude_md}')
+        s=claude_md.read_text(encoding='utf-8')
+        if s.count(START)!=s.count(END) or s.count(START)>1:
+            raise Conflict(f'Invalid markers in {claude_md}; nothing changed.')
 
     if pending_models and not dry_run:
         model_registry.write_scope(pending_models[0], pending_models[1])
@@ -580,6 +612,9 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
     ignore_had_lines = all(line in ignore_lines for line in IGNORE_LINES)
     guidance_state = patch_guidance(g, dry_run)
     results.append(('AGENTS.md', guidance_state))
+    claude_md_existed = claude_md.is_file()
+    if 'claude' in selected:
+        results.append(('CLAUDE.md', patch_guidance(claude_md, dry_run, CLAUDE_POINTER)))
     results.append(('.gitignore', patch_ignore(ignore_path, dry_run)))
 
     new_files = dict(old_files)
@@ -599,6 +634,11 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
     guidance_created = set(manifest.get('guidance_created', []))
     if not g_existed:
         guidance_created.add('AGENTS.md')
+    if 'claude' in selected:
+        if claude_md.is_file() or not dry_run:
+            new_guidance.add('CLAUDE.md')
+        if not claude_md_existed:
+            guidance_created.add('CLAUDE.md')
     old_gitignore = manifest.get('gitignore')
     old_gitignore = old_gitignore if isinstance(old_gitignore, dict) else {}
     gitignore_info = {
@@ -705,7 +745,7 @@ def uninstall(target: Path, dry_run: bool = False) -> list[tuple[str, str]]:
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--target',required=True,type=Path)
-    p.add_argument('--platform',choices=['all','codex','opencode','antigravity','cursor'],default='all')
+    p.add_argument('--platform',choices=['all',*ALL_PLATFORMS],default='all')
     p.add_argument('--codex-model',choices=list(CODEX_MODEL_CHOICES),default='registry',help='registry (default): render [agents] subagent model from .auto-orchestrator/models.toml (inherit when no codex subagent is configured); luna-max is deprecated (writes codex.subagent=gpt-6-luna:max to the project models.toml)')
     p.add_argument('--models-set',action='append',default=[],metavar='PLATFORM.ROLE=MODEL[:EFFORT]',help='set a model in the project .auto-orchestrator/models.toml before rendering (repeatable; validated against the CLI model list)')
     p.add_argument('--skip-models',action='store_true',help='do not run the model setup wizard after install')
@@ -750,7 +790,7 @@ def main(argv=None):
     return 0
 
 def _selected_platforms(platform):
-    return {'codex','opencode','antigravity','cursor'} if platform=='all' else {platform}
+    return set(ALL_PLATFORMS) if platform=='all' else {platform}
 
 def _stdin_is_tty():
     stream=sys.stdin

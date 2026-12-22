@@ -5,30 +5,50 @@ The core never parses code itself. Languages are supported by extractors (the co
 tools/graph_types.py) that call ``register``. The store is a derived cache at
 ``<root>/.auto-orchestrator/graph/graph.db``; it can be deleted and rebuilt from the sources.
 
+Graph queries (callers, callees, impact, find, symbols, status) need a graph.db and never create
+one. ``grep`` and ``advise`` need no graph at all. Consent state lives in
+``<root>/.auto-orchestrator/graph/consent.json`` and, for "all", in ``~/.auto-orchestrator/graph-consent.json``
+(the home directory can be overridden with the AUTO_ORCHESTRATOR_HOME environment variable).
+
 Stdlib only. Paths are stored as posix paths relative to the project root.
 """
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import hashlib
 import importlib
 import json
 import os
+import re
 import sqlite3
 import sys
 from collections import deque
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 STATE_DIRNAME = ".auto-orchestrator"
 MAX_FILE_BYTES = 1024 * 1024
 BINARY_PROBE_BYTES = 8192
+MAX_TEXT_CHARS = 200
 SKIP_DIRS = frozenset({
     ".git", "node_modules", ".auto-orchestrator", ".vault", "__pycache__",
     "venv", ".venv", "dist", "build",
 })
 DEFAULT_EXTRACTOR_MODULES = ("graph_python", "graph_treesitter")
+LANG_CHOICES = ("py", "ts", "js")
+LANG_SUFFIXES = {
+    "py": (".py",),
+    "ts": (".ts", ".tsx"),
+    "js": (".js", ".jsx", ".mjs", ".cjs"),
+}
+TEST_DIR_NAMES = frozenset({"tests", "test", "__tests__"})
+TEST_NAME_SUFFIXES = (
+    ".test.ts", ".test.tsx", ".test.js", ".test.jsx",
+    ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx", "_test.py",
+)
+CONSENT_CHOICES = ("project", "all", "never")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -43,13 +63,15 @@ CREATE TABLE IF NOT EXISTS nodes (
     kind TEXT NOT NULL,
     name TEXT NOT NULL,
     path TEXT NOT NULL,
-    line INTEGER NOT NULL DEFAULT 0
+    line INTEGER NOT NULL DEFAULT 0,
+    end_line INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS edges (
     src TEXT NOT NULL,
     dst TEXT NOT NULL,
     kind TEXT NOT NULL,
     confidence TEXT NOT NULL,
+    line INTEGER NOT NULL DEFAULT 0,
     resolved_dst TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);
@@ -59,10 +81,21 @@ CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
 CREATE INDEX IF NOT EXISTS idx_nodes_path ON nodes(path);
 """
 
+
+class GraphMissing(RuntimeError):
+    """No graph.db for this root. Queries say so and never create one."""
+
+
+class GraphStale(RuntimeError):
+    """graph.db was written by another schema version. Queries do not touch it; update rebuilds it."""
+
+
 # ---------------------------------------------------------------- registry
 
 _BY_EXT: dict[str, object] = {}
 _ORDER: list[object] = []
+_LOAD_ERRORS: dict[str, str] = {}
+_defaults_loaded = False
 
 
 def register(extractor) -> None:
@@ -79,8 +112,11 @@ def extractors() -> list:
 
 
 def clear_registry() -> None:
+    global _defaults_loaded
     _BY_EXT.clear()
     _ORDER.clear()
+    _LOAD_ERRORS.clear()
+    _defaults_loaded = False
 
 
 def get_for(path) -> object | None:
@@ -92,12 +128,32 @@ def get_for(path) -> object | None:
     return extractor if ok else None
 
 
-def load_default_extractors() -> None:
-    """Register the bundled extractor modules if they exist (optional, never an error)."""
-    for mod_name in DEFAULT_EXTRACTOR_MODULES:
+def _import_bundled(mod_name: str) -> tuple[object | None, str]:
+    """Import a bundled extractor module. When this core is imported as a package member
+    (tools.code_graph) the package-qualified name is tried first; when it runs as a script or
+    tools/ is on sys.path, the bare name. Returns (module, "") or (None, reasons)."""
+    names = [f"{__package__}.{mod_name}"] if __package__ else []
+    names.append(mod_name)
+    reasons = []
+    for full_name in names:
         try:
-            module = importlib.import_module(mod_name)
-        except ImportError:
+            return importlib.import_module(full_name), ""
+        except ImportError as exc:
+            reasons.append(f"{full_name}: {exc}")
+    return None, "; ".join(reasons)
+
+
+def load_default_extractors() -> None:
+    """Register the bundled extractor modules (once). A module that cannot be imported is
+    recorded in _LOAD_ERRORS; update() reports it when no extractor at all is registered."""
+    global _defaults_loaded
+    if _defaults_loaded:
+        return
+    _defaults_loaded = True
+    for mod_name in DEFAULT_EXTRACTOR_MODULES:
+        module, why = _import_bundled(mod_name)
+        if module is None:
+            _LOAD_ERRORS[mod_name] = why
             continue
         register_all = getattr(module, "register_all", None)
         if callable(register_all):
@@ -110,25 +166,44 @@ def db_path(root) -> Path:
     return Path(root) / STATE_DIRNAME / "graph" / "graph.db"
 
 
-def _open(root) -> sqlite3.Connection:
+def _schema_version(con) -> str | None:
+    has_meta = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").fetchone()
+    if has_meta is None:
+        return None
+    row = con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    return None if row is None else row[0]
+
+
+def _open(root, create: bool = True) -> sqlite3.Connection:
+    """Open graph.db. ``create=True`` (update) builds or rebuilds it; ``create=False`` (queries)
+    raises GraphMissing or GraphStale and leaves the file alone."""
     path = db_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not create and not path.exists():
+        raise GraphMissing(f"no code graph at {path}")
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(path), timeout=10, isolation_level=None)
     con.row_factory = sqlite3.Row
-    con.executescript(_SCHEMA)
-    row = con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-    if row is None:
-        con.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
-    elif row[0] != SCHEMA_VERSION:
-        # The graph is a cache: a different schema is rebuilt from the sources.
+    version = _schema_version(con)
+    if version is not None and version != SCHEMA_VERSION:
         con.close()
+        if not create:
+            raise GraphStale(f"graph.db at {path} was built by an older version of the tool")
+        # The graph is a cache: a different schema is rebuilt from the sources.
         path.unlink()
-        return _open(root)
+        return _open(root, create=True)
+    if version is None and not create:
+        con.close()
+        raise GraphMissing(f"no code graph at {path}")
+    con.executescript(_SCHEMA)
+    if version is None:
+        con.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
     return con
 
 
 def _query(root, fn):
-    con = _open(root)
+    con = _open(root, create=False)
     try:
         return fn(con)
     finally:
@@ -169,11 +244,13 @@ def _in_scope(path: str, scope: list[str]) -> bool:
 def _store(con, rel, digest, extractor_name, error, nodes, edges) -> None:
     node_rows: dict[str, tuple] = {}
     for node in nodes:
-        node_rows[node.id] = (node.id, node.kind, node.name, rel, int(getattr(node, "line", 0) or 0))
+        node_rows[node.id] = (node.id, node.kind, node.name, rel,
+                              int(getattr(node, "line", 0) or 0),
+                              int(getattr(node, "end_line", 0) or 0))
     if rel not in node_rows:
-        node_rows[rel] = (rel, "file", PurePosixPath(rel).name, rel, 0)
+        node_rows[rel] = (rel, "file", PurePosixPath(rel).name, rel, 0, 0)
     edge_rows = [
-        (edge.src, edge.dst, edge.kind, edge.confidence)
+        (edge.src, edge.dst, edge.kind, edge.confidence, int(getattr(edge, "line", 0) or 0))
         for edge in edges
         if edge.src in node_rows
     ]
@@ -181,10 +258,10 @@ def _store(con, rel, digest, extractor_name, error, nodes, edges) -> None:
     try:
         con.execute("DELETE FROM edges WHERE src IN (SELECT id FROM nodes WHERE path = ?)", (rel,))
         con.execute("DELETE FROM nodes WHERE path = ?", (rel,))
-        con.executemany("INSERT OR REPLACE INTO nodes (id, kind, name, path, line) VALUES (?,?,?,?,?)",
-                        node_rows.values())
-        con.executemany("INSERT INTO edges (src, dst, kind, confidence, resolved_dst) VALUES (?,?,?,?,NULL)",
-                        edge_rows)
+        con.executemany("INSERT OR REPLACE INTO nodes (id, kind, name, path, line, end_line) "
+                        "VALUES (?,?,?,?,?,?)", node_rows.values())
+        con.executemany("INSERT INTO edges (src, dst, kind, confidence, line, resolved_dst) "
+                        "VALUES (?,?,?,?,?,NULL)", edge_rows)
         con.execute("INSERT OR REPLACE INTO files (path, hash, extractor, error) VALUES (?,?,?,?)",
                     (rel, digest, extractor_name, error))
         con.execute("COMMIT")
@@ -301,8 +378,15 @@ def update(root, paths=None) -> dict:
     root = Path(root).resolve()
     stats = {
         "scanned": 0, "changed": 0, "removed": 0, "skipped_no_extractor": 0,
-        "skipped": 0, "errors": 0, "resolved": 0, "unavailable": {},
+        "skipped": 0, "errors": 0, "resolved": 0, "unavailable": {}, "error": None,
     }
+    if not _ORDER:
+        load_default_extractors()
+    if not _ORDER:
+        # Nothing to index with: say so instead of reporting a silent "scanned 0".
+        reasons = "; ".join(f"{m}: {w}" for m, w in sorted(_LOAD_ERRORS.items())) or "no extractor registered"
+        stats["error"] = f"no code extractor could be loaded ({reasons})"
+        return stats
     for extractor in _ORDER:
         ok, why = extractor.available()
         if not ok:
@@ -326,7 +410,7 @@ def update(root, paths=None) -> dict:
         scope = None
         candidates = _walk(root, root)
 
-    con = _open(root)
+    con = _open(root, create=True)
     try:
         kept = set()
         for rel in sorted(set(candidates)):
@@ -346,7 +430,26 @@ def update(root, paths=None) -> dict:
     return stats
 
 
-# ---------------------------------------------------------------- queries
+# ---------------------------------------------------------------- helpers for queries
+
+def _check_depth(depth) -> int:
+    if not isinstance(depth, int) or isinstance(depth, bool) or depth < 1:
+        raise ValueError("depth must be an integer of at least 1")
+    return depth
+
+
+def is_test_path(rel: str) -> bool:
+    """Test files by location (tests/, test/, __tests__/) or name (test_*.py, *.test.ts, *.spec.js)."""
+    parts = rel.split("/")
+    if any(part in TEST_DIR_NAMES for part in parts[:-1]):
+        return True
+    name = parts[-1].lower()
+    return name.startswith("test_") or name.endswith(TEST_NAME_SUFFIXES)
+
+
+def _qualname(node_id: str) -> str:
+    return node_id.split("::", 1)[1] if "::" in node_id else node_id
+
 
 def _dependents(con, path: str) -> list[dict]:
     rows = con.execute(
@@ -364,36 +467,138 @@ def _dependents(con, path: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def callers(root, name: str) -> list[dict]:
-    """Every call edge whose callee is named ``name`` (resolved or not), with confidence."""
+# ---------------------------------------------------------------- queries
+
+def callers(root, name: str, depth: int = 1) -> list[dict]:
+    """Symbols that call ``name`` (by name, resolved or not), up to ``depth`` levels.
+
+    One row per calling symbol (deduplicated, cycle-safe). ``line`` is the first call site in
+    that symbol, ``lines`` all of them. ``level`` 1 = direct callers, 2+ = callers of callers.
+    """
+    depth = _check_depth(depth)
+
     def fn(con):
-        rows = con.execute(
-            """
-            SELECT e.src AS caller, n.path AS path, e.dst AS dst, e.resolved_dst AS resolved_dst,
-                   e.kind AS kind, e.confidence AS confidence
-            FROM edges e JOIN nodes n ON n.id = e.src
-            WHERE e.kind = 'calls' AND e.dst = ?
-            ORDER BY n.path, e.src
-            """,
-            ("sym:" + name,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        rows: list[dict] = []
+        seen_src: set[str] = set()
+        seen_names = {name}
+        frontier = [name]
+        for level in range(1, depth + 1):
+            next_names: list[str] = []
+            by_src: dict[str, dict] = {}
+            for callee in frontier:
+                found = con.execute(
+                    """
+                    SELECT e.src AS caller, e.dst AS dst, e.line AS line, e.kind AS kind,
+                           e.confidence AS confidence, e.resolved_dst AS resolved_dst,
+                           n.path AS path, n.kind AS symbol_kind, n.name AS caller_name
+                    FROM edges e JOIN nodes n ON n.id = e.src
+                    WHERE e.kind = 'calls' AND e.dst = ?
+                    ORDER BY n.path, e.src, e.line
+                    """,
+                    ("sym:" + callee,),
+                ).fetchall()
+                for r in found:
+                    if r["caller"] in seen_src:
+                        continue
+                    entry = by_src.get(r["caller"])
+                    if entry is None:
+                        entry = by_src[r["caller"]] = {"row": dict(r), "lines": [], "callee": callee}
+                    entry["lines"].append(r["line"])
+            for src in sorted(by_src, key=lambda s: (by_src[s]["row"]["path"], s)):
+                entry = by_src[src]
+                r = entry["row"]
+                seen_src.add(src)
+                is_file = r["symbol_kind"] == "file"
+                lines = sorted({x for x in entry["lines"] if x})
+                rows.append({
+                    "level": level,
+                    "caller": src,
+                    "symbol": None if is_file else _qualname(src),
+                    "name": r["caller_name"],
+                    "symbol_kind": r["symbol_kind"],
+                    "path": r["path"],
+                    "is_test": is_test_path(r["path"]),
+                    "line": lines[0] if lines else 0,
+                    "lines": lines,
+                    "callee": entry["callee"],
+                    "dst": r["dst"],
+                    "resolved_dst": r["resolved_dst"],
+                    "kind": r["kind"],
+                    "confidence": r["confidence"],
+                })
+                if not is_file and r["caller_name"] not in seen_names:
+                    seen_names.add(r["caller_name"])
+                    next_names.append(r["caller_name"])
+            frontier = next_names
+            if not frontier:
+                break
+        return rows
+
     return _query(root, fn)
 
 
-def callees(root, node_id: str) -> list[dict]:
-    """Outgoing edges (calls and imports) of a node or file, with confidence."""
+def callee_of(dst: str) -> str:
+    return dst[len("sym:"):] if dst.startswith("sym:") else dst
+
+
+def callees(root, name: str, depth: int = 1) -> list[dict]:
+    """Symbols that the symbol(s) named ``name`` call, up to ``depth`` levels.
+
+    A call resolves to its target when the core resolved it (one candidate in the project);
+    otherwise every definition with that name is listed as a candidate. Cycle-safe.
+    """
+    depth = _check_depth(depth)
+
     def fn(con):
-        rows = con.execute(
-            """
-            SELECT e.src AS src, e.dst AS dst, e.resolved_dst AS resolved_dst,
-                   e.kind AS kind, e.confidence AS confidence
-            FROM edges e WHERE e.src = ? AND e.kind != 'defines'
-            ORDER BY e.kind, e.dst
-            """,
-            (node_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        rows: list[dict] = []
+        roots = [r["id"] for r in con.execute(
+            "SELECT id FROM nodes WHERE name = ? AND kind != 'file' ORDER BY path, line", (name,))]
+        seen = set(roots)
+        frontier = roots
+        for level in range(1, depth + 1):
+            next_ids: list[str] = []
+            for src in frontier:
+                calls = con.execute(
+                    """
+                    SELECT dst, resolved_dst, MIN(line) AS line, confidence
+                    FROM edges WHERE src = ? AND kind = 'calls'
+                    GROUP BY dst ORDER BY line, dst
+                    """,
+                    (src,),
+                ).fetchall()
+                for c in calls:
+                    callee = callee_of(c["dst"])
+                    if c["resolved_dst"]:
+                        targets = [c["resolved_dst"]]
+                    else:
+                        targets = [r["id"] for r in con.execute(
+                            "SELECT id FROM nodes WHERE name = ? AND kind != 'file' ORDER BY path, line",
+                            (callee,))]
+                    if not targets:
+                        rows.append({"level": level, "caller": src, "symbol": _qualname(src),
+                                     "callee": callee, "target": None, "target_file": None,
+                                     "target_line": 0, "candidates": 0, "line": c["line"],
+                                     "dst": c["dst"], "kind": "calls", "confidence": c["confidence"],
+                                     "is_test": False})
+                        continue
+                    for target in targets:
+                        info = con.execute(
+                            "SELECT path, line FROM nodes WHERE id = ?", (target,)).fetchone()
+                        target_file = info["path"] if info else None
+                        rows.append({"level": level, "caller": src, "symbol": _qualname(src),
+                                     "callee": callee, "target": target, "target_file": target_file,
+                                     "target_line": info["line"] if info else 0,
+                                     "candidates": len(targets), "line": c["line"],
+                                     "dst": c["dst"], "kind": "calls", "confidence": c["confidence"],
+                                     "is_test": bool(target_file) and is_test_path(target_file)})
+                        if target not in seen:
+                            seen.add(target)
+                            next_ids.append(target)
+            frontier = next_ids
+            if not frontier:
+                break
+        return rows
+
     return _query(root, fn)
 
 
@@ -404,7 +609,7 @@ def dependents(root, path) -> list[dict]:
 
 
 def impact(root, path, depth: int = 3) -> list[dict]:
-    """Transitive dependents of ``path`` up to ``depth`` levels (BFS): rows {path, depth, via}."""
+    """Transitive file dependents of ``path`` up to ``depth`` levels (BFS): rows {path, depth, via}."""
     start = Path(path).as_posix()
 
     def fn(con):
@@ -424,6 +629,57 @@ def impact(root, path, depth: int = 3) -> list[dict]:
                 queue.append(dep["path"])
         return out
     return _query(root, fn)
+
+
+def find(root, name: str) -> list[dict]:
+    """Definitions named ``name`` (short name or qualified name such as Class.method)."""
+    def fn(con):
+        rows = con.execute(
+            """
+            SELECT id, kind, name, path, line, end_line FROM nodes
+            WHERE kind != 'file' AND (name = ? OR substr(id, instr(id, '::') + 2) = ?)
+            ORDER BY path, line
+            """,
+            (name, name),
+        ).fetchall()
+        return [{"name": r["name"], "symbol": _qualname(r["id"]), "kind": r["kind"],
+                 "path": r["path"], "line": r["line"], "end_line": r["end_line"],
+                 "is_test": is_test_path(r["path"]), "id": r["id"]} for r in rows]
+    return _query(root, fn)
+
+
+def symbol_impact(root, name: str, depth: int = 3) -> dict:
+    """Symbol-level transitive dependents of ``name``, split into direct / indirect and
+    production / test files. Built on callers()."""
+    depth = _check_depth(depth)
+    rows = callers(root, name, depth)
+    direct = [r for r in rows if r["level"] == 1]
+    indirect = [r for r in rows if r["level"] > 1]
+    return {
+        "target": name,
+        "depth": depth,
+        "definitions": find(root, name),
+        "direct": direct,
+        "indirect": indirect,
+        "direct_files": sorted({r["path"] for r in direct}),
+        "indirect_files": sorted({r["path"] for r in indirect}),
+        "production_files": sorted({r["path"] for r in rows if not r["is_test"]}),
+        "test_files": sorted({r["path"] for r in rows if r["is_test"]}),
+    }
+
+
+def is_indexed_path(root, path) -> bool:
+    target = Path(path).as_posix()
+    return _query(root, lambda con: con.execute(
+        "SELECT 1 FROM files WHERE path = ?", (target,)).fetchone() is not None)
+
+
+def impact_target(root, target: str, depth: int = 3) -> tuple[str, object]:
+    """CLI dispatch for ``impact``: ("path", rows) when ``target`` is an indexed file,
+    otherwise ("symbol", symbol_impact(...))."""
+    if is_indexed_path(root, target):
+        return "path", impact(root, target, depth)
+    return "symbol", symbol_impact(root, target, depth)
 
 
 def summary(root) -> dict:
@@ -466,6 +722,205 @@ def file_symbols(root, path) -> list[dict]:
     return _query(root, fn)
 
 
+def node_edges(root, node_id: str) -> list[dict]:
+    """Raw outgoing edges (calls and imports) of one node id, with confidence and line.
+    This is the former ``callees(root, node_id)``; ``callees`` now takes a symbol name."""
+    def fn(con):
+        rows = con.execute(
+            """
+            SELECT e.src AS src, e.dst AS dst, e.resolved_dst AS resolved_dst, e.line AS line,
+                   e.kind AS kind, e.confidence AS confidence
+            FROM edges e WHERE e.src = ? AND e.kind != 'defines'
+            ORDER BY e.kind, e.dst
+            """,
+            (node_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    return _query(root, fn)
+
+
+# ---------------------------------------------------------------- grep (no graph needed)
+
+def _is_secret_name(name: str) -> bool:
+    lower = name.lower()
+    stem = lower.split(".")[0]
+    return lower.startswith(".env") or lower == "auth.json" or stem in {"credentials", "secrets"}
+
+
+def _enclosing_symbol(extractor, rel: str, text: str, line: int) -> str | None:
+    """Innermost class/function/method containing ``line``, parsed in memory (nothing stored)."""
+    if extractor is None:
+        return None
+    try:
+        result = extractor.extract(rel, text)
+    except Exception:
+        return None
+    best = None
+    for node in getattr(result, "nodes", None) or []:
+        if node.kind == "file" or not node.line:
+            continue
+        end = node.end_line or node.line
+        if node.line <= line <= end and (best is None or node.line >= best.line):
+            best = node
+    return _qualname(best.id) if best is not None else None
+
+
+def search_text(root, pattern: str, regex: bool = False, lang: str | None = None,
+                limit: int = 50, include_tests: bool = True) -> dict:
+    """Text search over project files (same skip rules as update). Needs no graph.db and never
+    creates one. Each match reports its enclosing symbol, parsed in memory from the matched file."""
+    root_path = Path(root).resolve()
+    if not root_path.is_dir():
+        raise ValueError(f"root is not a directory: {root}")
+    if not pattern:
+        raise ValueError("pattern must not be empty")
+    if lang is not None and lang not in LANG_CHOICES:
+        raise ValueError(f"lang must be one of {', '.join(LANG_CHOICES)}")
+    if not isinstance(limit, int) or limit < 1:
+        raise ValueError("limit must be an integer of at least 1")
+    if regex:
+        try:
+            compiled = re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"invalid regex: {exc}") from None
+
+        def matches_line(line: str) -> bool:
+            return compiled.search(line) is not None
+    else:
+        def matches_line(line: str) -> bool:
+            return pattern in line
+
+    suffixes = LANG_SUFFIXES[lang] if lang else None
+    matches: list[dict] = []
+    total = 0
+    for rel in _walk(root_path, root_path):
+        name = PurePosixPath(rel).name
+        if _in_skipped_dir(rel) or _is_secret_name(name):
+            continue
+        if suffixes is not None and not name.lower().endswith(suffixes):
+            continue
+        is_test = is_test_path(rel)
+        if not include_tests and is_test:
+            continue
+        full = root_path / rel
+        try:
+            if full.stat().st_size > MAX_FILE_BYTES:
+                continue
+            data = full.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in data[:BINARY_PROBE_BYTES]:
+            continue
+        text = data.decode("utf-8", errors="replace")
+        hits = [(number, line.rstrip("\r")) for number, line
+                in enumerate(text.split("\n"), 1)
+                if matches_line(line.rstrip("\r"))]
+        if not hits:
+            continue
+        total += len(hits)
+        if len(matches) >= limit:
+            continue
+        extractor = get_for(rel)
+        for number, line in hits:
+            if len(matches) >= limit:
+                break
+            matches.append({"file": rel, "line": number, "text": line.strip()[:MAX_TEXT_CHARS],
+                            "symbol": _enclosing_symbol(extractor, rel, text, number),
+                            "is_test": is_test})
+    return {"pattern": pattern, "matches": matches, "total": total,
+            "truncated": total > len(matches)}
+
+
+# ---------------------------------------------------------------- advise (no graph needed)
+
+_GRAPH_CUES = re.compile(
+    r"çağıran|çağır|caller|callee|who calls|kim.{0,30}çağır|etkile|impact|"
+    r"what breaks|kırıl|zincir|chain|bağımlı|dependenc|depends on|refactor|"
+    r"imza|signature")
+_GREP_CUES = re.compile(
+    r"\berror|\bexception|traceback|stack ?trace|\blog|\bmesaj|\bmessage|"
+    r"\bhata|\buyar|\bwarning|\bnerede|\bnereden|geçiyor|\bstatus|\bhttp|"
+    r"\b[45]\d\d\b|durum kodu|where does")
+_QUOTE_RE = re.compile(r"[\"'“”‘’`][^\"'“”‘’`\n]{3,}[\"'“”‘’`]")
+
+
+def _fold(text: str) -> str:
+    return text.replace("̇", "").lower()
+
+
+def advise(question: str) -> dict:
+    """Pick grep or graph for a question: {"tool": "grep"|"graph", "reason": str}.
+
+    Error, log, traceback, quoted text, HTTP status (hata, log, mesaj) -> grep.
+    Callers, callees, impact, chains, refactor, signature (çağıran, etkile, zincir, imza) -> graph.
+    Both -> graph. Neither -> grep.
+    """
+    raw = str(question or "")
+    folded = _fold(raw)
+    graph_hits = sorted({m.group(0) for m in _GRAPH_CUES.finditer(folded)})
+    grep_hits = sorted({m.group(0).strip() for m in _GREP_CUES.finditer(folded)})
+    if _QUOTE_RE.search(raw):
+        grep_hits.append("quoted text")
+    if graph_hits:
+        reason = ("asks about callers, callees, impact or chains: " + ", ".join(graph_hits))
+        if grep_hits:
+            reason += ("; also has text cues (" + ", ".join(grep_hits)
+                       + "), graph wins when both match")
+        return {"tool": "graph", "reason": reason}
+    if grep_hits:
+        return {"tool": "grep", "reason": "error, log or exact text cues: " + ", ".join(grep_hits)}
+    return {"tool": "grep", "reason": "no caller or impact cues found; exact text search is the default"}
+
+
+# ---------------------------------------------------------------- consent
+
+def home_dir() -> Path:
+    override = os.environ.get("AUTO_ORCHESTRATOR_HOME")
+    return Path(override) if override else Path.home()
+
+
+def global_consent_path() -> Path:
+    return home_dir() / STATE_DIRNAME / "graph-consent.json"
+
+
+def project_consent_path(root) -> Path:
+    return Path(root) / STATE_DIRNAME / "graph" / "consent.json"
+
+
+def _read_choice(path: Path) -> str | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    choice = data.get("choice") if isinstance(data, dict) else None
+    return choice if choice in CONSENT_CHOICES else None
+
+
+def consent_status(root) -> str:
+    """"project" | "all" | "never" | "unset". The project file wins; "all" also applies globally."""
+    project = _read_choice(project_consent_path(root))
+    if project is not None:
+        return project
+    if _read_choice(global_consent_path()) == "all":
+        return "all"
+    return "unset"
+
+
+def set_consent(root, choice: str) -> str:
+    if choice not in CONSENT_CHOICES:
+        raise ValueError(f"choice must be one of {', '.join(CONSENT_CHOICES)}")
+    stamp = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    _write_json(project_consent_path(root), {"choice": choice, "updated": stamp})
+    if choice == "all":
+        _write_json(global_consent_path(), {"choice": "all", "updated": stamp})
+    return consent_status(root)
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
 # ---------------------------------------------------------------- CLI
 
 def _print_rows(rows: list[dict], fields: tuple[str, ...]) -> None:
@@ -476,87 +931,216 @@ def _print_rows(rows: list[dict], fields: tuple[str, ...]) -> None:
         print("  ".join(str(row.get(f)) for f in fields))
 
 
+def _symbol_label(symbol) -> str:
+    return symbol if symbol else "(module level)"
+
+
+def _emit(args, data, text_fn) -> None:
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        text_fn()
+
+
+def _fail(args, message: str) -> int:
+    if getattr(args, "json", False):
+        print(json.dumps({"error": message}, indent=2, ensure_ascii=False))
+    else:
+        print(message, file=sys.stderr)
+    return 1
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="code_graph", description="Code graph and code navigation.")
+    parser.add_argument("--root", default=".", help="project root (default: current directory)")
+    parser.add_argument("--json", action="store_true", help="machine-readable output (also accepted after the command)")
+    # The same --json after the command. SUPPRESS keeps the subparser from overwriting a --json
+    # given before the command.
+    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("update", parents=[json_parent], help="index changed files and resolve names")
+    p.add_argument("--paths", nargs="*", default=None, help="only these relative paths")
+
+    sub.add_parser("status", parents=[json_parent], help="counts of files, nodes and edges")
+
+    p = sub.add_parser("grep", parents=[json_parent], help="text search with the enclosing symbol (no graph needed)")
+    p.add_argument("pattern")
+    p.add_argument("--regex", action="store_true", help="PATTERN is a regular expression")
+    p.add_argument("--lang", choices=LANG_CHOICES, default=None)
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--no-tests", action="store_true", help="skip test files")
+
+    p = sub.add_parser("callers", parents=[json_parent], help="symbols that call NAME (transitive with --depth)")
+    p.add_argument("name")
+    p.add_argument("--depth", type=int, default=1)
+
+    p = sub.add_parser("callees", parents=[json_parent], help="symbols that NAME calls (transitive with --depth)")
+    p.add_argument("name")
+    p.add_argument("--depth", type=int, default=1)
+
+    p = sub.add_parser("impact", parents=[json_parent],
+                       help="transitive dependents of a file PATH, or of a symbol NAME")
+    p.add_argument("target", help="a file path (file-level) or a symbol name (symbol-level)")
+    p.add_argument("--depth", type=int, default=3)
+
+    p = sub.add_parser("find", parents=[json_parent], help="definitions of NAME with file and line")
+    p.add_argument("name")
+
+    p = sub.add_parser("symbols", parents=[json_parent], help="symbols defined in PATH")
+    p.add_argument("path")
+
+    p = sub.add_parser("advise", parents=[json_parent], help="say whether grep or the graph fits a question")
+    p.add_argument("question")
+
+    p = sub.add_parser("consent", parents=[json_parent], help="graph consent: status or set")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--status", action="store_true", help="print unset, project, all or never (default)")
+    group.add_argument("--set", dest="choice", choices=CONSENT_CHOICES, default=None)
+    return parser
+
+
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     load_default_extractors()
 
-    parser = argparse.ArgumentParser(prog="code_graph", description="Incremental code graph of a project.")
-    parser.add_argument("--root", default=".", help="project root (default: current directory)")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p = sub.add_parser("update", help="index changed files and resolve names")
-    p.add_argument("--paths", nargs="*", default=None, help="only these relative paths")
-    p.add_argument("--json", action="store_true")
-
-    p = sub.add_parser("status", help="counts of files, nodes and edges")
-    p.add_argument("--json", action="store_true")
-
-    p = sub.add_parser("callers", help="call edges that target NAME")
-    p.add_argument("name")
-    p.add_argument("--json", action="store_true")
-
-    p = sub.add_parser("impact", help="transitive dependents of PATH")
-    p.add_argument("path")
-    p.add_argument("--depth", type=int, default=3)
-    p.add_argument("--json", action="store_true")
-
-    p = sub.add_parser("symbols", help="symbols defined in PATH")
-    p.add_argument("path")
-    p.add_argument("--json", action="store_true")
-
+    parser = _build_parser()
     args = parser.parse_args(argv)
+    args.json = bool(getattr(args, "json", False))
     root = Path(args.root).resolve()
 
+    try:
+        return _dispatch(args, root)
+    except GraphMissing as exc:
+        return _fail(args, f"{exc}. Build it after consent: python tools/code_graph.py --root {root} update "
+                           f"(check first with: consent --status)")
+    except GraphStale as exc:
+        return _fail(args, f"{exc}. Rebuild it: python tools/code_graph.py --root {root} update")
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2, ensure_ascii=False))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _dispatch(args, root: Path) -> int:
     if args.cmd == "update":
         stats = update(root, args.paths or None)
-        if args.json:
-            print(json.dumps(stats, indent=2))
-        else:
+        if stats["error"]:
+            return _fail(args, stats["error"])
+
+        def text():
             print(f"scanned {stats['scanned']}, changed {stats['changed']}, removed {stats['removed']}, "
                   f"skipped {stats['skipped']} (no extractor: {stats['skipped_no_extractor']}), "
                   f"errors {stats['errors']}, resolved {stats['resolved']} edges")
             for name, why in sorted(stats["unavailable"].items()):
                 print(f"unavailable extractor {name}: {why}")
+        _emit(args, stats, text)
         return 0
 
     if args.cmd == "status":
         data = summary(root)
-        if args.json:
-            print(json.dumps(data, indent=2))
-        else:
+
+        def text():
             print(f"files {data['files']}, nodes {data['nodes']}, edges {data['edges']}, "
                   f"unresolved {data['unresolved_edges']}, with errors {data['files_with_errors']}")
             print("edges by confidence: " + json.dumps(data["edges_by_confidence"]))
+        _emit(args, data, text)
         return 0
 
-    if args.cmd == "callers":
-        rows = callers(root, args.name)
-        if args.json:
-            print(json.dumps(rows, indent=2))
-        else:
-            _print_rows(rows, ("path", "caller", "confidence", "resolved_dst"))
+    if args.cmd == "grep":
+        data = search_text(root, args.pattern, regex=args.regex, lang=args.lang,
+                           limit=args.limit, include_tests=not args.no_tests)
+
+        def text():
+            if not data["matches"]:
+                print("(no matches)")
+            for m in data["matches"]:
+                tag = " [test]" if m["is_test"] else ""
+                print(f"{m['file']}:{m['line']}  {_symbol_label(m['symbol'])}{tag}: {m['text']}")
+            if data["truncated"]:
+                print(f"(showing {len(data['matches'])} of {data['total']} matches; raise --limit)")
+        _emit(args, data, text)
+        return 0
+
+    if args.cmd in ("callers", "callees"):
+        depth = _check_depth(args.depth)
+        rows = callers(root, args.name, depth) if args.cmd == "callers" else callees(root, args.name, depth)
+
+        def text():
+            if not rows:
+                print("(no results)")
+            for r in rows:
+                tag = "test" if r["is_test"] else "prod"
+                if args.cmd == "callers":
+                    print(f"L{r['level']}  {r['path']}:{r['line']}  {_symbol_label(r['symbol'])}  [{tag}]")
+                else:
+                    target = r["target"] or f"unresolved, {r['candidates']} candidates"
+                    print(f"L{r['level']}  line {r['line']}  {_symbol_label(r['symbol'])} -> "
+                          f"{r['callee']}  ({target})  [{tag}]")
+        _emit(args, rows, text)
         return 0
 
     if args.cmd == "impact":
-        rows = impact(root, args.path, depth=args.depth)
-        if args.json:
-            print(json.dumps(rows, indent=2))
-        else:
-            _print_rows(rows, ("depth", "path", "via"))
+        kind, data = impact_target(root, args.target, depth=_check_depth(args.depth))
+        if kind == "path":
+            def text():
+                _print_rows(data, ("depth", "path", "via"))
+            _emit(args, {"kind": "path", "target": args.target, "rows": data}, text)
+            return 0
+
+        def text():
+            if not data["definitions"] and not data["direct"] and not data["indirect"]:
+                print(f"no file or symbol named {args.target!r} in the graph")
+                return
+            for label, rows in (("direct", data["direct"]), ("indirect", data["indirect"])):
+                print(f"{label} ({len(rows)}):")
+                for r in rows:
+                    tag = "test" if r["is_test"] else "prod"
+                    print(f"  L{r['level']}  {r['path']}:{r['line']}  {_symbol_label(r['symbol'])}  [{tag}]")
+            print(f"production files: {', '.join(data['production_files']) or '-'}")
+            print(f"test files: {', '.join(data['test_files']) or '-'}")
+        _emit(args, {"kind": "symbol", **data}, text)
+        return 0
+
+    if args.cmd == "find":
+        rows = find(root, args.name)
+
+        def text():
+            if not rows:
+                print("(no results)")
+            for r in rows:
+                tag = " [test]" if r["is_test"] else ""
+                print(f"{r['path']}:{r['line']}  {r['kind']}  {r['symbol']}{tag}")
+        _emit(args, rows, text)
         return 0
 
     if args.cmd == "symbols":
         rows = file_symbols(root, args.path)
-        if args.json:
-            print(json.dumps(rows, indent=2))
-        else:
-            _print_rows(rows, ("line", "kind", "name", "id"))
+        _emit(args, rows, lambda: _print_rows(rows, ("line", "kind", "name", "id")))
         return 0
 
-    parser.error(f"unknown command {args.cmd}")
-    return 2
+    if args.cmd == "advise":
+        data = advise(args.question)
+        _emit(args, data, lambda: print(f"tool: {data['tool']}\nreason: {data['reason']}"))
+        return 0
+
+    if args.cmd == "consent":
+        if args.choice:
+            status = set_consent(root, args.choice)
+            data = {"status": status, "set": args.choice}
+        else:
+            data = {"status": consent_status(root)}
+        data["project_file"] = str(project_consent_path(root))
+        data["global_file"] = str(global_consent_path())
+        _emit(args, data, lambda: print(data["status"]))
+        return 0
+
+    raise ValueError(f"unknown command {args.cmd}")
 
 
 if __name__ == "__main__":

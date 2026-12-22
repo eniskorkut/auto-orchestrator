@@ -118,6 +118,13 @@ def _line(node: Any) -> int:
     return int(start[0]) + 1
 
 
+def _end_line(node: Any) -> int:
+    end = getattr(node, "end_point", None)
+    if not end:
+        return _line(node)
+    return int(end[0]) + 1
+
+
 def _string_value(node: Any) -> str:
     text = _text(node).strip()
     if len(text) >= 2 and text[0] in _QUOTES and text[-1] == text[0]:
@@ -162,15 +169,15 @@ class _Collector:
         if sid not in self._node_ids:
             self._node_ids.add(sid)
             self.nodes.append(Node(id=sid, kind=kind, name=name, path=self.path,
-                                   line=_line(node)))
+                                   line=_line(node), end_line=_end_line(node)))
         return sid
 
-    def _add_edge(self, src: str, dst: str, kind: str, confidence: str) -> None:
+    def _add_edge(self, src: str, dst: str, kind: str, confidence: str, line: int = 0) -> None:
         key = (src, dst, kind, confidence)
         if key in self._edge_keys:
             return
         self._edge_keys.add(key)
-        self.edges.append(Edge(src=src, dst=dst, kind=kind, confidence=confidence))
+        self.edges.append(Edge(src=src, dst=dst, kind=kind, confidence=confidence, line=line))
 
     def visit(self, node: Any, container: str, scope: str, cls: str | None = None) -> None:
         """container: id that receives defines edges; scope: id that owns calls;
@@ -182,7 +189,7 @@ class _Collector:
             name = _field_text(node, "name")
             if name:
                 sid = self._add_symbol(name, "class", node, name)
-                self._add_edge(container, sid, "defines", "exact")
+                self._add_edge(container, sid, "defines", "exact", _line(node))
                 for child in _children(node):
                     self.visit(child, sid, self.path, name)
                 return
@@ -191,7 +198,7 @@ class _Collector:
             name = _field_text(node, "name")
             if name:
                 sid = self._add_symbol(name, "function", node, name)
-                self._add_edge(container, sid, "defines", "exact")
+                self._add_edge(container, sid, "defines", "exact", _line(node))
                 for child in _children(node):
                     self.visit(child, sid, sid, None)
                 return
@@ -200,7 +207,7 @@ class _Collector:
             name = _field_text(node, "name")
             if name:
                 sid = self._add_symbol(name, "method", node, f"{cls}.{name}")
-                self._add_edge(container, sid, "defines", "exact")
+                self._add_edge(container, sid, "defines", "exact", _line(node))
                 for child in _children(node):
                     self.visit(child, sid, sid, None)
                 return
@@ -212,7 +219,7 @@ class _Collector:
                     and value is not None and _type(value) in _FUNCTION_VALUE_TYPES):
                 name = _text(name_node)
                 sid = self._add_symbol(name, "function", node, name)
-                self._add_edge(container, sid, "defines", "exact")
+                self._add_edge(container, sid, "defines", "exact", _line(node))
                 for child in _children(value):
                     self.visit(child, sid, sid, None)
                 return
@@ -223,11 +230,11 @@ class _Collector:
                 spec = _require_specifier(node)
                 if spec:
                     self._add_edge(self.path, "mod:" + normalize_specifier(spec),
-                                   "imports", "exact")
+                                   "imports", "exact", _line(node))
             else:
                 callee = _callee_name(fn)
                 if callee:
-                    self._add_edge(scope, "sym:" + callee, "calls", "inferred")
+                    self._add_edge(scope, "sym:" + callee, "calls", "inferred", _line(node))
 
         elif kind in ("import_statement", "export_statement"):
             source = _field(node, "source")
@@ -235,7 +242,7 @@ class _Collector:
                 spec = _string_value(source)
                 if spec:
                     self._add_edge(self.path, "mod:" + normalize_specifier(spec),
-                                   "imports", "exact")
+                                   "imports", "exact", _line(node))
 
         for child in _children(node):
             self.visit(child, container, scope, cls)

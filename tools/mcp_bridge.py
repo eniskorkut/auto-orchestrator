@@ -45,7 +45,7 @@ if __package__ in (None, ""):  # run as a script: make the repo root importable
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import a2a_protocol as proto  # noqa: E402
-from tools import model_registry, task_card, vault  # noqa: E402
+from tools import code_graph, model_registry, task_card, vault  # noqa: E402
 
 SERVER_NAME = "auto-orchestrator"
 SERVER_VERSION = "0.1.0"
@@ -73,6 +73,13 @@ AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\.[a-z][a-z0-9_-]{0,31}$")
 MODEL_CARD_RE = re.compile(r"Model (.+?) \(effort ([^)]*)\)")
 SEARCH_KINDS = ("decision", "task")
 INBOX_KINDS = ("note", "decision", "task")
+GREP_DEFAULT_LIMIT = 30
+GREP_MAX_LIMIT = 100
+GRAPH_ROW_LIMIT = 30  # rows per graph answer (and per impact section)
+GRAPH_DEPTH_MAX = 5
+GRAPH_ACTIONS = ("find", "callers", "callees", "impact", "advise")
+GRAPH_QUESTION = ("Build the code graph of this project so agents can find code faster?\n"
+                  "1. Only this project (recommended)  2. Every project I open  3. No")
 
 JSONRPC_PARSE_ERROR = -32700  # UNVERIFIED (JSON-RPC 2.0)
 JSONRPC_INVALID_REQUEST = -32600  # UNVERIFIED (JSON-RPC 2.0)
@@ -234,6 +241,51 @@ TOOLS: list[dict] = [
         "name": "models_status",
         "description": "Configured model per platform and role, with verification state.",
         "inputSchema": _NO_ARGS,
+        "annotations": _READ_ONLY,
+    },
+    {
+        "name": "code_grep",
+        "description": ("Text search over project files (literal by default). Needs no graph and never "
+                        "creates one. Each hit shows its file, line and enclosing symbol. Use for error "
+                        "text, exact strings and config keys."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "minLength": 1, "maxLength": 500,
+                            "description": "Text to find (literal), or a regex when regex is true."},
+                "regex": {"type": "boolean", "default": False},
+                "lang": {"type": "string", "enum": list(code_graph.LANG_CHOICES),
+                         "description": "Only files of this language."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": GREP_MAX_LIMIT,
+                          "default": GREP_DEFAULT_LIMIT},
+                "include_tests": {"type": "boolean", "default": True},
+            },
+            "required": ["pattern"],
+            "additionalProperties": False,
+        },
+        "annotations": _READ_ONLY,
+    },
+    {
+        "name": "code_graph",
+        "description": ("Code graph queries on the project (Python, TypeScript, JavaScript). find: where a "
+                        "symbol is defined; callers / callees: who calls or is called by NAME; impact: "
+                        "direct and indirect callers of a symbol or file; advise: grep or graph for a "
+                        "question (no graph needed). Needs the human's consent (consent_status); when it is "
+                        "unset the tool returns the open question and builds nothing."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": list(GRAPH_ACTIONS)},
+                "name": {"type": "string", "minLength": 1, "maxLength": 200,
+                         "description": "Symbol name (or file path for impact). Not for advise."},
+                "question": {"type": "string", "minLength": 1, "maxLength": 500,
+                             "description": "The question to classify (advise only)."},
+                "depth": {"type": "integer", "minimum": 1, "maximum": GRAPH_DEPTH_MAX,
+                          "description": "Levels of callers or callees (callers/callees default 1, impact 3)."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
         "annotations": _READ_ONLY,
     },
 ]
@@ -417,6 +469,32 @@ def _e2e_arg(args: dict, to: str) -> str | None:
     return e2e
 
 
+def _symbol_label(symbol: Any) -> str:
+    return str(symbol) if symbol else "(module level)"
+
+
+def _tag(row: dict) -> str:
+    return "test" if row.get("is_test") else "prod"
+
+
+def _callee_line(row: dict) -> str:
+    target = row["target"] or f"unresolved, {row['candidates']} candidates"
+    return (f"L{row['level']}  line {row['line']}  {_symbol_label(row['symbol'])} -> {row['callee']}  "
+            f"({target})  [{_tag(row)}]")
+
+
+def _graph_text(rows: list, render: Callable[[dict], str], action: str, consent: str) -> tuple[str, dict]:
+    """Render graph rows capped at GRAPH_ROW_LIMIT, with the total and a truncation note."""
+    if not rows:
+        return "no results", {"action": action, "total": 0, "truncated": False, "consent": consent}
+    lines = [render(row) for row in rows[:GRAPH_ROW_LIMIT]]
+    truncated = len(rows) > GRAPH_ROW_LIMIT
+    if truncated:
+        lines.append(f"showing {GRAPH_ROW_LIMIT} of {len(rows)} rows; use a smaller depth or a more specific name")
+    body, cut = _truncate("\n".join(lines))
+    return body, {"action": action, "total": len(rows), "truncated": truncated or cut, "consent": consent}
+
+
 def _tail(text: str, limit: int = 300) -> str:
     flat = " ".join(str(text).split())
     return flat if len(flat) <= limit else "..." + flat[-limit:]
@@ -443,6 +521,8 @@ class Bridge:
             "vault_note": self._vault_note,
             "inbox_add": self._inbox_add,
             "models_status": self._models_status,
+            "code_grep": self._code_grep,
+            "code_graph": self._code_graph,
         }
 
     # ----- JSON-RPC dispatch --------------------------------------------------------------
@@ -681,6 +761,92 @@ class Bridge:
     def _models_status(self, args: dict) -> tuple[str, None]:
         rows = self._local(lambda: model_registry.status_rows(root=self.root, home=self.home))
         return self._local(lambda: model_registry.render_status(rows)), None
+
+    def _code_grep(self, args: dict) -> tuple[str, dict]:
+        pattern = _req_str(args, "pattern", max_len=500)
+        regex = _opt_bool(args, "regex", default=False)
+        lang = _opt_enum(args, "lang", code_graph.LANG_CHOICES, None)
+        limit = _opt_int(args, "limit", default=GREP_DEFAULT_LIMIT, lo=1, hi=GREP_MAX_LIMIT)
+        include_tests = _opt_bool(args, "include_tests", default=True)
+        result = self._local(lambda: code_graph.search_text(
+            self.root, pattern, regex=regex, lang=lang, limit=limit, include_tests=include_tests))
+        matches = result["matches"]
+        total = result["total"]
+        if not matches:
+            return "no matches", {"total": 0, "shown": 0, "truncated": False}
+        lines = []
+        for m in matches:
+            tag = " [test]" if m["is_test"] else ""
+            lines.append(f"{m['file']}:{m['line']}  {_symbol_label(m['symbol'])}{tag}: {m['text']}")
+        if result["truncated"]:
+            lines.append(f"showing {len(matches)} of {total} matches; raise limit (max {GREP_MAX_LIMIT}) "
+                         "or narrow the pattern")
+        body, truncated = _truncate("\n".join(lines))
+        return body, {"total": total, "shown": len(matches), "truncated": result["truncated"] or truncated}
+
+    def _code_graph(self, args: dict) -> tuple[str, dict]:
+        action = _opt_enum(args, "action", GRAPH_ACTIONS, None)
+        if action is None:
+            raise BridgeError(f"action is required; one of {', '.join(GRAPH_ACTIONS)}")
+        if action == "advise":
+            question = _req_str(args, "question", max_len=500)
+            advice = code_graph.advise(question)
+            return f"tool: {advice['tool']}\nreason: {advice['reason']}", {"action": action, **advice}
+        name = _req_str(args, "name", max_len=200)
+        depth = _opt_int(args, "depth", default=3 if action == "impact" else 1, lo=1, hi=GRAPH_DEPTH_MAX)
+        consent = code_graph.consent_status(self.root)
+        if consent == "unset":
+            return (f"Graph consent is unset for {self.root}: nothing was built or queried. Ask the human "
+                    f"once, in their language:\n\"{GRAPH_QUESTION}\"\n"
+                    "In a non-interactive run, stop here and return this question. After the answer, store it "
+                    f"with: python tools/code_graph.py --root {self.root} consent --set project|all|never\n"
+                    "Until then, use code_grep for text search."), {"action": action, "consent": consent}
+        if consent == "never":
+            return ("Graph is off for this project (consent never). Use code_grep for text search and read "
+                    "the code to confirm definitions and callers."), {"action": action, "consent": consent}
+        # project or all: the server may refresh the graph (incremental) before it queries.
+        stats = self._local(lambda: code_graph.update(self.root))
+        if stats["error"]:
+            raise BridgeError(stats["error"])
+        try:
+            return self._graph_query(action, name, depth, consent)
+        except (code_graph.GraphMissing, code_graph.GraphStale) as exc:
+            raise BridgeError(str(exc)) from None
+
+    def _graph_query(self, action: str, name: str, depth: int, consent: str) -> tuple[str, dict]:
+        root = self.root
+        if action == "find":
+            rows = self._local(lambda: code_graph.find(root, name))
+            return _graph_text(rows, lambda r: f"{r['path']}:{r['line']}  {r['kind']}  {r['symbol']}"
+                               + (" [test]" if r.get("is_test") else ""), action, consent)
+        if action == "callers":
+            rows = self._local(lambda: code_graph.callers(root, name, depth))
+            return _graph_text(rows, lambda r: f"L{r['level']}  {r['path']}:{r['line']}  "
+                               f"{_symbol_label(r['symbol'])}  [{_tag(r)}]", action, consent)
+        if action == "callees":
+            rows = self._local(lambda: code_graph.callees(root, name, depth))
+            return _graph_text(rows, _callee_line, action, consent)
+        kind, data = self._local(lambda: code_graph.impact_target(root, name, depth))
+        if kind == "path":
+            return _graph_text(data, lambda r: f"depth {r.get('depth')}  {r.get('path')}  via {r.get('via')}",
+                               action, consent)
+        if not data["definitions"] and not data["direct"] and not data["indirect"]:
+            return f"no file or symbol named {name!r} in the graph", {"action": action, "total": 0,
+                                                                     "truncated": False, "consent": consent}
+        parts, truncated = [], False
+        for label, rows in (("direct", data["direct"]), ("indirect", data["indirect"])):
+            shown = rows[:GRAPH_ROW_LIMIT]
+            truncated = truncated or len(rows) > GRAPH_ROW_LIMIT
+            parts.append(f"{label} ({len(rows)}):")
+            parts += [f"  L{r['level']}  {r['path']}:{r['line']}  {_symbol_label(r['symbol'])}  [{_tag(r)}]"
+                      for r in shown]
+        parts.append(f"production files: {', '.join(data['production_files']) or '-'}")
+        parts.append(f"test files: {', '.join(data['test_files']) or '-'}")
+        if truncated:
+            parts.append(f"showing up to {GRAPH_ROW_LIMIT} rows per section; use a smaller depth")
+        body, cut = _truncate("\n".join(parts))
+        return body, {"action": action, "total": len(data["direct"]) + len(data["indirect"]),
+                      "truncated": truncated or cut, "consent": consent}
 
 
 # ----- stdio loop ---------------------------------------------------------------------------

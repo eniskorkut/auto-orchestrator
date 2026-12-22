@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parents[1]
 MODULE = REPO / "tools" / "mcp_bridge.py"
 PY = "/usr/bin/python3.11"
 EXPECTED_TOOLS = {"list_agents", "delegate", "task_status", "cancel_task", "vault_search",
-                  "vault_note", "inbox_add", "models_status"}
+                  "vault_note", "inbox_add", "models_status", "code_grep", "code_graph"}
 GATEWAY_HINT = "start: python tools/a2a_gateway.py serve --root"
 E2E = "Open the app and use the changed screen as a user would"  # delegate to a subagent needs one
 
@@ -150,7 +150,7 @@ class ProtocolSubprocessTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in replies], [1, 2])
         self.assertEqual(replies[1]["result"], {})
 
-    def test_tools_list_exposes_eight_tools_with_valid_schemas(self):
+    def test_tools_list_exposes_all_tools_with_valid_schemas(self):
         replies = self.run_server([self.init(), {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}])
         tools = replies[1]["result"]["tools"]
         self.assertEqual({t["name"] for t in tools}, EXPECTED_TOOLS)

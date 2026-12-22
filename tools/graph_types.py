@@ -33,6 +33,7 @@ class Node:
     name: str          # short name, e.g. "run_task"
     path: str          # posix path relative to the project root
     line: int = 0      # 1-based start line, 0 if unknown
+    end_line: int = 0  # 1-based last line of a symbol, 0 if unknown
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,7 @@ class Edge:
     dst: str
     kind: str                  # one of EDGE_KINDS
     confidence: str = "exact"  # one of CONFIDENCES
+    line: int = 0              # 1-based line of the statement (a call site for "calls"), 0 if unknown
 
 
 @dataclass

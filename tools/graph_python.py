@@ -12,9 +12,9 @@ import ast
 from pathlib import PurePosixPath
 
 try:
+    from .graph_types import Edge, ExtractResult, Node  # tools.graph_python: same copy as the core
+except ImportError:  # loaded as a top-level module (tools/ on sys.path or run as a script)
     from graph_types import Edge, ExtractResult, Node
-except ImportError:  # imported as a package module (tools.graph_python)
-    from tools.graph_types import Edge, ExtractResult, Node
 
 
 class _Ctx:
@@ -45,6 +45,8 @@ class PythonExtractor:
     def extract(self, path: str, text: str) -> ExtractResult:
         posix = path.replace("\\", "/")
         file_node = Node(id=path, kind="file", name=PurePosixPath(posix).name, path=path, line=1)
+        if text.startswith("\ufeff"):  # a UTF-8 byte order mark is not Python source; ast rejects it
+            text = text[1:]
         try:
             tree = ast.parse(text, filename=path)
         except (SyntaxError, ValueError, RecursionError) as exc:
@@ -72,10 +74,11 @@ class _Walker:
         # A name defined twice (e.g. in if/else branches) keeps its first node.
         self.nodes.setdefault(node.id, node)
 
-    def _add_edge(self, src: str, dst: str, kind: str, confidence: str) -> None:
+    def _add_edge(self, src: str, dst: str, kind: str, confidence: str, line: int = 0) -> None:
+        # one edge per (src, dst, kind, confidence); the first occurrence keeps its line
         key = (src, dst, kind, confidence)
         if key not in self.edges:
-            self.edges[key] = Edge(src=src, dst=dst, kind=kind, confidence=confidence)
+            self.edges[key] = Edge(src=src, dst=dst, kind=kind, confidence=confidence, line=line)
 
     def _calls_in(self, expr: ast.AST, ctx: _Ctx) -> None:
         for sub in ast.walk(expr):
@@ -88,7 +91,7 @@ class _Walker:
                 name = func.attr
             else:
                 continue
-            self._add_edge(ctx.call_src, f"sym:{name}", "calls", "inferred")
+            self._add_edge(ctx.call_src, f"sym:{name}", "calls", "inferred", getattr(sub, "lineno", 0))
 
     # -- walking -------------------------------------------------------------------------
     def walk_module(self, tree: ast.Module) -> None:
@@ -102,7 +105,7 @@ class _Walker:
             self._class(node, ctx)
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                self._add_edge(self.path, f"mod:{alias.name}", "imports", "exact")
+                self._add_edge(self.path, f"mod:{alias.name}", "imports", "exact", node.lineno)
         elif isinstance(node, ast.ImportFrom):
             self._import_from(node, ctx)
         else:
@@ -120,12 +123,12 @@ class _Walker:
     def _import_from(self, node: ast.ImportFrom, ctx: _Ctx) -> None:
         if node.module:
             # absolute ("from a.b import c") and "from .m import y" (relative, dots dropped)
-            self._add_edge(self.path, f"mod:{node.module}", "imports", "exact")
+            self._add_edge(self.path, f"mod:{node.module}", "imports", "exact", node.lineno)
             return
         # "from . import x": the imported names are the modules
         for alias in node.names:
             if alias.name != "*":
-                self._add_edge(self.path, f"mod:{alias.name}", "imports", "exact")
+                self._add_edge(self.path, f"mod:{alias.name}", "imports", "exact", node.lineno)
 
     def _function(self, node: ast.FunctionDef | ast.AsyncFunctionDef, ctx: _Ctx) -> None:
         # decorators, defaults and return annotations run in the enclosing scope
@@ -138,8 +141,9 @@ class _Walker:
         qual = ctx.prefix + node.name
         sym_id = f"{self.path}::{qual}"
         kind = "method" if ctx.kind == "class" else "function"
-        self._add_node(Node(id=sym_id, kind=kind, name=node.name, path=self.path, line=node.lineno))
-        self._add_edge(ctx.container, sym_id, "defines", "exact")
+        self._add_node(Node(id=sym_id, kind=kind, name=node.name, path=self.path, line=node.lineno,
+                            end_line=getattr(node, "end_lineno", None) or node.lineno))
+        self._add_edge(ctx.container, sym_id, "defines", "exact", node.lineno)
 
         body_ctx = _Ctx(container=ctx.container, prefix=qual + ".", call_src=sym_id, kind="function")
         for stmt in node.body:
@@ -151,8 +155,9 @@ class _Walker:
 
         qual = ctx.prefix + node.name
         sym_id = f"{self.path}::{qual}"
-        self._add_node(Node(id=sym_id, kind="class", name=node.name, path=self.path, line=node.lineno))
-        self._add_edge(ctx.container, sym_id, "defines", "exact")
+        self._add_node(Node(id=sym_id, kind="class", name=node.name, path=self.path, line=node.lineno,
+                            end_line=getattr(node, "end_lineno", None) or node.lineno))
+        self._add_edge(ctx.container, sym_id, "defines", "exact", node.lineno)
 
         # class body: its defines start at the class; calls still belong to the enclosing scope
         body_ctx = _Ctx(container=sym_id, prefix=qual + ".", call_src=ctx.call_src, kind="class")
