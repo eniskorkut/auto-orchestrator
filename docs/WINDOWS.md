@@ -202,6 +202,8 @@ py -3 tools\vault.py --root $P link-central "$HOME\ObsidianVault"
 
 Geliştirici Modu kapalıysa symlink yerine junction kullanılır. Bu normaldir, yalnızca yerel disklerde çalışır.
 
+Projeler klasörünü Obsidian'a kaydetmek için (isteğe bağlı) AI ajanınıza şunu yazın: `Read <auto-orchestrator klasörü>\docs\AI_OBSIDIAN.md and set up Obsidian for this project.` Kayıt, Obsidian açıkken yapılmaz; ajan sizden önce Obsidian'ı kapatmanızı ister. Bu Windows yolu bizde canlı test edilmedi; [AI_OBSIDIAN.md](AI_OBSIDIAN.md) dosyasındaki durumu okuyun.
+
 ---
 
 ## 8. Kapatma ve temizlik

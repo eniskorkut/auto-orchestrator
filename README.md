@@ -408,6 +408,10 @@ decisions, tasks, an agent inbox and a capped `MEMORY.md`; `--vault-central DIR`
 links it into a central folder. Task cards stay under 2 KB, and the runner is
 ACP-first with a CLI fallback.
 
+To show all project notes in one Obsidian folder, paste this to your AI agent:
+`Read <auto-orchestrator folder>/docs/AI_OBSIDIAN.md and set up Obsidian for this project.`
+The agent installs Obsidian only after your yes and asks you to quit Obsidian when needed. See [AI_OBSIDIAN.md](docs/AI_OBSIDIAN.md).
+
 ```sh
 python3.11 tools/model_setup.py --root . --scope project
 python3.11 tools/install.py --target ../my-project --codex-model registry --vault

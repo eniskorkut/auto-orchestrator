@@ -27,6 +27,8 @@ Prefer that your AI agent does the setup? Paste this to the agent in your IDE ch
 
 The agent asks you one question at a time and runs the steps in [AI_INSTALL.md](AI_INSTALL.md).
 
+To show the project notes in Obsidian (optional), paste this to the agent: `Read <auto-orchestrator folder>/docs/AI_OBSIDIAN.md and set up Obsidian for this project.` The agent works only through the `register-obsidian` command and never touches your personal Obsidian vaults. Steps: [AI_OBSIDIAN.md](AI_OBSIDIAN.md).
+
 ## Install with the wizard
 
 Windows (double-click or from cmd):

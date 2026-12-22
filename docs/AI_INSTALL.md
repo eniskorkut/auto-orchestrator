@@ -26,7 +26,8 @@ Always quote paths with `"..."`.
 5. Never overwrite a file the user changed. Never use `--force-generated` without a clear yes.
 6. Do not run the setup wizard (`setup.cmd`, `setup.ps1`, `setup.sh`) or `tools/model_setup.py`.
    They need an interactive terminal.
-7. Do not install anything. If Python 3.11+ or git is missing, show the official page and stop.
+7. Do not install anything, with one exception: Obsidian, and only after a yes to question 4 (see
+   [AI_OBSIDIAN.md](AI_OBSIDIAN.md)). If Python 3.11+ or git is missing, show the official page and stop.
 8. If a command fails, stop. Show the exact error text and the step. Do not try other fixes.
 9. Run `--apply`, `--uninstall` and `consent --set` only after the matching yes.
 
@@ -62,14 +63,17 @@ CLI is needed later for model checks and MCP registration. Official install page
 2. **IDE.** Options: Claude Code, Codex, OpenCode, Antigravity, Cursor. Recommended: the IDE you run in
    now. For two IDEs, run step 4 once per IDE.
 3. **Vault.** "Create the `.vault` project memory (decisions, tasks, notes)?" Recommended: yes.
-4. **Models.** "Keep the IDE's default models?" Recommended: yes. If no, tell the user to run
+4. **Obsidian (optional).** "Show the project notes in Obsidian? It installs Obsidian if it is missing
+   and adds this project to one projects folder that Obsidian opens." Recommended: yes. If yes, follow
+   [AI_OBSIDIAN.md](AI_OBSIDIAN.md) after step B. If no, skip it.
+5. **Models.** "Keep the IDE's default models?" Recommended: yes. If no, tell the user to run
    `python "<AO_ROOT>/tools/model_setup.py" --root "<PROJECT>" --scope project` in their own terminal.
-5. **MCP bridge.** "Register the MCP bridge in <IDE>? It changes that IDE's configuration and lets its
+6. **MCP bridge.** "Register the MCP bridge in <IDE>? It changes that IDE's configuration and lets its
    agent call `code_grep` and `code_graph`." Recommended: no. It can be done later.
-6. **Graph consent.** Ask this text exactly:
+7. **Graph consent.** Ask this text exactly:
    > Build the code graph of this project so agents can find code faster?
    > 1. Only this project (recommended)  2. Every project I open  3. No
-7. **Commit hook.** Ask only if question 6 is 1 or 2 and the project is a git repository: "Refresh the
+8. **Commit hook.** Ask only if question 7 is 1 or 2 and the project is a git repository: "Refresh the
    graph at each commit and merge?" Say that each commit then waits for the update (about 1.4 s on a
    360-file repository with no changes). Recommended: no.
 
@@ -100,7 +104,7 @@ For `claude`, the installer also adds four hooks (`SessionStart`, `SubagentStart
 settings stay. If that file is not valid JSON, the installer stops with `INSTALL ERROR:` and changes
 nothing; report it to the user.
 
-### C. MCP bridge (only if question 5 is yes)
+### C. MCP bridge (only if question 6 is yes)
 
 Dry run first. It prints the command and changes nothing:
 
@@ -112,7 +116,7 @@ Show the command to the user. On a yes, run the same command with `--apply`. Thi
 configuration: Codex writes its global config, Claude Code runs `claude mcp add` (or merges
 `.mcp.json`), Cursor merges `.cursor/mcp.json`. Tell the user which one changed.
 
-### D. Graph consent (always, from question 6)
+### D. Graph consent (always, from question 7)
 
 ```
 python "<AO_ROOT>/tools/code_graph.py" --root "<PROJECT>" consent --set project
@@ -129,7 +133,7 @@ python "<AO_ROOT>/tools/code_graph.py" --root "<PROJECT>" update
 
 Expected: exit code 0 and a line such as `scanned N, changed N, ... errors 0`.
 
-### F. Commit hook (only if question 7 is yes, after step D and B)
+### F. Commit hook (only if question 8 is yes, after step D and B)
 
 ```
 python "<AO_ROOT>/tools/code_graph.py" --root "<PROJECT>" install-hook --dry-run
@@ -162,8 +166,8 @@ Other keys in the list (for example `'PreToolUse'`) belong to the user and are f
 If question 3 was yes: `python "<AO_ROOT>/tools/vault.py" --root "<PROJECT>" list` exits 0 and prints
 `no notes` in a new vault.
 
-If question 6 was 1 or 2: `python "<AO_ROOT>/tools/code_graph.py" --root "<PROJECT>" status` prints
-`files N, nodes N, edges N, unresolved N (external N, ambiguous N)`. If question 6 was 3, no graph
+If question 7 was 1 or 2: `python "<AO_ROOT>/tools/code_graph.py" --root "<PROJECT>" status` prints
+`files N, nodes N, edges N, unresolved N (external N, ambiguous N)`. If question 7 was 3, no graph
 exists and `status` exits 1 with `no code graph`. That is correct.
 
 ## 6. What to tell the user at the end

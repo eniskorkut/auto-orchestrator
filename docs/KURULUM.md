@@ -240,6 +240,12 @@ python3 tools/vault.py link-central ~/ObsidianVault --root /yol/proje
 
 Vault içeriğiniz sizindir: `uninstall` vault'u silmez.
 
+Tüm projelerin notlarını tek Obsidian klasöründe görmek için (isteğe bağlı), AI ajanınıza şunu yazın:
+
+> Read <auto-orchestrator klasörü>/docs/AI_OBSIDIAN.md and set up Obsidian for this project.
+
+Ajan Obsidian'ı yalnızca onayınızla kurar, kişisel Obsidian kasalarınıza dokunmaz ve sizden Obsidian'ı kapatmanızı ister; kendisi kapatmaz. Adımlar: [AI_OBSIDIAN.md](AI_OBSIDIAN.md).
+
 ---
 
 ## 7. Geçidi (A2A gateway) başlatmak

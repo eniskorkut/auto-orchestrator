@@ -18,7 +18,9 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import unicodedata
@@ -1693,6 +1695,138 @@ def link_central(root, central_dir, *, name=None, home=None) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Obsidian registration (the global vault list, obsidian.json)
+# ---------------------------------------------------------------------------
+
+def _obsidian_config_dirs(home=None) -> list[Path]:
+    """Global Obsidian settings folders, in the order they are tried."""
+    if _is_windows():
+        appdata = None if home else os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else (Path(home or Path.home()) / "AppData" / "Roaming")
+        return [base / "obsidian"]
+    if sys.platform == "darwin":
+        return [Path(home or Path.home()) / "Library" / "Application Support" / "obsidian"]
+    dirs = []
+    xdg = None if home else os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        dirs.append(Path(xdg) / "obsidian")
+    base = Path(home or Path.home())
+    dirs.append(base / ".config" / "obsidian")
+    # Flatpak is not in Obsidian's official docs; this is the usual location.
+    dirs.append(base / ".var" / "app" / "md.obsidian.Obsidian" / "config" / "obsidian")
+    return dirs
+
+
+def obsidian_running() -> bool:
+    """True when Obsidian runs. Raises VaultError when the check cannot run."""
+    if _is_windows():
+        cmd = ["tasklist", "/FI", "IMAGENAME eq Obsidian.exe", "/NH"]
+    elif sys.platform == "darwin":
+        cmd = ["pgrep", "-x", "Obsidian"]
+    else:
+        cmd = ["pgrep", "-x", "obsidian"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise VaultError(f"cannot check whether Obsidian runs ({cmd[0]} failed: {exc}); "
+                         "quit Obsidian and check again") from exc
+    if _is_windows():
+        if proc.returncode != 0:
+            raise VaultError("cannot check whether Obsidian runs (tasklist failed); "
+                             "quit Obsidian and check again")
+        return "obsidian.exe" in proc.stdout.lower()
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    raise VaultError(f"cannot check whether Obsidian runs ({cmd[0]} exit {proc.returncode}); "
+                     "quit Obsidian and check again")
+
+
+def _real_key(path) -> str:
+    return os.path.normcase(os.path.realpath(str(path)))
+
+
+def _within(child: str, parent: str) -> bool:
+    """True when child is parent or lies below it, compared by path components."""
+    c, p = Path(child).parts, Path(parent).parts
+    return len(c) >= len(p) and c[:len(p)] == p
+
+
+def _load_obsidian_registry(cfg: Path) -> dict:
+    if not cfg.exists():
+        return {"vaults": {}}
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:
+        raise VaultError(f"invalid Obsidian vault list, nothing changed: {cfg} ({exc})") from exc
+    vaults = data.get("vaults") if isinstance(data, dict) else None
+    if not isinstance(vaults, dict) or not all(
+            isinstance(v, dict) and isinstance(v.get("path"), str) for v in vaults.values()):
+        raise VaultError(f"unexpected shape in {cfg}; nothing changed. "
+                         'Expected {"vaults": {"<id>": {"path": "..."}}}')
+    return data
+
+
+def register_obsidian(directory, *, dry_run=False, config_dir=None, home=None) -> dict:
+    """Add a folder to Obsidian's vault list. Only obsidian.json is written.
+
+    Refuses a folder that is inside, or contains, a registered vault, so project
+    notes never mix with another vault. The running check runs only before a write.
+    """
+    target = Path(directory).expanduser()
+    if not target.is_dir():
+        raise VaultError(f"not a folder: {directory}")
+    target = Path(os.path.abspath(target))
+    if config_dir:
+        cfg_dir = Path(config_dir).expanduser()
+    else:
+        cfg_dir = next((d for d in _obsidian_config_dirs(home) if d.is_dir()), None)
+        if cfg_dir is None:
+            tried = _obsidian_config_dirs(home)[0]
+            raise VaultError(f"Obsidian settings folder not found ({tried}). Start Obsidian "
+                             "once, quit it, and run this command again.")
+    if not cfg_dir.is_dir():
+        raise VaultError(f"Obsidian settings folder not found: {cfg_dir}. Start Obsidian "
+                         "once, quit it, and run this command again.")
+    cfg = cfg_dir / "obsidian.json"
+    data = _load_obsidian_registry(cfg)
+    vaults = data["vaults"]
+    wanted = _real_key(target)
+    registered = [(vid, entry["path"]) for vid, entry in vaults.items()]
+    for vid, path in registered:
+        other = _real_key(path)
+        if other != wanted and (_within(wanted, other) or _within(other, wanted)):
+            raise VaultError(f"refusing: {target} overlaps the registered vault {path} "
+                             f"(id {vid}). A projects vault must not be inside or contain "
+                             "another vault.")
+    existing_id = next((vid for vid, path in registered if _real_key(path) == wanted), None)
+    base = {"path": str(target), "config": str(cfg),
+            "vaults": [path for _, path in registered]}
+    if existing_id is not None:
+        return {**base, "method": "existing", "id": existing_id, "backup": None,
+                "uri": f"obsidian://open?vault={existing_id}"}
+    if dry_run:
+        return {**base, "method": "would-register", "id": None, "backup": None, "uri": None}
+    if obsidian_running():
+        raise VaultError("Obsidian is running. Quit Obsidian (File > Quit, or Cmd+Q on macOS), "
+                         "then run this command again. Nothing was written.")
+    backup = None
+    if cfg.exists():
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup_path = cfg.with_name(f"obsidian.json.ao-backup-{stamp}")
+        shutil.copy2(cfg, backup_path)
+        backup = str(backup_path)
+    new_id = secrets.token_hex(8)
+    while new_id in vaults:
+        new_id = secrets.token_hex(8)
+    vaults[new_id] = {"path": str(target), "ts": int(time.time() * 1000)}
+    _write_atomic(cfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return {**base, "method": "registered", "id": new_id, "backup": backup,
+            "uri": f"obsidian://open?vault={new_id}"}
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1815,6 +1949,23 @@ def _cmd_rebuild(args, root):
 def _cmd_link(args, root):
     result = link_central(root, args.central_dir, name=args.name, home=args.home)
     _emit(args, result, f"linked {result['link']} -> {result['target']} ({result['method']})")
+
+
+def _cmd_register_obsidian(args, root):
+    result = register_obsidian(args.dir, dry_run=args.dry_run,
+                               config_dir=args.config_dir, home=args.home)
+    lines = [f"{result['method']}: {result['path']}"]
+    if result["id"]:
+        lines.append(f"id: {result['id']}")
+    lines.append(f"config: {result['config']}")
+    if result["backup"]:
+        lines.append(f"backup: {result['backup']}")
+    if result["uri"]:
+        lines.append(f"uri: {result['uri']}")
+    if result["method"] == "would-register":
+        lines.append("DRY RUN: nothing was written. Registered vaults (left unchanged):")
+        lines.extend(f"  {path}" for path in result["vaults"])
+    _emit(args, result, "\n".join(lines))
 
 
 def _cmd_memory(args, root):
@@ -1960,6 +2111,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = new("link-central")
     p.add_argument("central_dir")
     p.add_argument("--name", default=None)
+    p = new("register-obsidian")
+    p.add_argument("dir")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--config-dir", default=None,
+                   help="Obsidian settings folder that holds obsidian.json (default: per OS)")
+    p.set_defaults(func=_cmd_register_obsidian)
     new("memory")
     p = new("update")
     p.add_argument("id")

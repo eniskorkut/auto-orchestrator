@@ -225,6 +225,10 @@ Kalp atışı eskiyse durum `unknown` olur; ölü sayılmaz. Bilinmeyen sahiplik
 devri bloklar ve açık kurtarma kaydı gerektirir. Native iptal onayı
 uydurulmaz.
 
+### Obsidian (isteğe bağlı)
+
+Her projenin `.vault/` klasörü ayrıdır. Hepsini tek bir Obsidian "projeler" klasöründe görmek için AI ajanınıza şunu yazın: `Read <auto-orchestrator klasörü>/docs/AI_OBSIDIAN.md and set up Obsidian for this project.` Ajan kişisel Obsidian kasalarınıza dokunmaz; Obsidian'ı kapatmanızı sizden ister. Adımlar: [AI_OBSIDIAN.md](AI_OBSIDIAN.md).
+
 ## 7. Dashboard nasıl açılır?
 
 Yerel dashboard (kanıt görünümleri salt-okunur; yazma işlemleri ajan izin kararı ve model seçimidir):

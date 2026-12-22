@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -672,6 +673,177 @@ class CliOptionPlacementTests(VaultTestCase):
 
     def root_note(self, kind, title):
         return vault.write_note(self.root, kind, title, "body")
+
+
+class ObsidianRegisterTests(unittest.TestCase):
+    PERSONAL_ID = "aaaaaaaaaaaaaaaa"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name).resolve()
+        self.cfg_dir = self.base / "config"
+        self.cfg_dir.mkdir()
+        self.cfg = self.cfg_dir / "obsidian.json"
+        self.personal = self.base / "Personal"
+        self.personal.mkdir()
+        self.projects = self.base / "Proje Vault"
+        self.projects.mkdir()
+        self.original = self._write_registry({
+            self.PERSONAL_ID: {"path": str(self.personal), "ts": 1, "open": True}})
+        self.running = mock.patch.object(vault, "obsidian_running", return_value=False)
+        self.running_mock = self.running.start()
+        self.addCleanup(self.running.stop)
+
+    def _write_registry(self, vaults) -> bytes:
+        self.cfg.write_text(json.dumps({"vaults": vaults}, indent=2), encoding="utf-8")
+        return self.cfg.read_bytes()
+
+    def _reg(self, path, **kwargs):
+        return vault.register_obsidian(path, config_dir=self.cfg_dir, **kwargs)
+
+    def _backups(self) -> list[Path]:
+        return sorted(self.cfg_dir.glob("obsidian.json.ao-backup-*"))
+
+    def test_registers_keeps_other_entries_and_makes_backup(self):
+        result = self._reg(self.projects)
+        self.assertEqual(result["method"], "registered")
+        self.assertRegex(result["id"], r"^[0-9a-f]{16}$")
+        self.assertEqual(result["uri"], f"obsidian://open?vault={result['id']}")
+        data = json.loads(self.cfg.read_text(encoding="utf-8"))
+        self.assertEqual(data["vaults"][self.PERSONAL_ID],
+                         {"path": str(self.personal), "ts": 1, "open": True})
+        new = data["vaults"][result["id"]]
+        self.assertEqual(new["path"], str(self.projects))
+        self.assertIsInstance(new["ts"], int)
+        self.assertNotIn("open", new)
+        backups = self._backups()
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), self.original)
+        self.assertEqual(result["backup"], str(backups[0]))
+
+    def test_second_run_is_existing_and_writes_nothing_even_while_running(self):
+        first = self._reg(self.projects)
+        written = self.cfg.read_bytes()
+        self.running_mock.return_value = True
+        again = self._reg(self.projects)
+        self.assertEqual(again["method"], "existing")
+        self.assertEqual(again["id"], first["id"])
+        self.assertIsNone(again["backup"])
+        self.assertEqual(self.cfg.read_bytes(), written)
+        self.assertEqual(len(self._backups()), 1)
+
+    def test_nested_inside_and_parent_of_registered_vault_refused(self):
+        self._reg(self.projects)
+        written = self.cfg.read_bytes()
+        inside = self.projects / "sub"
+        inside.mkdir()
+        with self.assertRaisesRegex(vault.VaultError, "overlaps"):
+            self._reg(inside)
+        with self.assertRaisesRegex(vault.VaultError, "overlaps"):
+            self._reg(self.base)
+        self.assertEqual(self.cfg.read_bytes(), written)
+
+    def test_sibling_with_same_name_prefix_is_allowed(self):
+        sibling = self.base / "Personal Two"
+        sibling.mkdir()
+        self.assertEqual(self._reg(sibling)["method"], "registered")
+        lookalike = self.base / "PersonalX"
+        lookalike.mkdir()
+        self.assertEqual(self._reg(lookalike)["method"], "registered")
+
+    def test_running_obsidian_refused_without_write(self):
+        self.running_mock.return_value = True
+        with self.assertRaisesRegex(vault.VaultError, "Quit Obsidian"):
+            self._reg(self.projects)
+        self.assertEqual(self.cfg.read_bytes(), self.original)
+        self.assertEqual(self._backups(), [])
+
+    def test_dry_run_writes_nothing_and_skips_running_check(self):
+        result = self._reg(self.projects, dry_run=True)
+        self.assertEqual(result["method"], "would-register")
+        self.assertIsNone(result["id"])
+        self.assertEqual(result["vaults"], [str(self.personal)])
+        self.assertEqual(self.cfg.read_bytes(), self.original)
+        self.assertEqual(self._backups(), [])
+        self.running_mock.assert_not_called()
+
+    def test_invalid_json_and_unexpected_shape_refused_without_change(self):
+        self.cfg.write_text("{not json", encoding="utf-8")
+        with self.assertRaisesRegex(vault.VaultError, "nothing changed"):
+            self._reg(self.projects)
+        self.assertEqual(self.cfg.read_text(encoding="utf-8"), "{not json")
+        self.cfg.write_text('{"vaults": []}', encoding="utf-8")
+        with self.assertRaisesRegex(vault.VaultError, "unexpected shape"):
+            self._reg(self.projects)
+        self.assertEqual(self.cfg.read_text(encoding="utf-8"), '{"vaults": []}')
+
+    def test_missing_obsidian_json_starts_from_empty_registry(self):
+        self.cfg.unlink()
+        result = self._reg(self.projects)
+        self.assertIsNone(result["backup"])
+        data = json.loads(self.cfg.read_text(encoding="utf-8"))
+        self.assertEqual(list(data["vaults"]), [result["id"]])
+
+    def test_missing_config_folder_says_start_obsidian_once(self):
+        with self.assertRaisesRegex(vault.VaultError, "Start Obsidian once"):
+            vault.register_obsidian(self.projects, config_dir=self.base / "nope")
+
+    def test_path_with_spaces_and_turkish_characters(self):
+        folder = self.base / "Projeler Ğüşiöç Ş ı İ"
+        folder.mkdir()
+        result = self._reg(folder)
+        self.assertEqual(result["method"], "registered")
+        self.assertEqual(result["path"], os.path.abspath(folder))
+        data = json.loads(self.cfg.read_text(encoding="utf-8"))
+        self.assertEqual(data["vaults"][result["id"]]["path"], str(folder))
+
+    def test_default_config_lookup_prefers_xdg_on_linux(self):
+        xdg = self.base / "xdg"
+        (xdg / "obsidian").mkdir(parents=True)
+        with mock.patch.object(vault.sys, "platform", "linux"), \
+                mock.patch.object(vault, "_is_windows", return_value=False), \
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
+            dirs = vault._obsidian_config_dirs(None)
+        self.assertEqual(dirs[0], xdg / "obsidian")
+        flatpak = os.path.join(".var", "app", "md.obsidian.Obsidian", "config", "obsidian")
+        self.assertTrue(str(dirs[-1]).endswith(flatpak))
+
+    def test_running_check_maps_pgrep_exit_codes(self):
+        self.running.stop()  # test the real check, not the setUp patch
+        done = lambda rc: subprocess.CompletedProcess(["pgrep"], rc, "", "")
+        with mock.patch.object(vault.sys, "platform", "linux"), \
+                mock.patch.object(vault, "_is_windows", return_value=False):
+            with mock.patch.object(vault.subprocess, "run", return_value=done(0)) as run:
+                self.assertTrue(vault.obsidian_running())
+                self.assertEqual(run.call_args[0][0], ["pgrep", "-x", "obsidian"])
+            with mock.patch.object(vault.subprocess, "run", return_value=done(1)):
+                self.assertFalse(vault.obsidian_running())
+            with mock.patch.object(vault.subprocess, "run", return_value=done(2)):
+                with self.assertRaisesRegex(vault.VaultError, "cannot check"):
+                    vault.obsidian_running()
+            with mock.patch.object(vault.subprocess, "run", side_effect=OSError("no pgrep")):
+                with self.assertRaisesRegex(vault.VaultError, "cannot check"):
+                    vault.obsidian_running()
+
+    def test_cli_dry_run_json_lists_registered_vaults(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = vault.main(["register-obsidian", str(self.projects), "--dry-run",
+                               "--config-dir", str(self.cfg_dir), "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["method"], "would-register")
+        self.assertEqual(payload["vaults"], [str(self.personal)])
+        self.assertEqual(self.cfg.read_bytes(), self.original)
+
+    def test_cli_error_returns_2(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = vault.main(["register-obsidian", str(self.base / "missing"),
+                               "--config-dir", str(self.cfg_dir)])
+        self.assertEqual(code, 2)
+        self.assertIn("vault error", err.getvalue())
 
 
 if __name__ == "__main__":
