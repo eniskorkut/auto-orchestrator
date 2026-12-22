@@ -436,10 +436,23 @@ def step_models(ctx: Context, opts: dict) -> bool:
     scope = "project" if project else "global"
     changed = False
     if ctx.interactive:
+        ended = []
+
+        def input_fn(prompt: str) -> str:
+            # model_setup swallows EOF, so record it here before re-raising.
+            try:
+                return ctx.input_fn(prompt)
+            except EOFError:
+                ended.append(True)
+                raise
+
         changed = model_setup.interactive_setup(root=ctx.root, home=ctx.home, scope=scope,
                                                 platforms=platforms, runner=ctx.model_runner,
-                                                which=ctx.which, input_fn=ctx.input_fn)
-        mark_done(ctx, "models", platforms=platforms, scope=scope, changed=changed)
+                                                which=ctx.which, input_fn=input_fn)
+        if ended:
+            ctx.say("models not saved: input ended during the model wizard. Run the wizard again to choose them.")
+        else:
+            mark_done(ctx, "models", platforms=platforms, scope=scope, changed=changed)
     ctx.say("Current settings:")
     ctx.say(registry.render_status(registry.status_rows(root=ctx.root, home=ctx.home), show_unset=True))
     return changed
@@ -620,6 +633,11 @@ def main(argv=None, *, out=None, input_fn=None, which=None, model_runner=None, c
         ctx.say("")
         ctx.say("interrupted. Finished steps are saved; run the wizard again to resume.")
         return 130
+    except EOFError:
+        ctx.say("")
+        ctx.say("input ended before the wizard finished. Finished steps are saved; run the wizard again "
+                "in a terminal, or use --yes / --dry-run.")
+        return 2
 
 
 INSTALL_STATE_WORDS = ("created", "updated", "unchanged", "initialized", "written", "would-")

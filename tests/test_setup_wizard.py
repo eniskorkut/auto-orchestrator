@@ -347,5 +347,65 @@ class AskHelperTests(unittest.TestCase):
         self.assertIn("answer y (evet) or n (hayir)", ctx.out.getvalue())
 
 
+class EndOfInputTests(WizardTestCase):
+    def test_eof_at_prompt_exits_2_with_one_message_and_no_traceback(self):
+        def ended(prompt):
+            raise EOFError
+
+        code, text, recorder = self.run_wizard(input_fn=ended)
+        self.assertEqual(code, 2)
+        self.assertIn("input ended before the wizard finished", text)
+        self.assertIn("--yes / --dry-run", text)
+        self.assertNotIn("Traceback", text)
+        self.assertEqual(recorder.installs(), [])
+
+    def _ctx(self, answers):
+        ans = iter(answers)
+
+        def input_fn(prompt):
+            try:
+                return next(ans)
+            except StopIteration:
+                raise EOFError
+
+        out = io.StringIO()
+        return wiz.Context(
+            root=self.root, home=self.home, home_override=True, os_name="posix",
+            sys_platform="darwin", python_version=(3, 11, 9), dry_run=False, yes=False,
+            interactive=True, restart=False, verbose=False, register_mcp=False, start_gateway=False,
+            out=out, input_fn=input_fn, which=fake_which, model_runner=fake_model_runner,
+            cmd_runner=Recorder(), mcp_runner=None, popen=None, sleep=lambda s: None,
+            state_path=self.state_path(), state={"version": 1, "steps": {}})
+
+    def test_eof_inside_model_wizard_does_not_mark_models_done(self):
+        ctx = self._ctx(["n"])  # project scope question answered, then input ends
+
+        def fake_setup(**kwargs):
+            # Mirrors model_setup.interactive_setup, which swallows EOFError and returns False.
+            try:
+                kwargs["input_fn"]("model? ")
+            except EOFError:
+                return False
+            return True
+
+        with mock.patch.object(wiz.model_setup, "interactive_setup", side_effect=fake_setup):
+            changed = wiz.step_models(ctx, {"platforms": ["codex"]})
+        self.assertFalse(changed)
+        self.assertNotIn("models", ctx.state["steps"])
+        self.assertFalse(self.state_path().exists())
+        self.assertIn("models not saved", ctx.out.getvalue())
+
+    def test_completed_model_wizard_still_marks_models_done(self):
+        ctx = self._ctx(["n"])
+
+        def fake_setup(**kwargs):
+            return True
+
+        with mock.patch.object(wiz.model_setup, "interactive_setup", side_effect=fake_setup):
+            changed = wiz.step_models(ctx, {"platforms": ["codex"]})
+        self.assertTrue(changed)
+        self.assertTrue(wiz.step_done(ctx, "models"))
+
+
 if __name__ == "__main__":
     unittest.main()

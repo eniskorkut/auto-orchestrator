@@ -306,12 +306,19 @@ def interactive_setup(*, root=None, home=None, scope=None, platforms=None, runne
     """Wizard entry point shared by model_setup and the installers.
 
     Asks for the scope when a project root is known and no scope was given.
+    End of input (EOF, e.g. stdin redirected from NUL) is not an error: the wizard
+    is skipped, nothing is written and False is returned. Ctrl+C still propagates.
     """
-    if scope is None and root is not None:
-        scope = _ask_scope(input_fn, emit)
-    scope, path = resolve_scope(scope, root, home)
-    return run_wizard(path=path, root=root, home=home, runner=runner, which=which,
-                      input_fn=input_fn, platforms=platforms)
+    try:
+        if scope is None and root is not None:
+            scope = _ask_scope(input_fn, emit)
+        scope, path = resolve_scope(scope, root, home)
+        return run_wizard(path=path, root=root, home=home, runner=runner, which=which,
+                          input_fn=input_fn, platforms=platforms)
+    except EOFError:
+        emit("model wizard skipped: there is no input. Choose models later with: "
+             "python tools/model_setup.py [--root PATH]")
+        return False
 
 
 def _stdin_is_tty() -> bool:

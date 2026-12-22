@@ -951,6 +951,49 @@ class WizardPresentationTests(ConfigTestBase):
         self.assertFalse(registry.project_config_path(self.root).exists())
 
 
+class EndOfInputTests(ConfigTestBase):
+    def answers_then_eof(self, answers):
+        pending = iter(answers)
+
+        def input_fn(prompt=""):
+            try:
+                return next(pending)
+            except StopIteration:
+                raise EOFError
+        return input_fn
+
+    def assert_skipped_without_writing(self, input_fn):
+        code_path = registry.global_config_path(self.home)
+        out_stream, err_stream = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_stream), redirect_stderr(err_stream):
+            result = model_setup.interactive_setup(
+                root=self.root, home=self.home, runner=codex_runner(), which=codex_which(),
+                input_fn=input_fn)
+        self.assertIs(result, False)
+        self.assertIn("model wizard skipped", out_stream.getvalue())
+        self.assertNotIn("Traceback", out_stream.getvalue() + err_stream.getvalue())
+        self.assertFalse(code_path.exists())
+        self.assertFalse(registry.project_config_path(self.root).exists())
+
+    def test_eof_at_scope_question_skips_wizard(self):
+        self.assert_skipped_without_writing(self.answers_then_eof([]))
+
+    def test_eof_mid_wizard_skips_and_writes_nothing(self):
+        # Scope "global", then EOF at the first model question.
+        self.assert_skipped_without_writing(self.answers_then_eof(["1"]))
+
+    def test_eof_mid_wizard_after_a_model_choice_still_writes_nothing(self):
+        # Scope "global", choose codex orchestrator model 1, then EOF before the save question.
+        self.assert_skipped_without_writing(self.answers_then_eof(["1", "1"]))
+
+    def test_keyboard_interrupt_is_not_swallowed(self):
+        def input_fn(prompt=""):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            quiet(model_setup.interactive_setup, root=self.root, home=self.home,
+                  runner=codex_runner(), which=codex_which(), input_fn=input_fn)
+
+
 class OverrideRunnerTests(ConfigTestBase):
     def test_plan_reports_override_source(self):
         from tools import agent_runner
