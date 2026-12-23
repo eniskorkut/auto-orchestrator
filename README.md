@@ -13,7 +13,7 @@
 
 ![Auto-Orchestrator evidence dashboard showing three synthetic demo projects](docs/assets/dashboard-overview.png)
 
-<p align="center"><em>Evidence console in demo mode. All data is synthetic and labelled <code>DEMO DATA</code>.</em></p>
+<p align="center"><em>Evidence console in demo mode. All data is synthetic and labelled <code>Demo data</code>.</em></p>
 
 ## Quick setup
 
@@ -332,7 +332,7 @@ IDE, fence, handoff age, drift and the next recommended action. Missing evidence
 renders as `unknown`.
 
 All three dashboard images come from the real application running with
-`--demo`; the `DEMO DATA` badge is visible. They are not real user data or a
+`--demo`; the **Demo data** badge is visible. They are not real user data or a
 benchmark.
 
 The dashboard is read-only apart from two writes. It can allow or deny one

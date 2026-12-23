@@ -12,7 +12,7 @@ kanıtlarını toplamak ve IDE değişse bile proje hafızasını sürdürmektir
 
 ![Auto-Orchestrator dashboard genel görünümü — demo verisi](assets/dashboard-overview.png)
 
-> Görseldeki tüm veriler sentetiktir ve arayüzde **DEMO DATA** olarak
+> Görseldeki tüm veriler sentetiktir ve arayüzde **Demo data** olarak
 > etiketlenmiştir. Gerçek bir test sonucu veya performans ölçümü değildir.
 
 ## Hızlı kurulum
@@ -257,7 +257,7 @@ durdurmaz, görev sahiplenmez veya worktree birleştirmez. Sekmeler:
 
 ![Doğrulanmış tamamlama ve kanıt zinciri — demo verisi](assets/verified-completion.png)
 
-> Üç dashboard görseli de demo modundan alınmıştır; **DEMO DATA** etiketi
+> Üç dashboard görseli de demo modundan alınmıştır; **Demo data** etiketi
 > görünür. Gerçek kullanıcı verisi, kaynak kodu veya gizli anahtar içermez.
 
 ## 8. Nasıl kaldırılır?

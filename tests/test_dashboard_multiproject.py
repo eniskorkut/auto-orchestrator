@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -429,6 +430,26 @@ class DemoModeTests(unittest.TestCase):
                              "unknown"} <= statuses)
             self.assertTrue(catalog.global_overview()["demo"])
             self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_demo_project_ids_are_fixed_across_checkout_folders(self):
+        # tests/js/test_demo_layout.mjs hardcodes the same ai-lab id.
+        ai_lab_id = "p_219c220f120d7a76"
+        ids_by_folder = []
+        original_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as temp_a, tempfile.TemporaryDirectory() as temp_b:
+            for folder in (temp_a, temp_b):
+                os.chdir(folder)
+                try:
+                    with mock.patch.dict(os.environ, {"AUTO_ORCHESTRATOR_HOME": folder}):
+                        catalog = _demo_catalog()
+                finally:
+                    os.chdir(original_cwd)
+                ids_by_folder.append(sorted(catalog.projects))
+        self.assertEqual(ids_by_folder[0], ids_by_folder[1])
+        self.assertEqual(len(set(ids_by_folder[0])), 3)
+        for project_id in ids_by_folder[0]:
+            self.assertRegex(project_id, re.compile(r"^p_[0-9a-f]{16}$"))
+        self.assertIn(ai_lab_id, ids_by_folder[0])
 
     def test_demo_office_rooms_departments_and_unbound_roster(self):
         with tempfile.TemporaryDirectory() as temp:

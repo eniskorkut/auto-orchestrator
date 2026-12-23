@@ -495,7 +495,6 @@
       class: 'office-chip muted', 'data-bucket': 'unlinked',
       text: t('office.summary.unlinked', { count: summary.unlinked }),
     }));
-    chips.push(h('span', { class: 'office-chip muted', text: t('office.legend') }));
     host.append(...chips);
   }
 
@@ -702,10 +701,6 @@
       ),
       canvas,
       tooltip,
-      h('div', { class: 'office-map-hint' },
-        h('span', { class: 'hint-pointer', text: t('office.mapHint') }),
-        h('span', { class: 'hint-touch', text: t('office.mapHintTouch') }),
-      ),
       editbar,
     );
     const roster = h('aside', { class: 'office-roster', 'aria-label': t('office.roster') },
@@ -716,7 +711,14 @@
       h('div', { class: 'office-roster-list', role: 'list' }),
       h('p', { class: 'office-roster-note', text: t('office.rosterNote') }),
     );
-    const shell = h('div', { class: 'office-shell' }, stage, roster);
+    const mapColumn = h('div', { class: 'office-map-col' },
+      stage,
+      h('p', { class: 'office-map-hint' },
+        h('span', { class: 'hint-pointer', text: t('office.mapHint') }),
+        h('span', { class: 'hint-touch', text: t('office.mapHintTouch') }),
+      ),
+      h('p', { class: 'office-legend', text: t('office.legend') }));
+    const shell = h('div', { class: 'office-shell' }, mapColumn, roster);
     clear(root);
     root.append(shell);
     root.querySelectorAll('[data-office-zoom]').forEach((button) => {
@@ -817,7 +819,7 @@
           : entry.kind === 'managed' ? entry.managed?.status : entry.agent?.status }),
         h('span', { class: 'office-agent-copy' },
           h('strong', { text: name }),
-          h('span', { text: `${room} · ${status}` }),
+          h('span', { class: 'office-agent-meta', text: `${room} · ${status}` }),
         ),
         h('span', { class: 'office-agent-arrow', 'aria-hidden': 'true', text: '›' }),
       );

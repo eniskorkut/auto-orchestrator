@@ -47,7 +47,7 @@ A persistent agent definition and a real working session are different things.
 - A registry agent without a binding stays in the roster with **no character on the map**. It is never shown as working, idle or walking.
 - Native sessions without a binding appear as **Unlinked native session** characters in the Spawn/Lobby. No name or role is invented for them.
 - Duplicate snapshots or repeated events with the same `session_key` update the existing character; they do not spawn a second one.
-- Demo mode may create synthetic sessions, but every demo page is labelled `DEMO DATA` and the sessions are never written to disk.
+- Demo mode may create synthetic sessions, but every demo page is labelled `Demo data` and the sessions are never written to disk.
 
 The visual sequence is:
 

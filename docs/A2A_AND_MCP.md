@@ -55,7 +55,7 @@ A request that the mode cannot decide alone (the "asks a human" column) becomes 
    `waiting for approval: execute (python3 -m unittest)`. It still counts as running and can be cancelled.
 2. The approval is listed by `GET /admin/approvals` (oldest first, pending only).
 3. A human answers in the dashboard: run `python tools/dashboard.py --root <root> --open` from this
-   repository and open "Permission requests" (the shield button in the header). The copy placed by the
+   repository and open "Permission requests" (the shield button in the top toolbar). The copy placed by the
    global installer cannot reach the gateway. The dashboard relays the answer to
    `POST /admin/approvals/<id>`. Only `allow` lets the action run. Any other
    outcome is a denial.

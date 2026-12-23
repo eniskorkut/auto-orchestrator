@@ -31,7 +31,7 @@ Try the interface without any recorded evidence:
 python tools/dashboard.py --demo --open
 ```
 
-Demo mode is labelled **DEMO DATA** in the header. It reads no project evidence, writes nothing to disk, and is not a benchmark.
+Demo mode is labelled **Demo data** in the top toolbar. It reads no project evidence, writes nothing to disk, and is not a benchmark.
 
 ### Installed copies
 
@@ -67,11 +67,15 @@ Run IDs must match `[A-Za-z0-9][A-Za-z0-9._-]{0,79}`. Symlinked evidence files a
 
 ## Screens
 
+### All projects
+
+The first screen lists every registered project. A facts line gives the project count, active tasks, runs, verified runs and agent sessions. **Needs attention** lists pending permission requests, project evidence errors, failed or cancelled runs and blocked tasks; each row opens the screen where it can be handled (Review, Runs or Open board). The project list has one row per project with active tasks, blocked tasks, errors, verified runs and last activity, and each row opens that project's Office. A value that could not be read shows as "—", never as 0.
+
 ### Runs
 
-The default tab has a fleet overview and a searchable run list.
+The Runs screen starts with a stat strip above a searchable run list.
 
-**Overview KPIs:** runs recorded, gate-verified count and rate, self-reported claims, open and recently active runs, recorded agent spans, mutations, and the largest observed overlap in a single run. The verified card's tooltip states that verification is a re-check against the current policy; the overlap card is explicitly labelled **not time saved**.
+**Stat strip:** runs recorded, gate-verified count and rate, self-reported claims, open and recently active runs, recorded agent spans, mutations, and the largest observed overlap in a single run. The Verified tile's tooltip states that verification is a re-check against the current policy; the observed overlap tile is explicitly labelled **not time saved**.
 
 **Run list:** filter by all, verified, open or failed, and select a run to inspect:
 
@@ -104,13 +108,13 @@ A recorded task state is not by itself proof that an agent ran or that tests pas
 
 ### Managed worktrees
 
-This tab lists only worktrees with Auto-Orchestrator manifests, not every Git worktree. Each card shows the task, branch, short base commit and path. When the directory exists, a read-only `git status --porcelain` supplies the changed-file count; a missing path is flagged for manual reconciliation.
+This screen lists only worktrees with Auto-Orchestrator manifests, not every Git worktree. Each row shows the task, branch, short base commit and path. When the directory exists, a read-only `git status --porcelain` supplies the changed-file count; a missing path is flagged for manual reconciliation.
 
 **Clean is a worktree status, not a tested merge.** The console never merges, cleans or deletes a branch. Integration still requires the main agent's review and tests.
 
 ### Models
 
-The Models tab chooses the **Lead** (`orchestrator`) and **Worker** (`subagent`) model and effort for each platform. The Lead plans, hands out work and decides; the Worker does one task and tests it. The **Apply to** selector chooses *All projects* (global) or *This project*; a project choice replaces the global choice for that project only. Saving writes the same `models.toml` as `tools/model_setup.py`, and the change applies from the next dispatch. Nothing is sent to a model from this screen. The model list of one platform is read from its CLI only when it is requested (cached for 60 seconds). In `--demo` mode the screen is read-only and a save returns `403`.
+The Models screen chooses the **Lead** (`orchestrator`) and **Worker** (`subagent`) model and effort for each platform. The Lead plans, hands out work and decides; the Worker does one task and tests it. The **Apply to** selector chooses *All projects* (global) or *This project*; a project choice replaces the global choice for that project only. Saving writes the same `models.toml` as `tools/model_setup.py`, and the change applies from the next dispatch. Nothing is sent to a model from this screen. The model list of one platform is read from its CLI only when it is requested (cached for 60 seconds). In `--demo` mode the screen is read-only and a save returns `403`.
 
 Routes:
 
@@ -208,7 +212,7 @@ and [V741_RELIABILITY.md](V741_RELIABILITY.md).
 
 ## Permission requests
 
-Agents that run through the local A2A gateway can ask before they run a command, delete a file or write outside their project. Pending requests are listed in the **Permission requests** panel, which opens from the shield button in the header on every view and project. The button shows the pending count, and the page title shows it too.
+Agents that run through the local A2A gateway can ask before they run a command, delete a file or write outside their project. Pending requests are listed in the **Permission requests** panel, which opens from the shield button in the top toolbar on every screen and project. The button shows the pending count, and the page title shows it too.
 
 Each request shows the agent, the project root, the reason in plain words, the full command in a monospace block, the affected paths, a collapsible diff and a live countdown to expiry. Command and diff text is shown as text only. Invisible and bidirectional control characters are shown as escapes such as `\u202E`, so a command cannot hide its real content. A notice is shown whenever the gateway truncated a command or a diff.
 
@@ -263,17 +267,18 @@ These mechanisms reduce repeated reads and transfers; they are not a substitute 
 |---|---|
 | **No runs shown** | Confirm `--root` points at the project with `.auto-orchestrator/runs/*.jsonl`, and that a hook or plugin actually wrote events. `python tools/perf.py --root . audit --json` categorizes missing terminal evidence. Use `--demo` to inspect the interface without evidence. |
 | **Port already in use** | Startup prints `DASHBOARD ERROR: cannot bind 127.0.0.1:8765`. Use `--port 8766` (or another free port) or `--port 0` to let the OS choose; the actual URL is printed. |
-| **Demo data looks real** | Check for the **DEMO DATA** badge and `demo-project` root. Demo is synthetic, reads no project evidence, writes nothing and is not a benchmark. Restart without `--demo` for live evidence. |
+| **Demo data looks real** | Check for the **Demo data** badge in the toolbar and the `demo-project` root. Demo is synthetic, reads no project evidence, writes nothing and is not a benchmark. Restart without `--demo` for live evidence. |
 | **Another machine cannot connect** | Expected. The server binds only `127.0.0.1` and has no host option. Use a browser on the same machine; do not expose the port through a tunnel or proxy. |
 | **Local browser cannot connect** | Use the exact printed URL. A local proxy configured to intercept loopback may need `127.0.0.1`/`localhost` in its bypass list. If a local firewall blocks Python from listening, allow it for local use. |
 | **Task board is empty or unavailable** | The board needs `.auto-orchestrator/supervisor.sqlite3` with the expected Supervisor schema. Check the path and use `python tools/supervisor.py --root . status --run-id RUN` for the authoritative view. A locked or invalid database is reported as unavailable rather than guessed. |
 | **Worktrees are missing** | Only manifests under the repository's Git directory are listed. Create a managed worktree with `python tools/worktree.py --repo . create --task-id TASK`. A missing worktree path is flagged; the console does not repair it. |
 | **Verification changed to rejected** | The current `.auto-orchestrator/verification.json` policy may differ from the policy that produced the recorded checks, or the check IDs no longer match. Restore the matching policy or rerun the checks; do not edit the JSONL to force verification. |
 | **Run shows Invalid log** | The JSONL is malformed before the last line or exceeds the size/event limits. A torn final line alone appears as **partial write**. A symlinked run log is omitted rather than read. Inspect a visible run with `python tools/perf.py --root . diagnose --run-id RUN`. |
-| **Header says offline** | The server may have stopped, or `/api/state` polling failed. Check the terminal running the dashboard and refresh once the server is back. |
+| **Toolbar says offline** | The server may have stopped, or `/api/state` polling failed. Check the terminal running the dashboard and refresh once the server is back. |
 
 ## Related documentation
 
+- [DASHBOARD_DESIGN.md](DASHBOARD_DESIGN.md) — **Changing the look**: layout, type, colour and the rules for UI changes.
 - [BENCHMARK.md](../BENCHMARK.md) — matched serial/orchestrated measurement protocol; the only route to a speedup claim.
 - [V6 native supervision](V6_NATIVE_SUPERVISION.md) — Supervisor claims, native start/stop and completion rules.
 - [Native Supervisor platform matrix](NATIVE_SUPERVISOR_PLATFORM_MATRIX.md) — per-client evidence gaps and smoke acceptance.

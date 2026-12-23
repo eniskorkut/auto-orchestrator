@@ -69,7 +69,8 @@ test.describe('Models screen (demo)', () => {
     expect(columns).toBe(1);
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow).toBeLessThanOrEqual(0);
-    const height = await page.locator('#model-codex-subagent-model').evaluate((node) => node.getBoundingClientRect().height);
+    // offsetHeight: the entry animation shifts getBoundingClientRect() by a fraction of a pixel.
+    const height = await page.locator('#model-codex-subagent-model').evaluate((node) => node.offsetHeight);
     expect(height).toBeGreaterThanOrEqual(44);
   });
 

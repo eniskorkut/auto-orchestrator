@@ -22,8 +22,14 @@ available; functional E2E still runs.
 - `teamwork.spec.mjs` covers the milestone progress panel, task filtering,
   office milestone strip and narrow-screen behavior.
 - `models.spec.mjs` covers the Models screen: Lead and Worker per platform, the read-only demo, missing or signed-out platforms, keyboard labels, Turkish text and 390 px layout. Its live check edits a real dashboard only when `AO_MODELS_E2E_PROJECT` and `AO_MODELS_E2E_HOME` are set, for example a dashboard started with a temporary HOME and project; it then reads `models.toml` from that HOME.
+- `design.spec.mjs` checks the design rules in `docs/DASHBOARD_DESIGN.md`: the
+  12 px type floor, no page-level horizontal overflow at five widths, the
+  sidebar layout (and its compact top bar and sideways sections row at 860 px
+  and below), text contrast in both themes, and Turkish labels.
 - `helpers.mjs` resolves demo project ids, waits for walks to settle and reads
-  the renderer's read-only debug state. It never changes evidence.
+  the renderer's read-only debug state. It never changes evidence. Demo project
+  ids are fixed (`_demo_project_id` in `tools/dashboard.py`), so the results do
+  not depend on the checkout folder or OS.
 - `screenshots/` contains the visual baselines and full-page review captures at
   1440×900, 1280×800, 768×1024 and 390×844.
 

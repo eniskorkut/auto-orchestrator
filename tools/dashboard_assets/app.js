@@ -676,6 +676,13 @@
     }
   }
 
+  function setAllProjectsCurrent(current) {
+    const link = $('#all-projects-link');
+    if (!link) return;
+    if (current) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+
   function showView(name) {
     for (const view of $$('.view')) {
       view.classList.toggle('hidden', view.id !== `view-${name}`);
@@ -700,10 +707,10 @@
   function fmtAgoShort(timestamp) {
     if (!timestamp) return '—';
     const diff = Math.max(0, Date.now() / 1000 - Number(timestamp));
-    if (diff < 60) return `${Math.round(diff)}s`;
-    if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
-    return `${Math.floor(diff / 86400)}d`;
+    if (diff < 60) return t('overview.ago.seconds', { n: Math.round(diff) });
+    if (diff < 3600) return t('overview.ago.minutes', { n: Math.floor(diff / 60) });
+    if (diff < 86400) return t('overview.ago.hours', { n: Math.floor(diff / 3600) });
+    return t('overview.ago.days', { n: Math.floor(diff / 86400) });
   }
 
   function fmtDateTimeShort(timestamp) {
@@ -792,8 +799,12 @@
     const badge = $('#demo-badge');
     if (!badge) return;
     badge.classList.toggle('hidden', !state.demo);
-    badge.textContent = t('top.demo');
     badge.title = t('top.demoTitle');
+    badge.setAttribute('aria-label', t('top.demoTitle'));
+    if (!badge.querySelector('.demo-full')) {
+      clear(badge);
+      badge.append(h('span', { class: 'demo-full', text: t('top.demo') }), h('span', { class: 'demo-short', text: t('top.demoShort') }));
+    }
   }
 
   function updateLiveBadge() {
@@ -836,6 +847,8 @@
   function renderUpdated() {
     const host = $('#updated');
     if (!host) return;
+    host.classList.toggle('hidden', state.mode === 'overview');
+    if (state.mode === 'overview') return;
     if (!state.lastFetch) {
       host.textContent = t('live.notUpdated');
       return;
@@ -1041,6 +1054,13 @@
     return null;
   }
 
+  function metricCell(col, value, label, unit, level = '', title = null) {
+    return h('span', { class: 'pc-cell', 'data-col': col, role: 'group', 'aria-label': `${label}: ${value}`, title },
+      h('span', { class: 'pc-val', 'data-level': level || null, text: value }),
+      h('span', { class: 'pc-unit', text: unit }),
+    );
+  }
+
   function overviewCard(project, globalProject) {
     const overview = globalProject?.overview || null;
     const error = globalProject?.error || null;
@@ -1048,77 +1068,175 @@
     const blockers = Number(overview?.blockers || 0);
     const errors = overview?.errors != null ? Number(overview.errors) : (error ? 1 : 0);
     const tone = error || status?.tone === 'bad' ? 'bad' : blockers || errors ? 'warn' : 'ok';
-    const theme = project.theme || globalProject?.theme || null;
-    const runs = overview?.runs ?? null;
-    const agents = overview?.agents ?? null;
-    const active = overview?.active_tasks ?? null;
-    const verified = overview?.verified ?? null;
-    const linked = globalProject?.linked_agent_count ?? 0;
-    const registered = globalProject?.agent_count ?? project.agents?.length ?? 0;
     const lastActivity = overview?.last_activity ?? null;
     const aria = t('overview.cardAria', {
       name: project.name,
-      runs: runs ?? '—',
-      agents: agents ?? '—',
-      active: active ?? '—',
+      runs: overview?.runs ?? '—',
+      agents: overview?.agents ?? '—',
+      active: overview?.active_tasks ?? '—',
       blockers: overview?.blockers ?? '—',
       errors,
     });
-    const stats = h('div', { class: 'project-stats' });
+    const showStatus = status && status.tone !== 'ok';
+    const main = h('div', { class: 'pc-main' },
+      h('div', { class: 'pc-name-line' },
+        h('h2', { class: 'project-name', text: project.name }),
+        showStatus ? h('span', { class: 'pc-status', 'data-tone': status.tone },
+          h('span', { class: 'pc-dot', 'aria-hidden': 'true' }),
+          h('span', { text: status.label }),
+        ) : null,
+        overview?.live ? h('span', { class: 'pc-live', text: t('overview.liveCount', { count: fmtNumber(overview.live) }) }) : null,
+      ),
+      h('p', { class: 'project-desc', text: project.description || t('overview.noDescription') }),
+      project.root ? h('p', { class: 'project-root', text: project.root }) : null,
+      error ? h('p', { class: 'project-error-line', text: `${t('overview.projectError')}: ${String(error)}` }) : null,
+    );
+    const metrics = h('div', { class: 'pc-metrics' });
     if (!overview) {
-      stats.append(h('p', { class: 'project-error-line', text: t('overview.statsUnavailable') }));
+      metrics.append(h('p', { class: 'pc-unavailable', text: t('overview.statsUnavailable') }));
     } else {
-      stats.append(
-        h('div', { class: 'project-stat' },
-          h('div', { class: 'k', text: t('overview.tasks') }),
-          h('div', { class: 'v', text: fmtNumber(overview.tasks) }),
-          h('div', { class: 'sub', text: t('overview.tasksSub', { active: fmtNumber(overview.active_tasks) }) }),
-        ),
-        h('div', { class: 'project-stat' },
-          h('div', { class: 'k', text: t('overview.agents') }),
-          h('div', { class: 'v', text: fmtNumber(agents) }),
-          h('div', { class: 'sub', text: t('overview.registeredSub', { registered: fmtNumber(registered), linked: fmtNumber(linked) }) }),
-        ),
-        h('div', { class: 'project-stat', 'data-tone': blockers ? 'warn' : '' },
-          h('div', { class: 'k', text: t('overview.blockers') }),
-          h('div', { class: 'v', text: fmtNumber(overview.blockers) }),
-          h('div', { class: 'sub', text: t('overview.blockersSub') }),
-        ),
-        h('div', { class: 'project-stat', 'data-tone': errors ? 'bad' : '' },
-          h('div', { class: 'k', text: t('overview.errors') }),
-          h('div', { class: 'v', text: fmtNumber(errors) }),
-          h('div', { class: 'sub', text: `${t('overview.runs')} ${fmtNumber(overview.runs)}` }),
-        ),
-        h('div', { class: 'project-stat', 'data-tone': overview.verified ? 'ok' : '' },
-          h('div', { class: 'k', text: t('overview.verification') }),
-          h('div', { class: 'v' }, fmtNumber(overview.verified), h('small', { text: ` ${pct(overview.verified_rate)}` })),
-          h('div', { class: 'sub', text: t('overview.verifiedCount', { count: fmtNumber(verified) }) }),
-        ),
-        h('div', { class: 'project-stat', title: lastActivity ? fmtDateTime(lastActivity) : null },
-          h('div', { class: 'k', text: t('overview.lastActivity') }),
-          h('div', { class: 'v', text: fmtAgoShort(lastActivity) }),
-          h('div', { class: 'sub', text: lastActivity ? fmtDateTimeShort(lastActivity) : t('common.unknown') }),
-        ),
+      metrics.append(
+        metricCell('active', t('overview.ofCount', { a: fmtNumber(overview.active_tasks), b: fmtNumber(overview.tasks) }),
+          t('overview.col.active'), t('overview.unit.active')),
+        metricCell('blocked', fmtNumber(blockers), t('overview.col.blocked'), t('overview.unit.blocked'),
+          blockers ? 'warn' : 'zero'),
+        metricCell('errors', fmtNumber(errors), t('overview.col.errors'), t('overview.unit.errors'),
+          errors ? 'bad' : 'zero'),
+        metricCell('verified', t('overview.ofCount', { a: fmtNumber(overview.verified), b: fmtNumber(overview.runs) }),
+          t('overview.col.verified'), t('overview.unit.verified')),
+        metricCell('last', fmtAgoShort(lastActivity), t('overview.col.last'), '',
+          '', lastActivity ? fmtDateTime(lastActivity) : null),
       );
     }
     return h('a', {
       class: 'project-card', href: `#/p/${encodeURIComponent(project.project_id)}/office`,
       'data-tone': tone, 'aria-label': aria,
-    },
-      h('div', { class: 'project-card-head' },
-        h('h2', { class: 'project-name', text: project.name }),
-        theme ? h('span', { class: 'project-theme', 'data-theme': theme, text: t(`office.theme.${theme}`) }) : null,
-      ),
-      h('p', { class: 'project-desc', text: project.description || t('overview.noDescription') }),
-      project.root ? h('p', { class: 'project-root', text: project.root }) : null,
-      stats,
-      error ? h('p', { class: 'project-error-line', text: `${t('overview.projectError')}: ${String(error)}` }) : null,
-      h('div', { class: 'project-foot' },
-        status ? h('span', { class: 'status-badge', 'data-status': status.tone === 'ok' ? 'completed' : status.tone === 'bad' ? 'failed' : 'unknown', text: status.label }) : null,
-        overview?.live ? h('span', { text: t('overview.liveCount', { count: fmtNumber(overview.live) }) }) : null,
-        h('span', { class: 'open' }, t('overview.open'), icon('arrow')),
-      ),
-    );
+    }, main, metrics);
+  }
+
+  function renderProjectHead(show) {
+    const host = $('#project-head');
+    if (!host) return;
+    clear(host);
+    host.hidden = !show;
+    if (!show) return;
+    for (const key of ['overview.col.project', 'overview.col.active', 'overview.col.blocked',
+      'overview.col.errors', 'overview.col.verified', 'overview.col.last']) {
+      host.append(h('span', { text: t(key) }));
+    }
+  }
+
+  function factCount(value, base) {
+    const count = value == null ? '—' : fmtNumber(value);
+    return t(`${base}.${value === 1 ? 'one' : 'other'}`, { count });
+  }
+
+  let attentionAll = false;
+  let attentionSignature = null;
+  const ATTENTION_LIMIT = 6;
+
+  /* Items that need the owner, in a fixed order: permission requests, then per
+     project its status, failed or cancelled runs, and tasks that wait. */
+  function attentionItems() {
+    const items = [];
+    const pending = state.approvals?.items?.length || 0;
+    if (pending) {
+      items.push({
+        key: 'approvals', tone: 'warn', icon: 'shield',
+        text: factCountText(pending, 'attention.approvals'),
+        action: t('attention.action.review'),
+        onclick: () => openApprovals(true),
+      });
+    }
+    for (const entry of state.global?.projects || []) {
+      const id = entry.project_id;
+      const base = `#/p/${encodeURIComponent(id)}`;
+      const name = entry.name || id;
+      const status = projectStatusMeta(entry);
+      const bad = Boolean(entry.error) || status?.tone === 'bad';
+      if (bad || status?.tone === 'warn') {
+        items.push({
+          key: `status:${id}`, tone: bad ? 'bad' : 'warn', icon: bad ? 'alert' : 'clock',
+          text: t(bad ? 'attention.projectError' : 'attention.projectUnavailable', { name }),
+          action: t('common.openProject'), href: `${base}/office`,
+        });
+      }
+      const overview = entry.overview || null;
+      const errors = overview?.errors != null ? Number(overview.errors) : 0;
+      if (errors > 0) {
+        items.push({
+          key: `errors:${id}`, tone: 'bad', icon: 'alert',
+          text: `${name}: ${t('attention.failed', { count: fmtNumber(errors) })}`,
+          action: t('attention.action.runs'), href: `${base}/runs`,
+        });
+      }
+      const blockers = Number(overview?.blockers || 0);
+      if (blockers > 0) {
+        items.push({
+          key: `blocked:${id}`, tone: 'warn', icon: 'clock',
+          text: `${name}: ${factCountText(blockers, 'attention.blocked')}`,
+          action: t('attention.action.board'), href: `${base}/board`,
+        });
+      }
+    }
+    return items;
+  }
+
+  function factCountText(count, base) {
+    return t(`${base}.${count === 1 ? 'one' : 'other'}`, { count: fmtNumber(count) });
+  }
+
+  function attentionRow(item) {
+    const content = [
+      h('span', { class: 'attn-icon', 'data-tone': item.tone, 'aria-hidden': 'true' }, icon(item.icon)),
+      h('span', { class: 'attn-text', text: item.text }),
+      h('span', { class: 'attn-action' }, item.action, icon('arrow')),
+    ];
+    const attrs = { class: 'attn-row', 'data-tone': item.tone, 'data-attn-key': item.key };
+    if (item.href) return h('a', { ...attrs, href: item.href }, ...content);
+    return h('button', { ...attrs, type: 'button', onclick: item.onclick }, ...content);
+  }
+
+  function renderAttention() {
+    const section = $('#overview-attention');
+    const list = $('#attention-list');
+    const quiet = $('#attention-quiet');
+    if (!section || !list || !quiet) return;
+    const items = attentionItems();
+    const loaded = Boolean(state.global) && !state.globalError && !state.fatalError;
+    const visible = attentionAll ? items : items.slice(0, ATTENTION_LIMIT);
+    const signature = JSON.stringify([visible.map((item) => [item.key, item.text, item.tone, item.action]), items.length, attentionAll]);
+    section.classList.toggle('hidden', state.mode !== 'overview' || (!items.length && !loaded));
+    quiet.classList.toggle('hidden', items.length > 0 || !loaded);
+    quiet.textContent = items.length || !loaded ? '' : t('attention.quiet');
+    if (signature === attentionSignature) return;
+    attentionSignature = signature;
+    const focused = list.contains(document.activeElement) ? document.activeElement.dataset.attnKey : null;
+    clear(list);
+    for (const item of visible) list.append(attentionRow(item));
+    if (!attentionAll && items.length > ATTENTION_LIMIT) {
+      list.append(h('div', { class: 'attn-more' },
+        button(t('attention.showAll', { count: fmtNumber(items.length) }), () => {
+          attentionAll = true;
+          attentionSignature = null;
+          renderAttention();
+        }),
+      ));
+    }
+    if (focused) {
+      const again = list.querySelector(`[data-attn-key="${CSS.escape(focused)}"]`);
+      if (again) again.focus({ preventScroll: true });
+    }
+  }
+
+  function renderProjectsFacts(totals, projectCount) {
+    return [
+      factCount(totals?.projects ?? projectCount, 'overview.facts.projects'),
+      factCount(totals?.active_tasks, 'overview.facts.activeTasks'),
+      factCount(totals?.runs, 'overview.facts.runs'),
+      factCount(totals?.verified, 'overview.facts.verified'),
+      factCount(totals?.agents, 'overview.facts.agents'),
+    ];
   }
 
   function renderGlobalNotice() {
@@ -1168,6 +1286,7 @@
     clear(grid);
     clear(stateHost);
     renderGlobalNotice();
+    renderUpdated();
 
     if (registry) {
       if (state.registryPath) {
@@ -1186,36 +1305,21 @@
     }
 
     if (state.registryLoading && !projects.length) {
-      for (let index = 0; index < 6; index += 1) {
-        totalsHost.append(h('div', { class: 'kpi' },
-          h('div', { class: 'kpi-label', text: t('common.loading') }),
-          h('div', { class: 'kpi-value', text: '—' }),
-        ));
-      }
+      append(totalsHost, [h('span', { class: 'fact', text: t('common.loading') })]);
       stateHost.append(h('div', { class: 'overview-loading' },
-        ...Array.from({ length: 4 }, () => h('div', { class: 'ghost-card' }))));
+        ...Array.from({ length: 4 }, () => h('div', { class: 'ghost-row' }))));
+      renderProjectHead(false);
+      renderAttention();
       return;
     }
 
-    const totals = state.global?.totals || null;
-    const totalsItems = [
-      { label: t('overview.projects'), value: totals?.projects ?? projects.length, sub: t('overview.projectsSub'), tone: 'accent' },
-      { label: t('overview.runs'), value: totals?.runs, sub: t('overview.runsSub'), tone: '' },
-      { label: t('overview.verified'), value: totals?.verified, sub: t('overview.verifiedSub'), tone: totals?.verified ? 'accent' : '' },
-      { label: t('overview.agents'), value: totals?.agents, sub: t('overview.agentsSessionsSub'), tone: '' },
-      { label: t('overview.activeTasks'), value: totals?.active_tasks, sub: t('overview.activeTasksSub'), tone: totals?.active_tasks ? 'warn' : '' },
-      { label: t('overview.blockers'), value: totals?.blockers, sub: t('overview.blockersSub'), tone: totals?.blockers ? 'warn' : '' },
-      { label: t('overview.errors'), value: totals?.errors, sub: t('overview.errorsSub'), tone: totals?.errors ? 'bad' : '' },
-    ];
-    for (const item of totalsItems) {
-      totalsHost.append(h('div', { class: `kpi ${item.tone || ''}` },
-        h('div', { class: 'kpi-label', text: item.label }),
-        h('div', { class: 'kpi-value', text: fmtNumber(item.value) }),
-        h('div', { class: 'kpi-sub', text: item.sub }),
-      ));
-    }
+    clear(totalsHost);
+    append(totalsHost, renderProjectsFacts(state.global?.totals || null, projects.length)
+      .map((text) => h('span', { class: 'fact', text })));
+    renderAttention();
 
     if (!projects.length) {
+      renderProjectHead(false);
       if (state.globalError || state.fatalError) {
         stateHost.append(emptyState({
           glyph: '!',
@@ -1234,6 +1338,7 @@
         }));
       }
     } else {
+      renderProjectHead(true);
       for (const project of projects) {
         const globalProject = globalProjects.get(project.project_id) || null;
         grid.append(overviewCard(project, globalProject));
@@ -1356,6 +1461,7 @@
     document.body.dataset.mode = 'overview';
     const tabs = $('#project-tabs');
     if (tabs) tabs.classList.add('hidden');
+    setAllProjectsCurrent(true);
     $('#live-badge')?.classList.add('hidden');
     updateDemoBadge();
     updatePath(null);
@@ -1405,6 +1511,7 @@
     updatePath(project);
     const tabs = $('#project-tabs');
     if (tabs) tabs.classList.remove('hidden');
+    setAllProjectsCurrent(false);
     if (!options.skipHash) writeHash(projectId, nextTab, { replace: Boolean(options.replaceHash) });
     setTab(nextTab, { updateHash: false });
     renderProjectLoading();
@@ -1670,6 +1777,7 @@
 
   function selectMilestone(run, milestone) {
     if (!run || !milestone) return;
+    const fromBoard = Boolean(document.activeElement?.closest?.('#board-milestones'));
     const current = state.milestoneFilter;
     if (current && current.runId === run.run_id && current.milestoneId === milestone.id) {
       state.milestoneFilter = null;
@@ -1683,6 +1791,20 @@
     renderMilestones();
     setTab('board');
     renderBoard();
+    // The board sits above the milestone list: bring it into view after a pick.
+    const board = $('#board');
+    const reduced = document.documentElement.dataset.motion === 'reduced'
+      || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    if (board) {
+      const top = board.getBoundingClientRect().top;
+      if (top < 0 || top > window.innerHeight * 0.6) {
+        board.scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
+      }
+    }
+    if (fromBoard) {
+      const again = document.querySelector(`#board-milestones [data-milestone-id="${CSS.escape(milestone.id)}"]`);
+      if (again) again.focus({ preventScroll: true });
+    }
   }
 
   function milestoneCard(run, milestone, options = {}) {
@@ -1696,7 +1818,7 @@
     const handoff = milestone.handoff || null;
     return h('button', {
       class: `milestone-card${selected ? ' selected' : ''}`,
-      type: 'button', 'data-status': milestone.status,
+      type: 'button', 'data-status': milestone.status, 'data-milestone-id': milestone.id,
       'aria-pressed': String(Boolean(selected)),
       onclick: () => selectMilestone(run, milestone),
     },
@@ -2018,7 +2140,7 @@
           h('strong', { text: t('ide.title') }),
         ),
         h('div', { class: 'ide-meta' },
-          demo ? h('span', { class: 'demo-chip', text: t('ide.demo') }) : null,
+          demo ? h('span', { class: 'demo-badge', text: t('ide.demo') }) : null,
           h('span', {
             class: `ide-state-chip${['blocked', 'stale'].includes(ownership.state) ? ' warning' : ''}`,
             'data-state': ownership.state || 'unknown',
@@ -2029,150 +2151,136 @@
           }) }),
         ),
       ),
-      h('div', { class: 'ide-ides' },
-        h('span', { class: 'ide-active', text: activeLabel }),
-        h('span', { class: 'ide-previous', text: previousLabel }),
-        h('span', { class: 'ide-last', text: lastLabel }),
-        h('span', {
-          class: 'ide-fence',
-          text: fenceLabel,
-        }),
-      ),
-      h('div', { class: 'ide-owner' },
-        h('span', { class: 'ide-owner-label', text: ownerLabel }),
-      ),
-      h('div', { class: 'ide-handoff' },
-        h('span', { class: 'memory-label', text: t('ide.handoff') }),
-        h('span', { class: 'ide-handoff-route', text: handoffLabel }),
-        h('span', { class: 'ide-handoff-age', text: handoffAge }),
-        handoffDigest ? h('span', { class: 'ide-handoff-digest', text: handoffDigest }) : null,
-        h('span', {
-          class: `ide-handoff-drift${drift === true ? ' warning' : ''}`,
-          'data-drift': drift == null ? 'unknown' : String(drift),
-          text: driftText,
-        }),
-      ),
-      h('div', { class: 'ide-current' },
-        h('span', { class: 'memory-label', text: t('ide.current') }),
-        ...currentNodes,
-      ),
-      h('div', { class: 'ide-next' },
-        h('span', { class: 'memory-label', text: t('ide.nextAction') }),
-        h('strong', { text: actionLabel }),
-      ),
-      h('div', {
-        class: 'ide-verification',
-        'data-state': verificationState,
-      },
-        h('span', { class: 'memory-label', text: t('ide.verification') }),
-        h('strong', { text: verificationLabel }),
-        verification?.commit
-          ? h('span', {
-            class: 'ide-verification-commit',
-            text: t('ide.commit', { commit: String(verification.commit).slice(0, 8) }),
-          })
-          : null,
-      ),
-      h('div', { class: 'ide-integrity' },
-        h('span', { class: 'memory-label', text: t('ide.integrity') }),
-        h('strong', { text: integrity?.integrity_policy || t('ide.unknown') }),
-        integrity?.chosen_mode
-          ? h('span', {
-            class: 'ide-integrity-mode',
-            text: t('ide.mode', {
-              mode: integrity.chosen_mode,
-              score: integrity.risk_score == null ? t('ide.unknown') : integrity.risk_score,
-            }),
-          })
-          : null,
-      ),
-      h('div', { class: 'ide-dispatches' },
-        h('span', { class: 'memory-label', text: t('ide.dispatches') }),
-        h('strong', {
-          text: dispatches
-            ? t('ide.dispatchesCount', {
-              active: dispatches.active || 0,
-              verified: dispatches.verified || 0,
-              unknown: dispatches.unknown || 0,
-            })
-            : t('ide.unknown'),
-        }),
-      ),
-      h('div', {
-        class: `ide-requirements${requirementWarning ? ' warning' : ''}`,
-        'data-status': requirementStatus,
-      },
-        h('span', { class: 'memory-label', text: t('ide.requirements') }),
-        h('strong', {
-          text: t(`ide.requirementsStatus.${requirementStatus}`),
-        }),
-        requirements.not_verified != null
-          ? h('span', {
-            class: 'ide-requirements-count',
-            text: t('memory.contractNotVerified', { count: requirements.not_verified }),
-          })
-          : null,
-      ),
-      question
-        ? h('div', { class: 'ide-question' },
-          h('span', { class: 'memory-label', text: t('ide.question') }),
-          h('strong', { text: question.question || t('ide.questionNone') }),
-          question.why
-            ? h('p', { class: 'ide-question-why', text: t('ide.questionWhy', { why: question.why }) })
-            : null,
-          question.rationale
-            ? h('p', { class: 'ide-question-rationale', text: t('ide.questionRationale', { rationale: question.rationale }) })
-            : null,
-          alternatives.length
-            ? h('div', { class: 'ide-question-alternatives' },
-              h('span', { class: 'memory-label', text: t('ide.questionAlternatives') }),
-              h('ul', {}, ...alternatives.map((item) => h('li', { text: item }))),
-            )
-            : null,
-        )
-        : null,
-      h('div', { class: 'ide-health' },
-        h('span', {
-          class: `ide-recovery${recovery.blocked ? ' warning' : ''}`,
-          'data-blocked': String(Boolean(recovery.blocked)),
-          text: t('ide.recovery', {
-            state: recovery.state || t('ide.unknown'),
+      h('div', { class: 'ide-rows' },
+        ideRow('ide-ides', t('ide.row.platforms'),
+          [h('span', { class: 'ide-active', text: activeLabel }),
+            h('span', { class: 'ide-previous', text: previousLabel }),
+            h('span', { class: 'ide-last', text: lastLabel }),
+            h('span', { class: 'ide-fence', text: fenceLabel })]),
+        ideRow('ide-owner', t('ide.row.owner'),
+          [h('span', { class: 'ide-owner-label', text: ownerLabel })]),
+        ideRow('ide-handoff', t('ide.handoff'), [
+          h('span', { class: 'ide-handoff-route', text: handoffLabel }),
+          h('span', { class: 'ide-handoff-age', text: handoffAge }),
+          handoffDigest ? h('span', { class: 'ide-handoff-digest', text: handoffDigest }) : null,
+          h('span', {
+            class: `ide-handoff-drift${drift === true ? ' warning' : ''}`,
+            'data-drift': drift == null ? 'unknown' : String(drift),
+            text: driftText,
           }),
-        }),
-        recovery.owner_process
-          ? h('span', {
-            class: 'ide-owner-process',
-            text: t('ide.ownerProcess', { state: recovery.owner_process }),
-          })
-          : null,
-        recovery.blocked
-          ? h('span', { class: 'ide-blocked', text: t('ide.blocked') })
-          : null,
-        recovery.orphaned_sessions
-          ? h('span', {
-            class: 'ide-orphaned',
-            text: t('ide.orphaned', { count: recovery.orphaned_sessions }),
-          })
-          : null,
-        h('span', {
-          class: `ide-stale${stale.is_stale === true ? ' warning' : ''}`,
-          'data-stale': stale.is_stale == null ? 'unknown' : String(stale.is_stale),
-          text: stale.is_stale == null
-            ? t('ide.staleUnknown')
-            : (stale.is_stale
-              ? t('ide.stale', {
-                reasons: (stale.reasons || []).join(', ') || t('memory.none'),
+        ]),
+        ideRow('ide-current', t('ide.current'), currentNodes),
+        ideRow('ide-next', t('ide.nextAction'), [h('strong', { text: actionLabel })]),
+        ideRow('ide-verification', t('ide.verification'), [
+          h('strong', { text: verificationLabel }),
+          verification?.commit
+            ? h('span', {
+              class: 'ide-verification-commit',
+              text: t('ide.commit', { commit: String(verification.commit).slice(0, 8) }),
+            })
+            : null,
+        ], { 'data-state': verificationState }),
+        ideRow('ide-integrity', t('ide.integrity'), [
+          h('strong', { text: integrity?.integrity_policy || t('ide.unknown') }),
+          integrity?.chosen_mode
+            ? h('span', {
+              class: 'ide-integrity-mode',
+              text: t('ide.mode', {
+                mode: integrity.chosen_mode,
+                score: integrity.risk_score == null ? t('ide.unknown') : integrity.risk_score,
+              }),
+            })
+            : null,
+        ]),
+        ideRow('ide-dispatches', t('ide.dispatches'), [
+          h('strong', {
+            text: dispatches
+              ? t('ide.dispatchesCount', {
+                active: dispatches.active || 0,
+                verified: dispatches.verified || 0,
+                unknown: dispatches.unknown || 0,
               })
-              : t('ide.stale', { reasons: t('memory.none') })),
-        }),
-        h('span', { class: 'ide-native', text: t('ide.nativeUnknown') }),
-        ide.snapshot_count
-          ? h('span', {
-            class: 'ide-snapshots',
-            text: t('ide.snapshots', { count: ide.snapshot_count }),
-          })
+              : t('ide.unknown'),
+          }),
+        ]),
+        ideRow('ide-requirements', t('ide.requirements'), [
+          h('strong', { text: t(`ide.requirementsStatus.${requirementStatus}`) }),
+          requirements.not_verified != null
+            ? h('span', {
+              class: 'ide-requirements-count',
+              text: t('memory.contractNotVerified', { count: requirements.not_verified }),
+            })
+            : null,
+        ], { class: `ide-requirements${requirementWarning ? ' warning' : ''}`, 'data-status': requirementStatus }),
+        question
+          ? ideRow('ide-question', t('ide.question'), [
+            h('strong', { text: question.question || t('ide.questionNone') }),
+            question.why
+              ? h('p', { class: 'ide-question-why', text: t('ide.questionWhy', { why: question.why }) })
+              : null,
+            question.rationale
+              ? h('p', { class: 'ide-question-rationale', text: t('ide.questionRationale', { rationale: question.rationale }) })
+              : null,
+            alternatives.length
+              ? h('div', { class: 'ide-question-alternatives' },
+                h('span', { class: 'memory-label', text: t('ide.questionAlternatives') }),
+                h('ul', {}, ...alternatives.map((item) => h('li', { text: item }))),
+              )
+              : null,
+          ])
           : null,
+        ideRow('ide-health', t('ide.row.health'), [
+          h('span', {
+            class: `ide-recovery${recovery.blocked ? ' warning' : ''}`,
+            'data-blocked': String(Boolean(recovery.blocked)),
+            text: t('ide.recovery', {
+              state: recovery.state || t('ide.unknown'),
+            }),
+          }),
+          recovery.owner_process
+            ? h('span', {
+              class: 'ide-owner-process',
+              text: t('ide.ownerProcess', { state: recovery.owner_process }),
+            })
+            : null,
+          recovery.blocked
+            ? h('span', { class: 'ide-blocked', text: t('ide.blocked') })
+            : null,
+          recovery.orphaned_sessions
+            ? h('span', {
+              class: 'ide-orphaned',
+              text: t('ide.orphaned', { count: recovery.orphaned_sessions }),
+            })
+            : null,
+          h('span', {
+            class: `ide-stale${stale.is_stale === true ? ' warning' : ''}`,
+            'data-stale': stale.is_stale == null ? 'unknown' : String(stale.is_stale),
+            text: stale.is_stale == null
+              ? t('ide.staleUnknown')
+              : (stale.is_stale
+                ? t('ide.stale', {
+                  reasons: (stale.reasons || []).join(', ') || t('memory.none'),
+                })
+                : t('ide.stale', { reasons: t('memory.none') })),
+          }),
+          h('span', { class: 'ide-native', text: t('ide.nativeUnknown') }),
+          ide.snapshot_count
+            ? h('span', {
+              class: 'ide-snapshots',
+              text: t('ide.snapshots', { count: ide.snapshot_count }),
+            })
+            : null,
+        ]),
       ),
+    );
+  }
+
+  /* One definition-list row: label column, value column, hairline above. */
+  function ideRow(cls, label, values, attrs = {}) {
+    const { class: extra = '', ...rest } = attrs;
+    return h('div', { ...rest, class: `ide-row ${cls}${extra ? ` ${extra}` : ''}` },
+      h('span', { class: 'ide-label', text: label }),
+      h('div', { class: 'ide-value' }, ...values),
     );
   }
 
@@ -2318,7 +2426,7 @@
             h('h2', { text: t('milestone.title') }),
           ),
           h('div', { class: 'milestone-progress' },
-            demo ? h('span', { class: 'demo-chip', text: 'DEMO DATA' }) : null,
+            demo ? h('span', { class: 'demo-badge', text: t('ide.demo') }) : null,
             modeChip(activeRun),
             executionChip(activeRun),
             ...usageChips(activeRun),
@@ -2394,16 +2502,24 @@
               }),
             ),
           );
+          timeline.append(h('div', { class: 'milestone-timeline-row milestone-timeline-columns', 'aria-hidden': 'true' },
+            h('span', { text: t('milestone.col.task') }),
+            h('span', { text: t('milestone.col.role') }),
+            h('span', { text: t('milestone.col.state') }),
+            h('span', { text: t('milestone.col.details') }),
+          ));
           for (const task of timelineTasks) {
             const waiting = (task.waiting_on || []).join(', ');
             timeline.append(h('div', { class: 'milestone-timeline-row', 'data-state': task.state },
               h('span', { class: 'timeline-task', text: task.id }),
               h('span', { class: 'timeline-role', text: task.role }),
               h('span', { class: 'timeline-state', text: task.state }),
-              waiting ? h('span', { class: 'timeline-waiting', text: t('milestone.waitingOn', { deps: waiting }) }) : null,
-              task.duration_seconds != null ? h('span', { class: 'timeline-metric', text: fmtDuration(task.duration_seconds) }) : null,
-              task.managed?.tool_count != null ? h('span', { class: 'timeline-metric', text: t('milestone.tools', { count: task.managed.tool_count }) }) : null,
-              task.managed?.cost != null ? h('span', { class: 'timeline-metric', text: `$${Number(task.managed.cost).toFixed(4)}` }) : null,
+              h('span', { class: 'timeline-details' },
+                waiting ? h('span', { class: 'timeline-waiting', text: t('milestone.waitingOn', { deps: waiting }) }) : null,
+                task.duration_seconds != null ? h('span', { class: 'timeline-metric', text: fmtDuration(task.duration_seconds) }) : null,
+                task.managed?.tool_count != null ? h('span', { class: 'timeline-metric', text: t('milestone.tools', { count: task.managed.tool_count }) }) : null,
+                task.managed?.cost != null ? h('span', { class: 'timeline-metric', text: `$${Number(task.managed.cost).toFixed(4)}` }) : null,
+              ),
             ));
           }
           boardHost.append(timeline);
@@ -2718,9 +2834,17 @@
     return String(status || t('common.unknown'));
   }
 
+  const PLATFORM_NAMES = {
+    claude: 'Claude Code',
+    codex: 'Codex',
+    opencode: 'OpenCode',
+    cursor: 'Cursor',
+    antigravity: 'Antigravity',
+  };
+
   function platformLabel(value) {
-    if (value === 'claude') return 'Claude Code';
-    return String(value || 'unknown').toUpperCase();
+    const key = String(value || '').toLowerCase();
+    return PLATFORM_NAMES[key] || String(value || 'unknown');
   }
 
   function relativeOffset(starter, at) {
@@ -2761,6 +2885,15 @@
     const host = $('#overview');
     if (!host) return;
     clear(host);
+    const runsFacts = $('#runs-facts');
+    if (runsFacts) {
+      clear(runsFacts);
+      append(runsFacts, [
+        h('span', { class: 'fact', text: t('runs.facts.recorded', { count: fmtNumber(overview.runs || 0) }) }),
+        h('span', { class: 'fact', text: t('runs.facts.verified', { count: fmtNumber(overview.verified || 0) }) }),
+        h('span', { class: 'fact', text: t('runs.facts.open', { count: fmtNumber(overview.open || 0) }) }),
+      ]);
+    }
     const openAgents = Number(overview.open_agents || 0);
     const items = [
       {
@@ -2908,7 +3041,7 @@
           h('span', { class: 'run-ago', text: fmtRelative(run.last_event_at) }),
         ),
         h('div', { class: 'run-meta' },
-          h('span', { class: 'platform', text: run.platform }),
+          h('span', { class: 'platform', text: platformLabel(run.platform) }),
           h('span', { text: agentsText }),
           h('span', { class: 'sep' }),
           h('span', { text: fmtDuration(run.duration_seconds) }),
@@ -2966,7 +3099,7 @@
       h('div', {},
         h('div', { class: 'eyebrow' },
           h('span', { text: t('runs.eyebrow') }),
-          h('span', { class: 'platform', text: run.platform }),
+          h('span', { class: 'platform', text: platformLabel(run.platform) }),
           run.partial ? h('span', { class: 'pill claimed', text: t('runs.partial') }) : null,
         ),
         h('h1', { class: 'run-title' }, run.id, copyButton(run.id, t('runs.copyId'))),
@@ -3075,10 +3208,8 @@
   function kpi(label, value, sub, tone = '') {
     return h('div', { class: 'detail-kpi' },
       h('div', { class: 'k', text: label }),
-      h('div', { class: 'v' },
-        h('span', { class: tone, text: value }),
-        sub ? h('small', { text: ` ${sub}` }) : null,
-      ),
+      h('div', { class: 'v' }, h('span', { class: tone, text: value })),
+      sub ? h('div', { class: 's', text: sub }) : null,
     );
   }
 
@@ -3154,6 +3285,12 @@
     );
   }
 
+  function routeModeText(route) {
+    return route.mode === 'single'
+      ? t('runs.route.modeSingle')
+      : t('runs.route.modeParallel', { count: route.max_agents });
+  }
+
   function routeInsight(run) {
     const route = run.route;
     if (!route) {
@@ -3164,7 +3301,7 @@
       );
     }
     const followed = run.routing_advice_followed;
-    const mode = route.mode === 'single' ? t('runs.route.single') : t('runs.route.parallel', { count: route.max_agents });
+    const mode = routeModeText(route);
     let text;
     let tone = '';
     if (followed === true) {
@@ -3402,7 +3539,7 @@
       const adherence = run.routing_advice_followed === true ? t('runs.evidence.followed')
         : run.routing_advice_followed === false ? t('runs.evidence.exceeded') : t('runs.evidence.unknown');
       add('info',
-        t('runs.evidence.route', { mode: run.route.mode === 'single' ? t('runs.route.single') : t('runs.route.parallel', { count: run.route.max_agents }) }),
+        t('runs.evidence.route', { mode: routeModeText(run.route) }),
         t('runs.evidence.routeMeta', { starts: run.native_starts, peak: run.max_concurrency, adherence }),
         run.route.latency_ms != null ? `${Math.round(run.route.latency_ms)}ms` : '',
       );
@@ -3417,7 +3554,7 @@
     if (run.mutation_count) {
       add('info', run.mutation_count === 1 ? t('runs.evidence.mutationOne', { count: 1 }) : t('runs.evidence.mutations', { count: run.mutation_count }),
         t('runs.evidence.mutationMeta'),
-        detail.mutations?.length ? `last +${fmtDuration(Math.max(...detail.mutations))}` : '',
+        detail.mutations?.length ? t('runs.evidence.lastOffset', { offset: fmtDuration(Math.max(...detail.mutations)) }) : '',
       );
     }
     if (run.checks_passed || run.checks_failed) {
@@ -3431,7 +3568,7 @@
       add(run.checks_failed ? 'bad' : 'ok',
         t('runs.evidence.checksPassed', { passed: run.checks_passed, total: run.checks_passed + run.checks_failed }),
         chips,
-        detail.checks?.length ? `last +${fmtDuration(Math.max(...detail.checks.map((check) => check.offset)))}` : '',
+        detail.checks?.length ? t('runs.evidence.lastOffset', { offset: fmtDuration(Math.max(...detail.checks.map((check) => check.offset))) }) : '',
       );
     } else {
       add('', t('runs.evidence.noChecks'), t('runs.evidence.noChecksMeta'), '—');
@@ -3758,28 +3895,22 @@
     for (const tree of worktrees) {
       const dirty = tree.dirty_files;
       const dirtyLabel = dirty == null ? t('workspaces.unknown') : dirty === 0 ? t('workspaces.clean') : t('workspaces.changed', { count: dirty });
+      const cell = (key, value, cls) => h('div', { class: `workspace-cell workspace-cell-${cls}` },
+        h('span', { class: 'k', text: t(key) }),
+        h('span', { class: `v ${cls}`, text: value || '—' }),
+      );
       host.append(h('article', { class: 'workspace-card' },
-        h('div', { class: 'workspace-top' },
-          icon('branch'),
+        h('div', { class: 'workspace-name' },
           h('span', { class: 'workspace-task', text: tree.task }),
-          h('span', {
-            class: 'workspace-dirty',
-            'data-dirty': String(Boolean(dirty)),
-            text: dirtyLabel,
-          }),
+          h('span', { class: 'workspace-path', text: tree.path || '—' }),
         ),
-        h('div', { class: 'workspace-row' },
-          h('span', { class: 'k', text: t('workspaces.branch') }),
-          h('span', { class: 'v branch', text: tree.branch || '—' }),
-        ),
-        h('div', { class: 'workspace-row' },
-          h('span', { class: 'k', text: t('workspaces.base') }),
-          h('span', { class: 'v', text: tree.base_sha || '—' }),
-        ),
-        h('div', { class: 'workspace-row' },
-          h('span', { class: 'k', text: t('workspaces.path') }),
-          h('span', { class: 'v', text: tree.path || '—' }),
-        ),
+        cell('workspaces.branch', tree.branch, 'branch'),
+        cell('workspaces.base', tree.base_sha, 'base'),
+        h('span', {
+          class: 'workspace-dirty',
+          'data-dirty': String(Boolean(dirty)),
+          text: dirtyLabel,
+        }),
         tree.exists ? null : h('div', { class: 'workspace-missing', text: t('workspaces.missing') }),
       ));
     }
@@ -3795,6 +3926,20 @@
   }
 
   /* ── Tabs ──────────────────────────────────────────────────────────────── */
+  /* At 860px and below the sections are one horizontal row. Scroll only that
+     row so the selected section is visible; the page never moves. */
+  function scrollTabIntoRow(button) {
+    const row = button?.closest('.sidebar-nav');
+    if (!row || row.scrollWidth <= row.clientWidth + 1) return;
+    const rowBox = row.getBoundingClientRect();
+    const box = button.getBoundingClientRect();
+    if (box.left >= rowBox.left && box.right <= rowBox.right) return;
+    const reduced = document.documentElement.dataset.motion === 'reduced'
+      || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    const left = row.scrollLeft + (box.left - rowBox.left) - (rowBox.width - box.width) / 2;
+    row.scrollTo({ left: Math.max(0, left), behavior: reduced ? 'auto' : 'smooth' });
+  }
+
   function setTab(tab, options = {}) {
     if (!state.projectId) return;
     const next = tabFromHash(tab);
@@ -3805,6 +3950,7 @@
       tabButton.tabIndex = active ? 0 : -1;
     }
     showView(next);
+    scrollTabIntoRow($(`#tab-${next}`));
     if (options.updateHash !== false) writeHash(state.projectId, next, { replace: Boolean(options.replaceHash) });
     if (next === 'runs') {
       renderOverview();
@@ -4279,6 +4425,7 @@
     renderApprovalTimeout();
     syncApprovalsIndicator();
     renderApprovalClocks();
+    renderAttention();
   }
 
   function renderApprovalEmpty(show) {
@@ -4546,7 +4693,10 @@
       : (row?.model ? t('models.source.global') : t('models.source.none'));
     const readOnly = h('div', { class: 'model-current' },
       h('span', { class: 'model-badge', dataset: { status }, text: t(`models.status.${status}`) }),
-      h('strong', { class: 'model-value', text: current ? `${visibleText(current)}${saved.effort ? ` · ${saved.effort}` : ''}` : t('models.notSet') }),
+      h('strong', {
+        class: current ? 'model-value' : 'model-value sr-only',
+        text: current ? `${visibleText(current)}${saved.effort ? ` · ${saved.effort}` : ''}` : t('models.notSet'),
+      }),
       h('span', { class: 'model-source', text: source }));
     const reason = row?.reason ? h('p', { class: 'model-reason', text: visibleText(row.reason) }) : null;
     const result = models.results.get(key);
@@ -4591,6 +4741,7 @@
       },
     }, effortOptions);
     effortSelect.value = choices.hint ? '' : draft.effort;
+    const shell = (select) => h('span', { class: 'select-shell' }, select, icon('chevron', 'icon select-chevron'));
 
     let hintText = '';
     if (choices.hint) hintText = t(choices.hint);
@@ -4612,13 +4763,13 @@
       reason,
       h('div', { class: 'model-fields' },
         h('div', { class: 'model-field' },
-          h('label', { class: 'model-field-label', for: `${id}-model`, text: t('models.model') }), modelSelect),
+          h('label', { class: 'model-field-label', for: `${id}-model`, text: t('models.model') }), shell(modelSelect)),
         h('div', { class: 'model-field' },
-          h('label', { class: 'model-field-label', for: `${id}-effort`, text: t('models.effort') }), effortSelect)),
+          h('label', { class: 'model-field-label', for: `${id}-effort`, text: t('models.effort') }), shell(effortSelect)),
+        h('div', { class: 'model-actions' },
+          dirty ? h('span', { class: 'model-dirty', text: t('models.dirty') }) : null,
+          saveButton)),
       h('p', { class: 'model-hint', id: `${id}-hint`, text: hintText }),
-      h('div', { class: 'model-actions' },
-        dirty ? h('span', { class: 'model-dirty', text: t('models.dirty') }) : null,
-        saveButton),
       resultNode);
   }
 
@@ -4874,17 +5025,25 @@
     for (const tabButton of $$('.tab')) {
       tabButton.addEventListener('click', () => setTab(tabButton.dataset.tab));
       tabButton.addEventListener('keydown', (event) => {
-        if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+        if (!['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp'].includes(event.key)) return;
         event.preventDefault();
         const tabs = $$('.tab');
         const index = tabs.indexOf(tabButton);
-        const next = event.key === 'ArrowRight'
+        const forward = event.key === 'ArrowRight' || event.key === 'ArrowDown';
+        const next = forward
           ? tabs[(index + 1) % tabs.length]
           : tabs[(index - 1 + tabs.length) % tabs.length];
         next.focus();
         setTab(next.dataset.tab);
       });
     }
+
+    const compactLayout = window.matchMedia ? window.matchMedia('(max-width: 860px)') : null;
+    const syncTabOrientation = () => {
+      $('.tablist')?.setAttribute('aria-orientation', compactLayout?.matches ? 'horizontal' : 'vertical');
+    };
+    if (compactLayout) compactLayout.addEventListener('change', syncTabOrientation);
+    syncTabOrientation();
 
     $('#refresh')?.addEventListener('click', () => {
       refresh(true);

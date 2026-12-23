@@ -16,7 +16,7 @@ test('milestone panel shows verified progress and filters the task board', async
   await page.goto(`/#/p/${projectId}/board`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.milestone-card');
   await expect(page.locator('.milestone-card')).toHaveCount(3);
-  await expect(page.locator('#board-milestones')).toContainText('DEMO DATA');
+  await expect(page.locator('#board-milestones')).toContainText('Demo data');
   await expect(page.locator('#board-milestones')).toContainText('1/3 verified');
   await expect(page.locator('#board-milestones')).toContainText('No estimated progress is shown');
   await expect(page.locator('#board-milestones .mode-chip', { hasText: 'BALANCED' })).toHaveCount(1);
@@ -318,7 +318,7 @@ test('demo IDE ownership stays labelled and explicitly unknown', async ({ page }
   const projectId = await demoProjectId(page, DEMO.ai);
   await page.goto(`/#/p/${projectId}/board`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.ide-ownership');
-  await expect(page.locator('.ide-ownership')).toContainText('DEMO DATA');
+  await expect(page.locator('.ide-ownership')).toContainText('Demo data');
   await expect(page.locator('.ide-active')).toHaveText('active IDE: unknown');
   await expect(page.locator('.ide-previous')).toHaveText('previous IDE: unknown');
   await expect(page.locator('.ide-native')).toContainText('Native connection unknown');
@@ -334,5 +334,5 @@ test('milestone panel stays usable on a narrow screen', async ({ page }) => {
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(overflow).toBeLessThanOrEqual(1);
   await expect(page.locator('.milestone-card')).toHaveCount(3);
-  await page.screenshot({ path: 'tests/browser/screenshots/office-milestones-390x844.png', fullPage: false });
+  await page.screenshot({ path: 'tests/browser/screenshots/office-milestones-390x844.png', fullPage: false, animations: 'disabled' });
 });

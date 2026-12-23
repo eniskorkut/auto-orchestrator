@@ -1203,6 +1203,16 @@ def _project_id_for(root: Path) -> str:
     return "p_" + digest[:16]
 
 
+def _demo_project_id(slug: str) -> str:
+    """Fixed demo id: the same on every checkout folder and OS.
+
+    The demo layout seeds its variation from this id, and the browser tests
+    depend on that layout, so the id must not follow the checkout path.
+    """
+    digest = hashlib.sha256(("auto-orchestrator|demo|" + slug).encode("utf-8")).hexdigest()
+    return "p_" + digest[:16]
+
+
 WORK_MODES = ("solo", "fast", "balanced", "rigorous", "auto")
 CONTRACT_RUN_STATUSES = (
     "verified", "partially_verified", "not_verified", "failed",
@@ -2358,7 +2368,7 @@ class Catalog:
     def from_store(cls, store: Store) -> "Catalog":
         """Compatibility wrapper for the legacy single-project server."""
         root = store.root
-        project_id = _project_id_for(root)
+        project_id = _demo_project_id("single-store") if store.demo else _project_id_for(root)
         name = "Demo Project" if store.demo else (root.name or "Default project")
         description = ("Synthetic demo evidence; not a benchmark."
                        if store.demo else "")
@@ -3265,7 +3275,7 @@ def _demo_catalog() -> Catalog:
     default_id = None
     for spec in profiles:
         root = base / spec["slug"]
-        project_id = _project_id_for(root)
+        project_id = _demo_project_id(spec["slug"])
         if default_id is None:
             default_id = project_id
         agents = [
