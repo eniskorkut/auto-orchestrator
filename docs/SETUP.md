@@ -112,4 +112,4 @@ The gateway is off until you start it. On Windows the wizard can start it detach
 
 ## Windows test checklist
 
-The full checklist is in KURULUM.md, section 10. Start with: `py -3.11 --version`, then `setup.cmd --dry-run --yes`, then a real run in a project folder with a space in its path.
+The Windows test status and the checklist are in [WINDOWS.md](WINDOWS.md). Start with: `py -3.11 --version`, then `setup.cmd --dry-run --yes`, then a real run in a project folder with a space in its path.

@@ -58,7 +58,7 @@ Ajan adımları [AI_INSTALL.md](AI_INSTALL.md) içinden izler ve size soruları 
 | **OpenCode V2** | `/teamwork`, `/grill-me`, plugin, agent'lar | Native plan + managed çalışma | Komut + skill | Canlı doğrulanmış | Arka plan child tamamlanması desteklenmez |
 | **Cursor** | agent'lar + skill + agent CLI | Protokol hazır | Skill | Simüle | Bu makinede `blocked-auth` |
 | **Antigravity** | native `/teamwork-preview`, `/grill-me` | Köprü sınırlı | Native komut | Simüle | `contract-only` |
-| **Claude Code** | `CLAUDE.md`, `.claude/skills` (`/teamwork`, `/grill-me`), MCP (`claude mcp add`), `.claude/settings.local.json` içinde gözlem hook'ları | Kurulum dosyaları ve MCP kaydı | Skill | Kurulum ve sözleşme testleri | Windows'ta bir canlı oturum (2026-12-22): alt ajan başlangıcı ve bitişi ile oturum sonu Office ekranına ulaştı |
+| **Claude Code** | `CLAUDE.md`, `.claude/skills` (`/teamwork`, `/grill-me`), MCP (`claude mcp add`), `.claude/settings.local.json` içinde gözlem hook'ları | Kurulum dosyaları ve MCP kaydı | Skill | Kurulum ve sözleşme testleri | Windows'ta iki canlı oturum (2026-12-22, Claude Code 2.1.355): alt ajan başlangıcı ve bitişi ile oturum sonu Office ekranına ulaştı. Bkz. [WINDOWS.md](WINDOWS.md) |
 
 Her IDE'de `teamwork` ve `grill-me` aynı içerikle bulunur. Çağırma biçimi:
 Claude Code ve Cursor'da `/teamwork` ve `/grill-me`, Codex'te `$teamwork` ve

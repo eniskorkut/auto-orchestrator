@@ -151,6 +151,8 @@ stop from a tool-dispatch hook.
 
 ## Windows notes
 
+What was tested on Windows, with the result: [WINDOWS.md](WINDOWS.md).
+
 - Use `py -3` if `python3` is not available.
 - The installer normalizes paths and backslashes; do not mix shell path styles.
 - Hook commands use the Python executable that ran the installer. If that

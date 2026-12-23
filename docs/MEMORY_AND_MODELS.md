@@ -168,6 +168,8 @@ launch command, else CLI.
 
 ## Windows notes
 
+What was tested on Windows, with the result: [WINDOWS.md](WINDOWS.md). The notes below are general.
+
 - Central vault link: a symlink is tried first. If symlinks are not permitted,
   the installer falls back to a directory junction (no admin rights needed).
 - `.cmd` and `.bat` shims: launch arguments are wrapped by `resolve_argv`.

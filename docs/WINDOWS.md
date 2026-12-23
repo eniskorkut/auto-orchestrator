@@ -2,9 +2,51 @@
 
 Bu belge, projeyi bir Windows makinede sıfırdan kurmak ve gerçekten çalıştığını denemek için yapılacakları sırayla anlatır. Komutları **PowerShell**'de çalıştırın. Ayrıntılı açıklamalar: [KURULUM.md](KURULUM.md).
 
-**Şu anki durum:** Ana akış (Codex, MCP, geçit, onay, vault) macOS'ta gerçek ajanlarla denendi. Codex yolu Windows 11'de de denendi (Codex 0.175.0, Python 3.14): sihirbaz (boşluklu klasör dahil), model doğrulama, vault junction, MCP kaydı, geçit, Codex sınırı (Test A `True`, B ve C `False`) ve dashboard onay ekranı (izin ver, reddet, yanlış CSRF `403`) çalıştı. Beş işçi de Windows 11'de gerçek ajanla `--permissions edit` ile denendi ve dosyayı yazdı: Codex `gpt-6-luna`, OpenCode `opencode-go/deepseek-v4.1-flash` (v2 CLI), Claude `haiku` (= `claude-haiku-5-5`), Cursor `grok-4.7-medium` (ACP; `agent acp` üst düzey yardımda görünmez, `agent.cmd` cmd.exe üzerinden yoklanır, klasör için önce `agent` ile bir kez "Trust" gerekir), Antigravity `gemini-helium`. Bölünmüş iş (her IDE'ye bir modül, görev kartı + kabul edilmiş karar + E2E) 4/5 geçti; Codex'in kabuğunda kullanıcı PATH'indeki Python yoktu ve işi yapmadan `E2E: not run` dedi: Python'u Makine PATH'ine ekleyin veya brifte tam yolunu verin. Claude ACP bağdaştırıcısı tam kimliği (`claude-haiku-5-5`) listelemez, `haiku` takma adı kullanılır.
+## Windows test durumu
 
-Windows'a özel notlar: Python 3.11 kurulu olmak zorunda değil, 3.11 veya üstü yeter (sihirbaz kurulu sürümü yazar). Symlink yetkisi yoksa (Geliştirici Modu kapalı) vault junction kullanır ve symlink gerektiren birkaç test atlanır. npm ile kurulan `codex.cmd` gibi sarmalayıcılar doğrudan çalıştırılmaz; Node.js kurulu olmalıdır.
+Bu tablo, Windows'ta ne denendiğinin tek kaynağıdır. Diğer belgeler buraya bağlanır. Bir belgede bu tabloyla çelişen bir cümle görürseniz tabloyu esas alın.
+
+Aşağıdaki satırların tarih ve commit alanı, sonucu kaydeden commit'tir. Bu, bugünkü kod üzerinde yeniden çalıştırma değildir. Tam test sayıları 402978b commit'ine aittir.
+
+| Ne denendi | Sonuç | Tarih | Commit | Kanıt |
+|---|---|---|---|---|
+| Codex yolu: sihirbaz (boşluklu klasör dahil), model doğrulama, vault junction, MCP kaydı, geçit (Codex 0.175.0, Python 3.14) | Geçti | 2026-12-21 | 4efd04e | Commit'teki kayıt; çalıştırma çıktısı saklanmadı |
+| Codex sınırı: Test A `True`, Test B ve C `False` (bölüm 5) | Geçti | 2026-12-21 | 4efd04e | Commit'teki kayıt; çalıştırma çıktısı saklanmadı |
+| Dashboard onay ekranı: izin ver, reddet, yanlış CSRF `403` (bölüm 6) | Geçti | 2026-12-21 | 4efd04e | Commit'teki kayıt; çalıştırma çıktısı saklanmadı |
+| Beş işçi, gerçek ajanla `--permissions edit`: Codex, OpenCode (v2 CLI), Claude, Cursor (ACP), Antigravity. Her biri dosyayı yazdı | Geçti | 2026-12-21 | e1348a7 | Commit'teki kayıt; çalıştırma çıktısı saklanmadı. Modeller ve Cursor notu aşağıda |
+| Bölünmüş iş: her IDE'ye bir modül, görev kartı, kabul edilmiş karar, E2E | Kısmen | 2026-12-21 | e1348a7 | Commit'teki kayıt; çalıştırma çıktısı saklanmadı. 4/5 geçti. Codex'in kabuğunda Python PATH'te yoktu, `E2E: not run` |
+| Claude Code 2.1.355, proje hook'ları: iki canlı oturum. İlk oturumda başlangıç, bitiş ve oturum sonu kaydedildi. Office API yalnızca ikinci oturumda canlı izlendi: alt ajan önce `working`, durduktan sonra `unknown`, oturum bitince `completed` | Geçti | 2026-12-22 | 402978b | İlk oturum çalıştırma kaydında; ikinci oturum canlı izlendi |
+| Claude Code Office ekranı, demo oturumu: 2 karakter, 1 çalışıyor | Geçti | 2026-12-22 | 402978b | Elle beslenen hook olayları ile. Gerçek ajan değil |
+| Claude `install` ve `uninstall` (geçici proje) | Geçti | 2026-12-22 | 402978b | Worker raporu, geçici proje |
+| Sihirbaz `--platforms claude` | Kısmen | 2026-12-22 | 402978b | Worker raporu. MCP kaydı yalnızca kuru çalıştırma |
+| Graph yenileme hook'u, gerçek commit ile | Geçti | 2026-12-22 | 402978b | Worker raporu, geçici proje |
+| E2E kapısı, `task_card.py finish` | Geçti | 2026-12-22 | 402978b | Worker raporu, geçici proje |
+| Python testleri, Python 3.14: 1841 geçti, 57 atlandı, 0 başarısız, 334 alt test geçti | Geçti | 2026-12-22 | 402978b | Commit'ten hemen önce, aynı dosyalarla. Atlananlar bölüm 10'da |
+| JavaScript testleri: 109 geçti, 5 atlandı, 0 başarısız | Geçti | 2026-12-22 | 402978b | Aynı çalıştırma. Atlananlar bölüm 10'da |
+| Atlanan Python ve JavaScript testleri | Atlanıyor | 2026-12-22 | 402978b | Gruplar ve kanıtlanmayan noktalar bölüm 10'da |
+| Kısmi çalıştırma, 24b0c6f: test_code_graph, test_code_graph_nav, test_code_nav_mcp, test_graph_hook, test_mcp_bridge, test_mcp_bridge_e2e, test_vault (Python 3.14): 303 geçti, 3 atlandı, 1 başarısız | Kısmen | 2026-12-23 | 24b0c6f | Ana oturum çalıştırdı; tam paket çalıştırılmadı. Başarısız: `GatewayBackedTests::test_wait_timeout_polls_with_capped_backoff_and_reports_unfinished` (tests/test_mcp_bridge.py). Doğrulamalar geçti; tearDown, geçici klasör silinirken geçidin hâlâ yazmasıyla WinError 145 verdi. Yükte arada çıkıyor; dört tekrarın hepsi geçti. Henüz düzeltilmedi |
+| Geçit arka planda başlatma ve durdurma | Denenmedi | - | - | Kod var, test edilmedi |
+| OpenCode global yapılandırma klasörü (`%APPDATA%\opencode`) | Denenmedi | - | - | Yol doğrulanmadı |
+| Codex, Cursor, OpenCode ve Antigravity'de ortak teamwork ve grill-me komutları (canlı kullanım) | Denenmedi | - | - | - |
+| Playwright tarayıcı testleri | Denenmedi | - | - | Bu makinede kurulu değil |
+| Obsidian'da vault bağlantılarını açma | Denenmedi | - | - | - |
+| Obsidian kaydı, `vault.py register-obsidian` ([AI_OBSIDIAN.md](AI_OBSIDIAN.md)) | Denenmedi | - | - | AI_OBSIDIAN.md Windows yolunu "not tested by us" diye işaretler |
+| Python 3.14 dışındaki sürümler | Denenmedi | - | - | - |
+| Vault git hook'u (`tools/git_memory_hook.py`) | Denenmedi | - | - | Yalnızca kodu okundu. Windows'ta çalışmayabilir |
+| GitHub Actions `windows-latest` işi | Denenmedi | - | - | Son commit'ler `[skip ci]` ile gitti. CI Windows kanıtı değildir |
+
+**Kural:** Windows'ta bir şey denediğinizde bu tabloyu güncelleyin: sonuç, tarih, commit ve kanıt. Bir çalıştırma olmadan asla `Geçti` yazmayın.
+
+### Ek notlar
+
+- Ana akış (Codex, MCP, geçit, onay, vault) macOS'ta gerçek ajanlarla denendi.
+- Sürümler ve modeller: Codex `gpt-6-luna`, OpenCode `opencode-go/deepseek-v4.1-flash` (v2 CLI), Claude `haiku` (= `claude-haiku-5-5`), Cursor `grok-4.7-medium`, Antigravity `gemini-helium`.
+- Claude ACP bağdaştırıcısı tam kimliği (`claude-haiku-5-5`) listelemez. `haiku` takma adı kullanılır.
+- Cursor: `agent acp` üst düzey yardımda görünmez. `agent.cmd` cmd.exe üzerinden yoklanır. Klasör için önce `agent` ile bir kez "Trust" gerekir.
+- Codex: kabukta kullanıcı PATH'inde Python yoktu. Python'u Makine PATH'ine ekleyin veya brifte tam yolunu verin.
+- Python 3.11 kurulu olmak zorunda değil; belgeye göre 3.11 veya üstü yeter. Sihirbaz kurulu sürümü yazar. 3.11 ile test edilmedi, yalnızca 3.14 ile test edildi.
+- Symlink yetkisi yoksa (Geliştirici Modu kapalı) vault junction kullanır ve symlink gerektiren birkaç test atlanır.
+- npm ile kurulan `codex.cmd` gibi sarmalayıcılar doğrudan çalıştırılmaz. Node.js kurulu olmalıdır.
 
 ---
 
@@ -226,13 +268,32 @@ Gerçek projenizde kullanmak için Bölüm 3'ü `$P` yerine o projenin yoluyla t
 
 ## 9. Sonuç listesi
 
-- [ ] `setup.cmd --dry-run --yes` plan yazdı, dosya yazmadı.
-- [ ] Sihirbaz boşluklu klasörde hatasız bitti, Türkçe karakterler düzgün.
-- [ ] `doctor.py` "READY" dedi, modeller `verified`.
-- [ ] Test A `True`, B ve C `False`.
-- [ ] Onay isteği dashboard'da göründü; izin ver ve reddet doğru çalıştı.
-- [ ] Vault kaydı ADR'ye dönüştü, Obsidian'da açıldı.
-- [ ] Geçit kapandı, arkada süreç kalmadı.
+Kutular bizim kendi çalıştırmamızı gösterir. Siz aynı adımları kendi makinenizde tekrarlayıp kutuyu işaretlersiniz. Bir kutu, tablo o satırın tamamını kanıtladığında işaretli.
+
+- [x] Test A `True`, B ve C `False`. Kanıt: tablo, Codex sınırı satırı, 2026-12-21, 4efd04e.
+- [x] Onay isteği dashboard'da göründü; izin ver ve reddet doğru çalıştı. Kanıt: tablo, dashboard onay ekranı satırı, 2026-12-21, 4efd04e.
+- [ ] `setup.cmd --dry-run --yes` plan yazdı, dosya yazmadı. Açık: bu çalıştırma tabloda yok.
+- [ ] Sihirbaz boşluklu klasörde hatasız bitti, Türkçe karakterler düzgün. Açık: boşluklu klasör kanıtlı, Türkçe karakter kaydı yok.
+- [ ] `doctor.py` "READY" dedi, modeller `verified`. Açık: doctor çıktısı tabloda yok. Model doğrulama kayıtlı.
+- [ ] Vault kaydı ADR'ye dönüştü, Obsidian'da açıldı. Açık: ADR dönüşümü ve Obsidian'da açma kayıtlı değil.
+- [ ] Geçit kapandı, arkada süreç kalmadı. Açık: kapanma ve arka plan süreci kaydı yok.
+
+### Ek kutular
+
+Bu kutular önce KURULUM.md bölüm 10'daydı. Tabloda kanıtları yok, bu yüzden hepsi açık.
+
+- [ ] `py -3.11 --version` 3.11 veya üstünü gösteriyor.
+- [ ] `setup.cmd` (çift tıklama) sihirbazı açıyor; boşluklu bir klasör yolunu (`C:\Users\Ad Soyad\...`) kabul ediyor.
+- [ ] Eksik bir CLI için sihirbaz doğru Windows komutunu yazıyor.
+- [ ] Ortam tablosunda CLI sürümü ve oturum durumu doğru görünüyor.
+- [ ] `install.py` hedef projeye dosya yazıyor; ikinci çalıştırmada "unchanged" görünüyor.
+- [ ] `model_setup.py --show` tabloyu gösteriyor.
+- [ ] Vault merkezi klasöre bağlanıyor (symlink veya junction) ve `vaults.json` kaydediliyor.
+- [ ] MCP kuru çalıştırması doğru komutları gösteriyor; `--apply` yalnızca onayınızla çalışıyor.
+- [ ] Geçit "şimdi başlat" ile açılıyor; `a2a_gateway.py status` çalışıyor; `stop` ile kapanıyor.
+- [ ] Sihirbazı yarıda kesip tekrar çalıştırmak biten adımları atlıyor.
+- [ ] Hata mesajları ve Türkçe karakterler konsolda okunabiliyor.
+- [ ] Sonuçları (sürüm, hata metni, hangi adımda durduğu) proje sahibine bildirdiniz.
 
 Bir adım takılırsa şunları bildirin: adım numarası, tam hata metni ve bu komutların çıktısı. Token dosyasının içeriğini paylaşmayın.
 
@@ -243,3 +304,18 @@ node --version
 codex --version
 git rev-parse --short HEAD
 ```
+
+---
+
+## 10. Atlanan testler
+
+Sayılar `python -m pytest -q -rs -p no:cacheprovider` çıktısından alındı. Bu ağaçta, 24b0c6f üzerinde, 58 test atlandı. 402978b kaydında 57 idi. Fark `tests/test_graph_hook.py` dosyasındaki `POSIX sh only` atlamasıdır; bu atlama `6053313` commit'inde eklendi.
+
+| Grup | Sayı | Atlanan dosyalar | Kanıtlanmayan |
+|---|---|---|---|
+| Symlink izni yok (WinError 1314, Geliştirici Modu kapalı) | 22 | a2a_gateway 1, acp_client 3, field_report_hardening 2, graph_hook 1, project_identity 1, project_memory 1, project_registry 4, router_quality_v62 2, task_card_worker 1, teamwork_chat 1, v78_handoff_contract 1, v79_test_evidence 1, v80_dispatch 2, v80_receipt 1 | Symlink kenar durumları. Geliştirici Modu açık ortamda denenmedi |
+| Sahte CLI betikleri (POSIX shebang) | 25 | managed_exec 25 | Yönetilen CLI çalıştırma yolu Windows'ta test edilmedi |
+| Yalnızca POSIX (`/bin/sh`, izin bitleri, süreç grubu, git hook kabuğu) | 9 | task_card_worker 3, git_memory_hook 2, field_report_hardening 1, graph_hook 1, run_owner 1, vault 1 | Git hook'un kurulumu ve çalıştırması, sh betikleri, izin bitleri, süreç grubu |
+| Diğer | 2 | acp_client 1 (SIGTERM), project_identity 1 (kilit stresi) | Windows'a özel süreç sonlandırma ve kilit davranışı |
+
+JavaScript tarafında 402978b kaydında 5 test atlandı: `tests/js/test_opencode_v2.mjs` 2 (POSIX Python fixture) ve `tests/js/test_plugin_paths.mjs` 3. Bu ağaçta yeniden çalıştırılmadı; üç `test_plugin_paths` atlamasının sebebi kaynakta: `skip: process.platform === 'win32'`.

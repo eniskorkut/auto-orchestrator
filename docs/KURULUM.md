@@ -259,7 +259,7 @@ python3 tools/a2a_gateway.py stop
 python3 tools/a2a_gateway.py token                                 # token dosyasının yolu
 ```
 
-Windows'ta sihirbaz "şimdi başlat" derseniz geçidi ayrı bir süreç olarak arka planda açar; günlük dosyası `~/.auto-orchestrator/a2a/gateway.log` olur. Bilgisayar yeniden başlayınca geçit kendiliğinden açılmaz; sihirbazdaki komutla yeniden başlatın.
+Windows'ta sihirbaz "şimdi başlat" derseniz geçidi ayrı bir süreç olarak arka planda açar (kod var, canlı test edilmedi; bkz. [WINDOWS.md](WINDOWS.md)); günlük dosyası `~/.auto-orchestrator/a2a/gateway.log` olur. Bilgisayar yeniden başlayınca geçit kendiliğinden açılmaz; sihirbazdaki komutla yeniden başlatın.
 
 #### İzin modları ve onaylar (ACP)
 
@@ -296,7 +296,7 @@ Bunun sınırlarını açıkça bilin:
 - Bu bir sandbox değildir; izin isteklerine verilen cevabı denetler ve insan onayı ekler. İzin sormayan ajanlar bundan etkilenmez; Codex ise kendi sandbox'ı ile ayrıca sınırlanır (aşağıdaki Codex maddelerine bakın). OpenCode'un varsayılan yalıtılmış ayarı `edit`, `bash` ve `external_directory` için "ask" yazar, böylece düzenlemeler ve komutlar bu geçitten geçer. Yalıtma kapalıysa kullanıcının kendi OpenCode ayarı geçerli olur.
 - ACP `fs/write_text_file` ile proje dışına yazma onaydan sonra da reddedilir.
 - Codex, `npx` kuruluysa varsayılan `auto` taşıma ile ACP üzerinden çalışır. `npx -y`, `@agentclientprotocol/codex-acp` adaptörünü ilk kullanımda npm'den indirir. Adaptör `edit` için `workspace-write`, `read` için `read-only` modunda başlar ve session/new sonrası bu modu bildirmelidir; bildirmezse görev prompt gönderilmeden başarısız olur. `edit` modunda Codex proje klasörüne ve özel bir geçici klasöre serbestçe yazar; proje dışındaki yazmalar ve ağ erişimi onay ekranına düşer. `read` modunda Codex salt okunurdur. `full` modunda Codex'in kendi ayarları geçerlidir. `npx` yoksa CLI üzerinden aynı okuma ve yazma sınırları uygulanır, ama soru sorulmaz; engellenen bir işlem Codex için doğrudan başarısız olur. Diğer CLI'lerde mod uygulanmaz; varsayılan dışında bir mod verilirse uyarı eklenir.
-- `workspace-write` modunda Codex `.git` dizinine yazamaz, yani commit yapamaz. Ancak proje içindeki dosyalar, örneğin `.vault/` notları, bu sınırdan korunmaz. Bu sınır Windows'ta henüz denenmedi. Eski bir Codex sürümünde `workspace-write` modunun Windows'ta proje içine de yazamadığı bildirilmişti ([openai/codex#34958](https://github.com/openai/codex/issues/34958), kapalı). Kendi makinenizde [WINDOWS.md](WINDOWS.md) Bölüm 5 ile deneyin.
+- `workspace-write` modunda Codex `.git` dizinine yazamaz, yani commit yapamaz. Ancak proje içindeki dosyalar, örneğin `.vault/` notları, bu sınırdan korunmaz. Bu sınır Windows 11'de 2026-12-21 tarihinde denendi (Codex 0.175.0): Test A proje içine yazdı, Test B ve C yazmadı. Sonuç ve kanıt: [WINDOWS.md](WINDOWS.md) test durumu tablosu. Eski bir Codex sürümünde `workspace-write` modunun Windows'ta proje içine de yazamadığı bildirilmişti ([openai/codex#34958](https://github.com/openai/codex/issues/34958), kapalı). Kendi makinenizde [WINDOWS.md](WINDOWS.md) Bölüm 5 ile deneyin.
 - Adaptör bir izin reddinden sonra, kimse iptal etmediği hâlde turu `cancelled` ile bitirirse görev iptal sayılmaz; `agent was denied permission for: ...` hatasıyla başarısız olur.
 - Claude, `npx` kuruluysa ACP üzerinden çalışır. Adaptör `auto` modunda başlar ve bu modda Claude kendi araç çağrılarını onaylar, izin geçidine hiç sormaz. Model ve efor ayarlandıktan sonra görev oturumu manuel (`default`) moda alır ve adaptörün bunu bildirdiğini denetler; geçiş başarısız olur veya bildirilmezse prompt gönderilmeden görev başarısız olur. Manuel modda bile Claude Code salt okunur komutları sormadan çalıştırır ve kullanıcının ya da projenin Claude ayarlarındaki `permissions.allow` kurallarına uyar. Bu bir izin geçididir, sandbox değildir. Claude CLI taşıması (`claude -p`) düzenleme ve komutları reddeder, çünkü cevap verecek kimse yoktur; kodlama görevleri için pek kullanışlı değildir.
 - Reddedilen izinler sonuçta `permission_denials` olarak listelenir. Ajan hiç metin üretmediyse görev "başarısız" olur ve hata mesajı reddedilen izni söyler; metin ürettiyse görev tamamlanır ve uyarı durum mesajında görünür.
@@ -330,9 +330,9 @@ python3 tools/mcp_bridge.py unregister --platform cursor --root /yol/proje --app
 - **OpenCode global config:** dokümanlarda yalnızca `~/.config/opencode` yazar. Windows'ta `%APPDATA%\opencode` yolu **doğrulanmadı**. Global kurulum sonucu bu klasöre yazılmadıysa `opencode` ile yapılandırma yolunu kontrol edin.
 - **Cursor:** `agent login` olmadan model listesi alınamaz.
 - **Antigravity (`agy`) Windows kurulumu:** sihirbazdaki PowerShell komutu Google'ın resmî sayfasında yazılı olan komuttur; yine de kurmadan önce sayfadan doğrulayın.
-- **Claude Code hook'ları:** `--platform claude` kurulumu `.claude/settings.local.json` dosyasına dört gözlem hook'u ekler: `SessionStart`, `SubagentStart`, `SubagentStop`, `SessionEnd`. Hook'lar yalnızca kimlik (opak), zaman ve platform kaydeder; istem, mesaj ya da ajan türü kaydetmez. Diğer ayarlarınız korunur, kaldırma yalnızca bizim hook'larımızı siler. Windows'ta 2026-12-22 tarihli tek bir canlı oturumda alt ajan başlangıcı, bitişi ve oturum sonu kaydedildi. Bitişi görülen bir alt ajan, oturum bitene kadar Office ekranında "bilinmiyor" görünür; bitiş başarı kanıtı değildir.
+- **Claude Code hook'ları:** `--platform claude` kurulumu `.claude/settings.local.json` dosyasına dört gözlem hook'u ekler: `SessionStart`, `SubagentStart`, `SubagentStop`, `SessionEnd`. Hook'lar yalnızca kimlik (opak), zaman ve platform kaydeder; istem, mesaj ya da ajan türü kaydetmez. Diğer ayarlarınız korunur, kaldırma yalnızca bizim hook'larımızı siler. Windows'ta 2026-12-22 tarihli iki canlı oturumda (Claude Code 2.1.355) alt ajan başlangıcı, bitişi ve oturum sonu kaydedildi. Ayrıntı: [WINDOWS.md](WINDOWS.md). Bitişi görülen bir alt ajan, oturum bitene kadar Office ekranında "bilinmiyor" görünür; bitiş başarı kanıtı değildir.
 - **Claude CLI:** isteğe bağlıdır. Kurulu değilse `claude` takma adları listelenir ve kaydedilebilir, ancak CLI kurulana kadar "unverified" kalır ve kullanılmaz. CLI kuruluyken takma adlar doğrulanır; oturum açıklığı kontrol edilmez.
-- **Geçit:** Windows'ta arka plan başlatma kodu yazıldı ama tam olarak test edilmedi. Bölüm 10'daki listeyle doğrulayın.
+- **Geçit:** Windows'ta arka plan başlatma kodu yazıldı ama tam olarak test edilmedi. [WINDOWS.md](WINDOWS.md) test durumu tablosundaki "Denenmedi" satırıyla doğrulayın.
 
 ### Troubleshooting
 
@@ -359,20 +359,4 @@ Bunları kurulumdan önce kendiniz kontrol edin:
 
 ## 10. Windows test listesi
 
-Adım adım komutlar, beklenen sonuçlar ve Codex sınırı testi: [WINDOWS.md](WINDOWS.md).
-
-Windows makinede kurulumu denerken bu kutuları işaretleyin:
-
-- [ ] `py -3.11 --version` 3.11 veya üstünü gösteriyor.
-- [ ] `setup.cmd --dry-run --yes` plan yazdırıyor ve hiçbir dosya yazmıyor.
-- [ ] `setup.cmd` (çift tıklama) sihirbazı açıyor; boşluklu bir klasör yolunu (`C:\Users\Ad Soyad\...`) kabul ediyor.
-- [ ] Eksik bir CLI için sihirbaz doğru Windows komutunu yazıyor.
-- [ ] Ortam tablosunda CLI'lerin sürümü ve oturum durumu doğru görünüyor.
-- [ ] Kurulum (`install.py`) hedef projeye dosya yazıyor; ikinci çalıştırmada "unchanged" görünüyor.
-- [ ] Model seçimi çalışıyor; `model_setup.py --show` tabloyu gösteriyor.
-- [ ] Vault oluşuyor; merkezi klasöre bağlama symlink ya da junction ile yapılıyor ve `vaults.json` kaydediliyor.
-- [ ] MCP kuru çalıştırması doğru komutları gösteriyor; `--apply` yalnızca onayınızla çalışıyor.
-- [ ] Geçit "şimdi başlat" ile açılıyor; `a2a_gateway.py status` çalışıyor; `stop` ile kapanıyor.
-- [ ] Sihirbazı yarıda kesip tekrar çalıştırmak biten adımları atlıyor.
-- [ ] Hata mesajları ve Türkçe karakterler konsolda okunabiliyor.
-- [ ] Sonuçları (sürüm, hata metni, hangi adımda durduğu) proje sahibine bildirdiniz.
+Windows test durumu, kutular ve atlanan testler tek yerde: [WINDOWS.md](WINDOWS.md). Kutular bizim kendi çalıştırmamızı gösterir; siz aynı adımları kendi makinenizde tekrarlayın.

@@ -147,7 +147,7 @@ previous process.
 | **Codex** | Skill, agents, CLI | Native plan and records | Skill + CLI | Live-verified (V7.8/V7.9) | Child lifecycle `not-tested`; hooks are conditional |
 | **Cursor** | Agents, skill, agent CLI | Protocol ready | Skill | Simulated | `blocked-auth` on this machine; project hooks only |
 | **Antigravity** | Native `/teamwork-preview`, `/grill-me` | Bridge only | Native command | Simulated | `contract-only`; no CLI adapter |
-| **Claude Code** | `CLAUDE.md`, `.claude/skills` (`/teamwork`, `/grill-me`), MCP (`claude mcp add`), observation hooks in `.claude/settings.local.json` | Install files and MCP registration | Skill | Install and contract tests | One live session on Windows (2026-12-22): subagent start and stop and session end reached the Office view |
+| **Claude Code** | `CLAUDE.md`, `.claude/skills` (`/teamwork`, `/grill-me`), MCP (`claude mcp add`), observation hooks in `.claude/settings.local.json` | Install files and MCP registration | Skill | Install and contract tests | Two live sessions on Windows (2026-12-22, Claude Code 2.1.355): subagent start and stop and session end reached the Office view. See [docs/WINDOWS.md](docs/WINDOWS.md) |
 
 Every IDE gets the `teamwork` and `grill-me` skills with the same content. Call
 them as `/teamwork` and `/grill-me` in Claude Code and Cursor, and as `$teamwork`
