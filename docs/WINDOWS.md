@@ -25,6 +25,12 @@ Aşağıdaki satırların tarih ve commit alanı, sonucu kaydeden commit'tir. Bu
 | JavaScript testleri: 109 geçti, 5 atlandı, 0 başarısız | Geçti | 2026-12-22 | 402978b | Aynı çalıştırma. Atlananlar bölüm 10'da |
 | Atlanan Python ve JavaScript testleri | Atlanıyor | 2026-12-22 | 402978b | Gruplar ve kanıtlanmayan noktalar bölüm 10'da |
 | Kısmi çalıştırma, 24b0c6f: test_code_graph, test_code_graph_nav, test_code_nav_mcp, test_graph_hook, test_mcp_bridge, test_mcp_bridge_e2e, test_vault (Python 3.14): 303 geçti, 3 atlandı, 1 başarısız | Kısmen | 2026-12-23 | 24b0c6f | Ana oturum çalıştırdı; tam paket çalıştırılmadı. Başarısız: `GatewayBackedTests::test_wait_timeout_polls_with_capped_backoff_and_reports_unfinished` (tests/test_mcp_bridge.py). Doğrulamalar geçti; tearDown, geçici klasör silinirken geçidin hâlâ yazmasıyla WinError 145 verdi. Yükte arada çıkıyor; dört tekrarın hepsi geçti. Henüz düzeltilmedi |
+| Yönetilen çalıştırma (`managed_exec`), `tests/test_managed_exec.py`: 36 geçti, 1 atlandı (opt-in canlı test). Önceki commit'te bu dosyanın 25 testi Windows'ta atlanıyordu | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı. Aynı dosya Linux'ta (Docker python:3.10-slim): 33 geçti, 4 atlandı. macOS çalıştırılmadı |
+| Düzeltmeler tek tek kapatılıp kopyada denendi: ağaç sonu 6 hata, ortam 14 hata, `.cmd` reddi 4 hata | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı. Testler düzeltmenin yokluğunu yakaladı |
+| `test_teamwork_runner` 18 geçti; `test_teamwork_chat` 22 geçti, 1 atlandı; `test_capabilities` 35 geçti; `test_platform_contracts` 8 geçti | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı |
+| Opt-in canlı test (`AO_LIVE_OPENCODE=1`): gerçek `opencode.exe` v2.6.6, tek kısa istem | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı |
+| Gerçek `codex app-server` (`codex.cmd`, 0.175.0): azaltılmış ortamla `initialize` yanıtı | Kısmen | 2026-12-23 | 500b31f | Worker raporu. Tam Codex turu `managed_exec` üzerinden Windows'ta denenmedi |
+| Yalnızca `.cmd` veya `.bat` olarak kurulu opencode: açık hatayla reddedildi | Geçti | 2026-12-23 | 500b31f | `test_managed_exec.py` `.cmd` reddi testleri. Bkz. aşağıdaki not |
 | Geçit arka planda başlatma ve durdurma | Denenmedi | - | - | Kod var, test edilmedi |
 | OpenCode global yapılandırma klasörü (`%APPDATA%\opencode`) | Denenmedi | - | - | Yol doğrulanmadı |
 | Codex, Cursor, OpenCode ve Antigravity'de ortak teamwork ve grill-me komutları (canlı kullanım) | Denenmedi | - | - | - |
@@ -40,6 +46,7 @@ Aşağıdaki satırların tarih ve commit alanı, sonucu kaydeden commit'tir. Bu
 ### Ek notlar
 
 - Ana akış (Codex, MCP, geçit, onay, vault) macOS'ta gerçek ajanlarla denendi.
+- opencode yalnızca `.cmd` veya `.bat` olarak kuruluysa yönetilen çalıştırma bu kurulumu açık bir hatayla reddeder. `opencode.exe` kurun. Neden: `cmd.exe`, istemdeki metni komut olarak çalıştırabilirdi.
 - Sürümler ve modeller: Codex `gpt-6-luna`, OpenCode `opencode-go/deepseek-v4.1-flash` (v2 CLI), Claude `haiku` (= `claude-haiku-5-5`), Cursor `grok-4.7-medium`, Antigravity `gemini-helium`.
 - Claude ACP bağdaştırıcısı tam kimliği (`claude-haiku-5-5`) listelemez. `haiku` takma adı kullanılır.
 - Cursor: `agent acp` üst düzey yardımda görünmez. `agent.cmd` cmd.exe üzerinden yoklanır. Klasör için önce `agent` ile bir kez "Trust" gerekir.
@@ -309,12 +316,12 @@ git rev-parse --short HEAD
 
 ## 10. Atlanan testler
 
-Sayılar `python -m pytest -q -rs -p no:cacheprovider` çıktısından alındı. Bu ağaçta, 24b0c6f üzerinde, 58 test atlandı. 402978b kaydında 57 idi. Fark `tests/test_graph_hook.py` dosyasındaki `POSIX sh only` atlamasıdır; bu atlama `6053313` commit'inde eklendi.
+Sayılar `python -m pytest -q -rs -p no:cacheprovider` çıktısından alındı. 24b0c6f üzerinde ölçülen 58 atlama, 500b31f ile değişti: `test_managed_exec.py` 25 atlamadan 1 atlamaya indi. Toplam 58 - 25 + 1 = 34. Bu bir hesaptır, yeni bir tam paket çalıştırması değildir; 30eba6c commit'i bu arada dashboard'u ve bir Python test dosyasını değiştirdi. 402978b kaydında 57 idi. Fark `tests/test_graph_hook.py` dosyasındaki `POSIX sh only` atlamasıdır; bu atlama `6053313` commit'inde eklendi.
 
 | Grup | Sayı | Atlanan dosyalar | Kanıtlanmayan |
 |---|---|---|---|
 | Symlink izni yok (WinError 1314, Geliştirici Modu kapalı) | 22 | a2a_gateway 1, acp_client 3, field_report_hardening 2, graph_hook 1, project_identity 1, project_memory 1, project_registry 4, router_quality_v62 2, task_card_worker 1, teamwork_chat 1, v78_handoff_contract 1, v79_test_evidence 1, v80_dispatch 2, v80_receipt 1 | Symlink kenar durumları. Geliştirici Modu açık ortamda denenmedi |
-| Sahte CLI betikleri (POSIX shebang) | 25 | managed_exec 25 | Yönetilen CLI çalıştırma yolu Windows'ta test edilmedi |
+| Opt-in canlı test (`AO_LIVE_OPENCODE=1`) | 1 | managed_exec 1 | Tam Codex turu `managed_exec` üzerinden Windows'ta denenmedi. Canlı opencode testi yalnızca tek kısa istemle yapıldı |
 | Yalnızca POSIX (`/bin/sh`, izin bitleri, süreç grubu, git hook kabuğu) | 9 | task_card_worker 3, git_memory_hook 2, field_report_hardening 1, graph_hook 1, run_owner 1, vault 1 | Git hook'un kurulumu ve çalıştırması, sh betikleri, izin bitleri, süreç grubu |
 | Diğer | 2 | acp_client 1 (SIGTERM), project_identity 1 (kilit stresi) | Windows'a özel süreç sonlandırma ve kilit davranışı |
 
