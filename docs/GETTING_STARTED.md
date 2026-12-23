@@ -104,6 +104,11 @@ The doctor checks file presence and basic structure. It does **not** prove that
 the plugin was loaded, that a model delegated work, or that a test command ran.
 Use the live checks in [OPENCODE_V2.md](OPENCODE_V2.md).
 
+If you already have your own `web-research` skill in `~/.agents/skills` or linked
+into a tool folder, the installer keeps it. It skips its own copy for the tools that
+read `~/.agents/skills` and prints a `skipped web-research` note. The Antigravity IDE
+folder still gets a copy unless it is a link.
+
 ## Codex, Cursor and Antigravity
 
 Project-local examples:

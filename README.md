@@ -223,6 +223,11 @@ python3.11 tools/doctor.py --platform opencode
 `doctor` verifies installed files and basic structure. It does not prove that
 the plugin loaded, that a model delegated work or that a test ran.
 
+If you already have your own `web-research` skill in `~/.agents/skills` or linked
+into a tool folder, the installer keeps it. It skips its own copy for the tools that
+read `~/.agents/skills` and prints a `skipped web-research` note. The Antigravity IDE
+folder still gets a copy unless it is a link.
+
 ### Codex, Cursor, Antigravity and Claude Code
 
 ```bash

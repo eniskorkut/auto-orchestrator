@@ -138,6 +138,11 @@ python3.11 tools/doctor.py --platform opencode
 `doctor` yalnızca dosya hazırlığını kontrol eder; canlı plugin yüklemesini,
 model seçimini veya native subagent çalışmasını kanıtlamaz.
 
+Kendi `web-research` skill'iniz zaten varsa (`~/.agents/skills` içinde ya da bir araç
+klasörüne bağlıysa), installer onu korur. `~/.agents/skills` okuyan araçlar için kendi
+kopyasını atlar ve `skipped web-research` notu yazar. Antigravity IDE klasörü bağlı
+değilse yine de kopya alır.
+
 ## 4. `/teamwork` nedir?
 
 `/teamwork`, OpenCode sohbetinden bir Teamwork çalışması başlatır veya mevcut

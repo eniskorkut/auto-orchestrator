@@ -106,10 +106,21 @@ def _codex_agents_text(entry)->str:
     return '\n'.join(lines)+'\n'
 
 def _subagent_lines_present(text:str,entry)->bool:
-    if 'default_subagent_model = '+json.dumps(entry['model'],ensure_ascii=False) not in text:
+    """True only when the parsed [agents] table sets the wanted values.
+
+    A text search would also accept a commented-out line, so parse the TOML.
+    """
+    try:
+        parsed=tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, UnicodeError) as exc:
+        raise InstallError('Existing Codex config.toml is invalid; refusing unsafe assumptions') from exc
+    agents=parsed.get('agents',{})
+    if not isinstance(agents,dict):
+        raise InstallError('Codex [agents] configuration must be a table')
+    if agents.get('default_subagent_model')!=entry['model']:
         return False
-    if entry.get('effort'):
-        return 'default_subagent_reasoning_effort = '+json.dumps(entry['effort'],ensure_ascii=False) in text
+    if entry.get('effort') and agents.get('default_subagent_reasoning_effort')!=entry['effort']:
+        return False
     return True
 
 def skill_files()->dict[str,bytes]:
@@ -136,6 +147,31 @@ def web_research_global_roots(home:Path,platforms:set[str])->tuple[Path,...]:
                       home/'.gemini/antigravity-cli/skills/web-research'))
     if 'cursor' in platforms: roots.append(home/'.cursor/skills/web-research')
     return tuple(roots)
+
+def _under_any(path,roots)->bool:
+    """Plain path test: is this path inside one of the roots? No symlink lookups."""
+    return any(Path(path).is_relative_to(root) for root in roots)
+
+def web_research_skips(home:Path,platforms:set[str],old_files:dict)->list[tuple[Path,str]]:
+    """Web-research roots that keep the user's own copy. Returns (root, note text).
+
+    Rule A: the root is a symlink to a folder with SKILL.md, so the user linked
+    their own skill. Writing through the link would change their files.
+    Rule B: the shared ~/.agents copy exists. Codex, OpenCode, Cursor and the
+    Antigravity CLI already read it, so our copy would show the skill twice.
+    Roots that we installed before keep being updated, and the Antigravity IDE
+    folder is not covered by rule B because the IDE only reads its own folder.
+    """
+    shared=home/'.agents/skills/web-research'
+    shared_exists=(shared/'SKILL.md').is_file()
+    ide_root=home/'.gemini/config/skills/web-research'
+    result=[]
+    for root in web_research_global_roots(home,platforms):
+        if root.is_symlink() and (root/'SKILL.md').is_file():
+            result.append((root,str(root)))
+        elif shared_exists and root!=ide_root and not any(Path(name).is_relative_to(root) for name in old_files):
+            result.append((root,str(shared)+' (for '+str(root)+')'))
+    return result
 
 def grill_skill_files()->dict[str,bytes]:
     root=ROOT/'.agents/skills/grill-me'
@@ -215,7 +251,12 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
             files[config]=desired
         elif rendered and subagent is not None:
             if not _subagent_lines_present(config.read_text(encoding='utf-8'),subagent):
-                raise InstallError('Existing Codex config requires manual subagent settings for '+subagent['model']+'; refusing overwrite.')
+                # The message gives the exact lines, so an AI agent can ask the user with them.
+                effort=subagent.get('effort')
+                lines='default_subagent_model = "'+subagent['model']+'"'
+                if effort:
+                    lines+='; default_subagent_reasoning_effort = "'+effort+'"'
+                raise InstallError('Existing Codex config requires manual subagent settings for '+subagent['model']+'; refusing overwrite. Add these lines to the [agents] table of '+str(config)+' and keep your other settings, then run again: '+lines+' . Or use --codex-model inherit to leave the file as it is. Nothing changed.')
     if 'opencode' in platforms:
         oc=home/'.config/opencode'
         skills_at(oc/'skills/auto-orchestrator')
@@ -420,6 +461,11 @@ def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:s
     except model_registry.ModelConfigError as exc:
         raise InstallError(str(exc)) from exc
     files=installed_map(home,platforms,opencode_version,codex_model,subagent)
+    # Skipped roots get no writes, no mode changes and no manifest entries.
+    skips=web_research_skips(home,platforms,old_files)
+    skipped_roots=[root for root,_ in skips]
+    notes.extend('skipped web-research, using your own copy: '+text for _,text in skips)
+    files={path:content for path,content in files.items() if not _under_any(path,skipped_roots)}
     skill_modes=web_research_skill_modes()
     executable_modes={base/relative:mode
                       for base in web_research_global_roots(home,platforms)
@@ -480,7 +526,8 @@ def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:s
     obsolete=[]
     for name,checksum in old_files.items():
         path=Path(name)
-        if name not in old_created or path in files or not path.is_file():
+        # Never prune through a skipped link: it would reach the user's own files.
+        if name not in old_created or path in files or not path.is_file() or _under_any(name,skipped_roots):
             continue
         if not _prunable_global(path,roots):
             continue
@@ -492,6 +539,10 @@ def execute(home:Path,platforms:set[str],opencode_version:str='v2',codex_model:s
         edits.append((path,with_guidance(before)))
     new_files=dict(old_files)
     new_created=set(old_created)
+    # Old entries under a skipped root now belong to the user; forget them so
+    # a later uninstall does not walk through the link.
+    new_files={name:checksum for name,checksum in new_files.items() if not _under_any(name,skipped_roots)}
+    new_created={name for name in new_created if not _under_any(name,skipped_roots)}
     for path,content in files.items():
         name=str(path)
         new_files[name]=sha(content)

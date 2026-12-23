@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -358,5 +359,199 @@ class GlobalInstallTests(unittest.TestCase):
         self.run_install(uninstall=True)
         self.assertEqual(json.loads((self.home/'.codex/hooks.json').read_text()),{'owned-by-user':{}})
         self.assertEqual(json.loads((self.home/'.gemini/config/hooks.json').read_text()),{'owned-by-user':{}})
+
+def _snapshot(root:Path)->dict:
+    """Relative path -> bytes for every file below root (follows a linked root)."""
+    root=root.resolve()
+    return {p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file()}
+
+
+class WebResearchOwnCopyTests(unittest.TestCase):
+    """The installer keeps a user's own web-research skill (linked or shared in ~/.agents)."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        # The installer resolves home, so the tests must use the resolved path too.
+        self.home=(Path(self.tmp.name)/'home').resolve()
+        self.home.mkdir()
+        self.source=Path(__file__).resolve().parents[1]/'.agents/skills/web-research'
+        patcher=mock.patch.object(model_registry,'list_models',_fake_list_models)
+        patcher.start(); self.addCleanup(patcher.stop)
+    def tearDown(self): self.tmp.cleanup()
+    def symlink(self,target,link):
+        link.parent.mkdir(parents=True,exist_ok=True)
+        try:
+            os.symlink(target,link,target_is_directory=True)
+        except (OSError,NotImplementedError) as exc:
+            self.skipTest('symlinks are not permitted here: '+str(exc))
+    def bundled_files(self):
+        return {p.relative_to(self.source).as_posix():p.read_bytes()
+                for p in self.source.rglob('*') if p.is_file()}
+    def write_user_skill(self,folder,text='mine'):
+        folder.mkdir(parents=True,exist_ok=True)
+        (folder/'SKILL.md').write_text(text,encoding='utf-8')
+        (folder/'extra.txt').write_text('user notes '+text,encoding='utf-8')
+    def link_user_folder(self):
+        """Gemini IDE root -> a user folder outside the managed roots, with other contents."""
+        target=self.home/'my-skills/web-research'
+        self.write_user_skill(target)
+        link=self.home/'.gemini/config/skills/web-research'
+        self.symlink(target,link)
+        return link,target
+
+    def test_linked_user_skill_is_kept_and_rest_installs(self):
+        link,target=self.link_user_folder()
+        before=_snapshot(target)
+        notes=execute(self.home,{'antigravity'})
+        self.assertIn('skipped web-research, using your own copy: '+str(link),notes)
+        self.assertTrue((self.home/'.gemini/config/skills/auto-orchestrator/SKILL.md').is_file())
+        self.assertTrue((self.home/'.gemini/antigravity-cli/skills/web-research/SKILL.md').is_file())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(_snapshot(target),before)
+        manifest=json.loads((self.home/'.auto-orchestrator/auto-orchestrator-global-manifest.json').read_text())
+        self.assertFalse([n for n in list(manifest['files'])+manifest['created'] if n.startswith(str(link))])
+        execute(self.home,{'antigravity'})
+        self.assertEqual(_snapshot(target),before)
+        execute(self.home,{'antigravity'},uninstall=True)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(_snapshot(target),before)
+
+    def test_linked_user_skill_after_managed_install_is_never_pruned_through_link(self):
+        execute(self.home,{'codex','antigravity'})
+        gemini_root=self.home/'.gemini/config/skills/web-research'
+        shutil.rmtree(gemini_root)
+        # Identical bundled content inside another managed root, so pruning would succeed.
+        self.symlink(self.home/'.codex/skills/web-research',gemini_root)
+        codex_before=_snapshot(self.home/'.codex/skills/web-research')
+        self.assertEqual(codex_before,self.bundled_files())
+        execute(self.home,{'codex','antigravity'})
+        self.assertEqual(_snapshot(self.home/'.codex/skills/web-research'),codex_before)
+        manifest=json.loads((self.home/'.auto-orchestrator/auto-orchestrator-global-manifest.json').read_text())
+        self.assertFalse([n for n in manifest['files'] if n.startswith(str(gemini_root))])
+        execute(self.home,{'codex','antigravity'},uninstall=True)
+        self.assertTrue(gemini_root.is_symlink())
+
+    def test_shared_agents_copy_is_used_by_tools_that_read_it(self):
+        shared=self.home/'.agents/skills/web-research'
+        self.write_user_skill(shared)
+        before=_snapshot(self.home/'.agents')
+        notes=execute(self.home,{'codex','opencode','cursor','antigravity'})
+        text='\n'.join(notes)
+        for root in ('.codex','.config/opencode','.cursor','.gemini/antigravity-cli'):
+            root_path=self.home/root/'skills/web-research'
+            self.assertIn('skipped web-research, using your own copy: '+str(shared)+' (for '+str(root_path)+')',text)
+            self.assertFalse(root_path.exists(), str(root_path))
+        self.assertEqual(len([n for n in notes if n.startswith('skipped web-research')]),4)
+        ide=self.home/'.gemini/config/skills/web-research'
+        self.assertEqual(_snapshot(ide),self.bundled_files())
+        self.assertEqual(_snapshot(self.home/'.agents'),before)
+
+    def test_shared_agents_copy_added_after_managed_install_is_updated_not_skipped(self):
+        execute(self.home,{'codex','opencode','antigravity'})
+        codex_skill=self.home/'.codex/skills/web-research/SKILL.md'
+        old='old generated revision\n'
+        codex_skill.write_text(old,encoding='utf-8')
+        manifest_path=self.home/'.auto-orchestrator/auto-orchestrator-global-manifest.json'
+        manifest=json.loads(manifest_path.read_text())
+        manifest['files'][str(codex_skill)]=hashlib.sha256(codex_skill.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest),encoding='utf-8')
+        self.write_user_skill(self.home/'.agents/skills/web-research')
+        notes=execute(self.home,{'codex','opencode','antigravity'})
+        self.assertFalse([n for n in notes if n.startswith('skipped web-research')])
+        self.assertEqual(codex_skill.read_bytes(),(self.source/'SKILL.md').read_bytes())
+        self.assertTrue(codex_skill.with_name('SKILL.md.bak').is_file())
+
+    def test_broken_symlink_still_fails_before_any_write(self):
+        root=self.home/'.codex/skills/web-research'
+        self.symlink(self.home/'missing-target',root)
+        with self.assertRaises(InstallError):execute(self.home,{'codex'})
+        self.assertFalse((self.home/'.auto-orchestrator').exists())
+        self.assertFalse((self.home/'.codex/skills/auto-orchestrator').exists())
+        self.assertTrue(root.is_symlink())
+
+    def test_dry_run_with_linked_user_skill_writes_nothing(self):
+        link,target=self.link_user_folder()
+        before=_snapshot(target)
+        notes=execute(self.home,{'antigravity'},dry_run=True)
+        self.assertIn('skipped web-research, using your own copy: '+str(link),notes)
+        self.assertFalse((self.home/'.auto-orchestrator').exists())
+        self.assertFalse((self.home/'.gemini/config/skills/auto-orchestrator').exists())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(_snapshot(target),before)
+
+
+class CodexUserConfigSubagentTests(unittest.TestCase):
+    """A user-owned ~/.codex/config.toml must already hold the wanted subagent settings."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.home=(Path(self.tmp.name)/'home').resolve()
+        self.home.mkdir()
+        self.config=self.home/'.codex/config.toml'
+        self.config.parent.mkdir()
+        patcher=mock.patch.object(model_registry,'list_models',_fake_list_models)
+        patcher.start(); self.addCleanup(patcher.stop)
+    def tearDown(self): self.tmp.cleanup()
+    def write_config(self,text):
+        self.config.write_text(text,encoding='utf-8')
+        return text.encode('utf-8')
+    def assert_nothing_written(self):
+        self.assertFalse((self.home/'.auto-orchestrator').exists())
+        self.assertFalse((self.home/'.codex/skills').exists())
+
+    def test_error_names_path_model_and_effort(self):
+        self.write_config('model = "gpt-6-sol"\n')
+        with self.assertRaises(InstallError) as ctx:
+            execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+        message=str(ctx.exception)
+        self.assertTrue(message.startswith('Existing Codex config requires manual subagent settings for gpt-6-luna; refusing overwrite.'))
+        self.assertIn(str(self.config),message)
+        self.assertIn('default_subagent_model = "gpt-6-luna"; default_subagent_reasoning_effort = "max" .',message)
+        self.assertIn('--codex-model inherit',message)
+        self.assertTrue(message.endswith('Nothing changed.'))
+
+    def test_error_without_effort_has_no_effort_part(self):
+        self.write_config('model = "gpt-6-sol"\n')
+        with self.assertRaises(InstallError) as ctx:
+            execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna'])
+        self.assertIn('default_subagent_model = "gpt-6-luna" . Or use',str(ctx.exception))
+        self.assertNotIn('reasoning_effort',str(ctx.exception))
+
+    def test_settings_only_in_comment_are_refused_and_nothing_is_written(self):
+        before=self.write_config('model = "gpt-6-sol"\n[agents]\n'
+                                 '# default_subagent_model = "gpt-6-luna"\n'
+                                 '# default_subagent_reasoning_effort = "max"\n')
+        with self.assertRaises(InstallError):
+            execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertEqual(self.config.read_bytes(),before)
+        self.assert_nothing_written()
+
+    def test_settings_really_present_install_and_leave_config_identical(self):
+        before=self.write_config('[agents]\nenabled = true\nmax_concurrent_threads_per_session = 3\n'
+                                 'default_subagent_model = "gpt-6-luna"\n'
+                                 'default_subagent_reasoning_effort = "max"\n')
+        execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertEqual(self.config.read_bytes(),before)
+        self.assertTrue((self.home/'.codex/skills/auto-orchestrator/SKILL.md').is_file())
+
+    def test_wrong_effort_is_refused(self):
+        before=self.write_config('[agents]\nenabled = true\nmax_concurrent_threads_per_session = 3\n'
+                                 'default_subagent_model = "gpt-6-luna"\n'
+                                 'default_subagent_reasoning_effort = "high"\n')
+        with self.assertRaises(InstallError):
+            execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertEqual(self.config.read_bytes(),before)
+        self.assert_nothing_written()
+
+    def test_inherit_succeeds_and_leaves_config_identical(self):
+        before=self.write_config('model = "gpt-6-sol"\n')
+        execute(self.home,{'codex'},codex_model='inherit')
+        self.assertEqual(self.config.read_bytes(),before)
+
+    def test_invalid_toml_is_refused_before_any_write(self):
+        before=self.write_config('[agents\nbroken = \n')
+        with self.assertRaises(InstallError):
+            execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertEqual(self.config.read_bytes(),before)
+        self.assert_nothing_written()
+
 
 if __name__=='__main__':unittest.main()
