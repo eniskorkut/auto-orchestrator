@@ -81,6 +81,23 @@ def wait_until(predicate, timeout: float = 20.0) -> bool:
     return False
 
 
+GATEWAY_THREAD_PREFIXES = ("a2a-task-", "a2a-exec-", "a2a-recheck-")
+
+
+def join_gateway_threads(timeout: float = 10.0) -> None:
+    """Wait (one total limit) for the gateway's task, executor and recheck threads to finish.
+
+    Gateway.stop() does not wait for them, and they write the task record and the vault into the
+    temp folder, so a test must join them before it deletes that folder."""
+    deadline = time.monotonic() + timeout
+    threads = [t for t in threading.enumerate() if t.name.startswith(GATEWAY_THREAD_PREFIXES)]
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    alive = [t.name for t in threads if t.is_alive()]
+    if alive:
+        raise AssertionError(f"gateway threads still running after {timeout:g} s: {', '.join(alive)}")
+
+
 class DelegateValidationTests(unittest.TestCase):
     """Refusals happen in the bridge, before any gateway call (none is running here)."""
 
@@ -178,8 +195,12 @@ class GatewayFixture(unittest.TestCase):
                                                   "model": "codex-o1", "effort": None, "status": "verified"}]),
                           task_timeout=20.0, timeout_grace=1.0)
         self.gw.start()
-        self.addCleanup(self.gw.stop)
+        self.addCleanup(self.stop_gateway)  # runs before the temp folder is removed (LIFO)
         self.client = proto.A2AClient(self.gw.url, self.gw.token, timeout=10)
+
+    def stop_gateway(self) -> None:
+        self.gw.stop()
+        join_gateway_threads()
 
     def bridge(self) -> mb.Bridge:
         return mb.Bridge(self.root, self.home, env={"AO_PLATFORM": "claude"})

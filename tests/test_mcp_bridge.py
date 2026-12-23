@@ -103,6 +103,23 @@ def text_of(result: dict) -> str:
     return result["content"][0]["text"]
 
 
+GATEWAY_THREAD_PREFIXES = ("a2a-task-", "a2a-exec-", "a2a-recheck-")
+
+
+def join_gateway_threads(timeout: float = 10.0) -> None:
+    """Wait (one total limit) for the gateway's task, executor and recheck threads to finish.
+
+    Gateway.stop() does not wait for them, and they write the task record and the vault into the
+    temp folder, so a test must join them before it deletes that folder."""
+    deadline = time.monotonic() + timeout
+    threads = [t for t in threading.enumerate() if t.name.startswith(GATEWAY_THREAD_PREFIXES)]
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    alive = [t.name for t in threads if t.is_alive()]
+    if alive:
+        raise AssertionError(f"gateway threads still running after {timeout:g} s: {', '.join(alive)}")
+
+
 # ----- stdio protocol (real subprocess) -----------------------------------------------------
 
 class ProtocolSubprocessTests(unittest.TestCase):
@@ -290,6 +307,7 @@ class GatewayBackedTests(unittest.TestCase):
         if self.executor.gate is not None:
             self.executor.gate.set()
         self.gw.stop()
+        join_gateway_threads()
         self._tmp.cleanup()
 
     def make_bridge(self, depth: str | None = None, *, real_time: bool = False) -> mb.Bridge:
@@ -578,6 +596,7 @@ class BridgeApprovalTests(unittest.TestCase):
     def tearDown(self):
         self.executor.proceed.set()
         self.gw.stop()
+        join_gateway_threads()
         self._tmp.cleanup()
 
     def pending(self) -> list[dict]:

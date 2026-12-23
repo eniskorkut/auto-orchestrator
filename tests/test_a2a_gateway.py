@@ -174,6 +174,23 @@ def wait_for(predicate, timeout: float = 20.0) -> bool:
     return False
 
 
+GATEWAY_THREAD_PREFIXES = ("a2a-task-", "a2a-exec-", "a2a-recheck-")
+
+
+def join_gateway_threads(timeout: float = 10.0) -> None:
+    """Wait (one total limit) for the gateway's task, executor and recheck threads to finish.
+
+    Gateway.stop() does not wait for them, and they write the task record and the vault into the
+    temp folder, so a test must join them before it deletes that folder."""
+    deadline = time.monotonic() + timeout
+    threads = [t for t in threading.enumerate() if t.name.startswith(GATEWAY_THREAD_PREFIXES)]
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    alive = [t.name for t in threads if t.is_alive()]
+    if alive:
+        raise AssertionError(f"gateway threads still running after {timeout:g} s: {', '.join(alive)}")
+
+
 def raw_request(port: int, method: str, path: str, *, headers=None, body=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
@@ -198,11 +215,18 @@ class GatewayTestCase(unittest.TestCase):
         self.client: A2AClient | None = None
 
     def tearDown(self):
-        if self.executor.gate is not None:
-            self.executor.gate.set()
+        self.release_gates()
         if self.gw is not None:
             self.gw.stop()
+        join_gateway_threads()
         self._tmp.cleanup()
+
+    def release_gates(self) -> None:
+        """Let every held run or check finish, so its thread can end before the temp folder goes."""
+        for owner in (self.executor, self.registry, getattr(self.gw, "_executor", None)):
+            gate = getattr(owner, "gate", None)
+            if gate is not None:
+                gate.set()
 
     def start(self, **options) -> Gateway:
         opts = {"executor": self.executor, "registry": self.registry,
