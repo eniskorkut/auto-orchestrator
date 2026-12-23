@@ -28,6 +28,7 @@ from pathlib import Path
 from unittest import mock
 
 from tools.managed_exec import (
+    MAX_TEXT,
     CodexAdapter,
     ManagedError,
     OpenCodeAdapter,
@@ -219,6 +220,11 @@ for raw in sys.stdin:
                 "threadId": thread_id, "turnId": turn_id,
                 "turn": {{"id": turn_id, "status": "completed",
                           "output": "DONE_CODEX"}}}})
+        elif mode == "script":
+            # Replays the notifications listed in a JSON file the test wrote.
+            with open(os.environ["FAKE_CODEX_SCRIPT"], encoding="utf-8") as handle:
+                for step_method, step_params in json.load(handle):
+                    notify(step_method, step_params)
         elif mode == "unknown":
             notify("vendor/unknown", {{"note": "ignored"}})
             notify("turn/completed", {{
@@ -248,6 +254,38 @@ if mode.endswith("_hold"):
     # Stay alive after stdin EOF, so only an explicit tree kill can end it.
     time.sleep(60)
 '''
+
+
+def _codex_note(method, **params):
+    """One notification as the fake sends it, with the fake's thread and turn."""
+    return [method, {"threadId": "th_fake_1", "turnId": "tu_fake_1", **params}]
+
+
+def _codex_agent_started(item_id, text=""):
+    return _codex_note("item/started", item={
+        "type": "agentMessage", "id": item_id, "text": text,
+        "phase": "final_answer"})
+
+
+def _codex_agent_delta(item_id, delta):
+    params = {"delta": delta}
+    if item_id is not None:
+        params["itemId"] = item_id
+    return _codex_note("item/agentMessage/delta", **params)
+
+
+def _codex_agent_completed(text, item_id="__unset__"):
+    item = {"type": "agentMessage", "text": text, "phase": "final_answer"}
+    if item_id != "__unset__":
+        item["id"] = item_id
+    return _codex_note("item/completed", item=item)
+
+
+def _codex_turn_completed(items=None, **turn_fields):
+    turn = {"id": "tu_fake_1", "status": "completed", **turn_fields}
+    if items is not None:
+        turn["items"] = items
+    return _codex_note("turn/completed", turn=turn)
 
 
 def _write_executable(path: Path, source: str) -> None:
@@ -765,6 +803,137 @@ class ManagedExecTestCase(unittest.TestCase):
         self.assertNotIn(
             self.prompt, Path(state["events_path"]).read_text(encoding="utf-8")
         )
+
+    def _codex_run_script(self, steps):
+        script = self.root / f"script-{self._testMethodName}.json"
+        script.write_text(json.dumps(steps), encoding="utf-8")
+        adapter = self._codex_adapter(
+            "script", extra_env={"FAKE_CODEX_SCRIPT": str(script)}
+        )
+        handle = adapter.start(
+            task_id=self._testMethodName, prompt=self.prompt, cwd=self.work
+        )
+        state = adapter.poll(handle, timeout=10)
+        self.assertEqual(state["status"], "completed", state)
+        return state
+
+    def test_codex_real_sequence_is_not_doubled(self):
+        # Captured from the real Codex CLI: the completed item and turn.items
+        # both carry the message, which used to be appended twice.
+        message = "The sky is blue today."
+        state = self._codex_run_script([
+            _codex_note("item/started", item={
+                "type": "userMessage", "id": "u1",
+                "content": [{"type": "text", "text": self.prompt}]}),
+            _codex_note("item/completed", item={
+                "type": "userMessage", "id": "u1",
+                "content": [{"type": "text", "text": self.prompt}]}),
+            _codex_agent_started("msg_1"),
+            _codex_agent_delta("msg_1", "The"),
+            _codex_agent_delta("msg_1", " sky"),
+            _codex_agent_delta("msg_1", " is"),
+            _codex_agent_delta("msg_1", " blue"),
+            _codex_agent_delta("msg_1", " today."),
+            _codex_agent_completed(message, "msg_1"),
+            _codex_turn_completed(items=[
+                {"type": "agentMessage", "id": "msg_1", "text": message,
+                 "phase": "final_answer"}]),
+        ])
+        self.assertEqual(state["text"], message)
+        self.assertNotIn(self.prompt, json.dumps(state))
+
+    def test_codex_commentary_and_final_messages_are_kept_in_order(self):
+        state = self._codex_run_script([
+            _codex_agent_started("msg_c"),
+            _codex_agent_delta("msg_c", "Checking"),
+            _codex_agent_completed("Checking the files.", "msg_c"),
+            _codex_agent_started("msg_f"),
+            _codex_agent_delta("msg_f", "Final"),
+            _codex_agent_completed("Final answer.", "msg_f"),
+            _codex_turn_completed(),
+        ])
+        self.assertEqual(state["text"], "Checking the files.\n\nFinal answer.")
+
+    def test_codex_identical_messages_are_both_kept(self):
+        state = self._codex_run_script([
+            _codex_agent_started("msg_a"),
+            _codex_agent_completed("Done.", "msg_a"),
+            _codex_agent_started("msg_b"),
+            _codex_agent_completed("Done.", "msg_b"),
+            _codex_turn_completed(),
+        ])
+        self.assertEqual(state["text"], "Done.\n\nDone.")
+
+    def test_codex_id_less_deltas_are_replaced_by_id_less_completed_item(self):
+        state = self._codex_run_script([
+            _codex_agent_delta(None, "Hel"),
+            _codex_agent_delta(None, "lo"),
+            _codex_agent_completed("Hello"),
+            _codex_turn_completed(),
+        ])
+        self.assertEqual(state["text"], "Hello")
+
+    def test_codex_deltas_without_completed_item_are_kept(self):
+        state = self._codex_run_script([
+            _codex_agent_started("msg_x"),
+            _codex_agent_delta("msg_x", "Partial "),
+            _codex_agent_delta("msg_x", "answer"),
+            _codex_turn_completed(),
+        ])
+        self.assertEqual(state["text"], "Partial answer")
+
+    def test_codex_prompt_reasoning_plan_and_tool_items_stay_out_of_reply(self):
+        state = self._codex_run_script([
+            _codex_note("item/started", item={
+                "type": "userMessage", "id": "u1",
+                "content": [{"type": "text", "text": self.prompt}]}),
+            _codex_note("item/completed", item={
+                "type": "reasoning", "id": "r1", "text": "THINKING_ONLY"}),
+            _codex_note("item/completed", item={
+                "type": "plan", "id": "p1", "text": "PLAN_STEP_ONLY"}),
+            _codex_note("item/completed", item={
+                "type": "commandExecution", "id": "c1", "output": "CMD_OUT_ONLY"}),
+            _codex_agent_started("msg_1"),
+            _codex_agent_completed("Answer.", "msg_1"),
+            _codex_turn_completed(items=[
+                {"type": "reasoning", "id": "r1", "text": "THINKING_ONLY"},
+                {"type": "plan", "id": "p1", "text": "PLAN_STEP_ONLY"},
+                {"type": "agentMessage", "id": "msg_1", "text": "Answer."}]),
+        ])
+        self.assertEqual(state["text"], "Answer.")
+
+    def test_codex_turn_text_is_ignored_when_agent_messages_exist(self):
+        state = self._codex_run_script([
+            _codex_agent_started("msg_1"),
+            _codex_agent_completed("Answer.", "msg_1"),
+            _codex_turn_completed(output="TURN_TEXT_ONLY"),
+        ])
+        self.assertEqual(state["text"], "Answer.")
+
+    def test_codex_turn_text_is_used_without_agent_messages(self):
+        state = self._codex_run_script([
+            _codex_turn_completed(output="TURN_TEXT_ONLY"),
+        ])
+        self.assertEqual(state["text"], "TURN_TEXT_ONLY")
+
+    def test_codex_turn_items_are_used_when_no_item_notification_arrived(self):
+        state = self._codex_run_script([
+            _codex_turn_completed(items=[
+                {"type": "agentMessage", "id": "msg_1", "text": "From items."}]),
+        ])
+        self.assertEqual(state["text"], "From items.")
+
+    def test_codex_long_turn_keeps_text_bounded(self):
+        messages = [f"m{index:03d}" + "x" * 996 for index in range(200)]
+        steps = []
+        for index, text in enumerate(messages):
+            steps.append(_codex_agent_started(f"msg_{index}"))
+            steps.append(_codex_agent_completed(text, f"msg_{index}"))
+        steps.append(_codex_turn_completed())
+        state = self._codex_run_script(steps)
+        full = "\n\n".join(messages)
+        self.assertEqual(state["text"], full[-MAX_TEXT:])
+        self.assertLessEqual(len(state["text"]), MAX_TEXT)
 
     def test_codex_resume_uses_thread_resume(self):
         adapter = self._codex_adapter("success")

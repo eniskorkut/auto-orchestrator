@@ -53,6 +53,7 @@ __all__ = [
 MAX_EVENT_BYTES = 8 * 1024 * 1024
 MAX_RPC_BYTES = 1024 * 1024
 MAX_TEXT = 8000
+MAX_AGENT_MESSAGES = 64
 MAX_TOOLS = 256
 MAX_ERRORS = 16
 MAX_STDERR = 2000
@@ -427,6 +428,9 @@ class _Run:
         self.native_cancel_ack = False
         self.local_signal_only = True
         self.text = ""
+        # Codex agent message text keyed by item id (None for id-less items),
+        # in first-seen order. Run text is built from these.
+        self.messages: dict[str | None, str] = {}
         self.tools: list[dict] = []
         self.tokens = {
             "input": 0,
@@ -1665,17 +1669,16 @@ class CodexAdapter(_ManagedAdapter):
                     run.turn_id = _text(
                         turn_id, limit=MAX_SESSION_ID, prompt=run.redaction_prompt
                     )
-                text = self._extract_text(params)
-                if text:
-                    text = _text(
-                        text, limit=MAX_TEXT, prompt=run.redaction_prompt
-                    )
-                    if text:
-                        run.text = _text(
-                            (run.text + text)[-MAX_TEXT:],
-                            limit=MAX_TEXT,
-                            prompt=run.redaction_prompt,
-                        )
+                if not self._has_messages(run):
+                    # Fallback only: agent messages in turn.items are used
+                    # when no item notification delivered any text.
+                    items = turn.get("items")
+                    for entry in items if isinstance(items, list) else []:
+                        if isinstance(entry, dict) and entry.get("type") == "agentMessage":
+                            self._store_message(
+                                run, entry.get("id"), entry.get("text"), append=False
+                            )
+                self._refresh_text(run, fallback=self._turn_text(params))
                 run.turn_done = True
                 run.turn_status = status
                 record["status"] = status
@@ -1726,20 +1729,26 @@ class CodexAdapter(_ManagedAdapter):
                         total.get("totalTokens"), integer=True)
                     record["token_usage"] = dict(run.tokens)
                 record["status"] = "observed"
+            elif method == "item/agentMessage/delta":
+                self._store_message(
+                    run, params.get("itemId"), params.get("delta"), append=True
+                )
+                self._refresh_text(run)
+                record["status"] = "observed"
             elif method in ("item/completed", "item/started", "turn/started"):
-                text = self._extract_text(params)
-                if text:
-                    text = _text(
-                        text, limit=MAX_TEXT, prompt=run.redaction_prompt
-                    )
-                    if text:
-                        run.text = _text(
-                            (run.text + text)[-MAX_TEXT:],
-                            limit=MAX_TEXT,
-                            prompt=run.redaction_prompt,
-                        )
                 item = params.get("item") if isinstance(params.get("item"), dict) else {}
                 item_type = item.get("type")
+                if method == "turn/started":
+                    self._refresh_text(run, fallback=self._turn_text(params))
+                elif item_type == "agentMessage":
+                    # The completed item text is authoritative; an empty text
+                    # only ensures the slot exists, so deltas are kept.
+                    text = item.get("text")
+                    text = text if isinstance(text, str) else ""
+                    self._store_message(
+                        run, item.get("id"), text, append=not text
+                    )
+                    self._refresh_text(run)
                 if (method == "item/started"
                         and item_type in ("commandExecution", "fileChange",
                                           "mcpToolCall", "webSearch")):
@@ -1765,30 +1774,53 @@ class CodexAdapter(_ManagedAdapter):
         run.wake.set()
 
     @staticmethod
-    def _extract_text(params: dict) -> str | None:
-        candidates = []
+    def _has_messages(run: _Run) -> bool:
+        return any(run.messages.values())
+
+    @staticmethod
+    def _turn_text(params: dict) -> str | None:
         turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
-        item = params.get("item") if isinstance(params.get("item"), dict) else {}
-        candidates.extend(
-            [
-                params.get("text"),
-                params.get("output"),
-                turn.get("text"),
-                turn.get("output"),
-                item.get("text"),
-                item.get("output"),
-            ]
-        )
-        for container in (params.get("items"), turn.get("items")):
-            if isinstance(container, list):
-                for entry in container[-16:]:
-                    if isinstance(entry, dict):
-                        candidates.append(entry.get("text"))
-                        candidates.append(entry.get("output"))
-        for candidate in candidates:
+        for candidate in (
+            params.get("text"),
+            turn.get("text"),
+            params.get("output"),
+            turn.get("output"),
+        ):
             if isinstance(candidate, str) and candidate:
                 return candidate
         return None
+
+    @staticmethod
+    def _store_message(run: _Run, item_id, text, *, append: bool) -> None:
+        """Keep one agent message's text under its item id, within bounds."""
+        if not isinstance(text, str):
+            return
+        key = item_id if isinstance(item_id, str) and item_id else None
+        if key not in run.messages:
+            if len(run.messages) >= MAX_AGENT_MESSAGES:
+                del run.messages[next(iter(run.messages))]
+            run.messages[key] = ""
+        value = run.messages[key] + text if append else text
+        run.messages[key] = _text(
+            value, limit=MAX_TEXT, tail=True, prompt=run.redaction_prompt
+        ) or ""
+        while (len(run.messages) > 1
+               and sum(len(v) for v in run.messages.values()) > MAX_TEXT):
+            del run.messages[next(iter(run.messages))]
+
+    @staticmethod
+    def _refresh_text(run: _Run, fallback: str | None = None) -> None:
+        """Rebuild run.text from the agent messages, or use the fallback."""
+        texts = [text for text in run.messages.values() if text]
+        if texts:
+            value = "\n\n".join(texts)
+        elif fallback:
+            value = fallback
+        else:
+            return
+        run.text = _text(
+            value, limit=MAX_TEXT, tail=True, prompt=run.redaction_prompt
+        ) or ""
 
     @staticmethod
     def _extract_error(params: dict) -> str | None:

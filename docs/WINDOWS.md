@@ -30,7 +30,7 @@ Sonuç değerleri: `Geçti`, `Kısmen`, `Başarısız`, `Denenmedi`, `Atlanıyor
 | Test teardown düzeltmesi, `test_wait_timeout_polls_with_capped_backoff_and_reports_unfinished`, 8cc52f1: yük altında (12 süreç) önce 36 koşunun 25'i düştü; sonra 108 koşunun 108'i geçti. Test artık geçici klasörü silmeden önce gateway thread'lerini bekliyor. Yalnızca testler değişti | Geçti | 2026-12-23 | 8cc52f1 | Ana oturum çalıştırdı |
 | `test_a2a_gateway` 97 geçti, 1 atlandı; `test_mcp_bridge` 35 geçti; `test_mcp_bridge_e2e` 19 geçti | Geçti | 2026-12-23 | 8cc52f1 | Ana oturum çalıştırdı |
 | Tam paket, 8cc52f1: 95 `tests/test_*.py` dosyası, dosya başına bir pytest süreci, altışar paralel: 1919 geçti, 32 atlandı, 0 başarısız, 339 alt test geçti. JavaScript yeniden çalıştırılmadı | Geçti | 2026-12-23 | 8cc52f1 | Ana oturum çalıştırdı. Atlananlar bölüm 10'da |
-| Yönetilen çalıştırma (`managed_exec`), `tests/test_managed_exec.py`: 36 geçti, 1 atlandı (opt-in canlı test). Önceki commit'te bu dosyanın 25 testi Windows'ta atlanıyordu | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı. Aynı dosya Linux'ta (Docker python:3.10-slim): 33 geçti, 4 atlandı. macOS çalıştırılmadı |
+| Yönetilen çalıştırma (`managed_exec`), `tests/test_managed_exec.py`: 36 geçti, 1 atlandı (opt-in canlı test). Önceki commit'te bu dosyanın 25 testi Windows'ta atlanıyordu | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı. Aynı dosya Linux'ta (Docker python:3.10-slim): 33 geçti, 4 atlandı. macOS'ta (9becfe0): 34 geçti, 3 atlandı; gerçek OpenCode ve Codex birer kısa turu tamamladı |
 | Düzeltmeler tek tek kapatılıp kopyada denendi: ağaç sonu 6 hata, ortam 14 hata, `.cmd` reddi 4 hata | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı. Testler düzeltmenin yokluğunu yakaladı |
 | `test_teamwork_runner` 18 geçti; `test_teamwork_chat` 22 geçti, 1 atlandı; `test_capabilities` 35 geçti; `test_platform_contracts` 8 geçti | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı |
 | Opt-in canlı test (`AO_LIVE_OPENCODE=1`): gerçek `opencode.exe` v2.6.6, tek kısa istem | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı |
@@ -48,7 +48,8 @@ Sonuç değerleri: `Geçti`, `Kısmen`, `Başarısız`, `Denenmedi`, `Atlanıyor
 | `test_git_memory_hook` 14 geçti, 0 atlandı (önce 2 atlanıyordu); `test_graph_hook` 26 geçti, 2 atlandı | Geçti | 2026-12-23 | f1ce33f | Ana oturum çalıştırdı. Eski modülle 14 testten 11'i düşüyordu: Worker raporu |
 | Her iki hook (vault ve graph) tek gerçek commit'te birlikte | Geçti | 2026-12-23 | f1ce33f | Worker raporu (testler ve E2E) |
 | Hook dosyası Linux'ta `dash` ve `busybox sh` altında, git yerine sahte bir araçla çalıştı; gerçek Linux commit'i denenmedi | Kısmen | 2026-12-23 | f1ce33f | Ana oturum çalıştırdı |
-| Hook'un macOS'ta çalıştırılması ve PATH'inde `sh` olmayan bir git istemcisi | Denenmedi | - | - | - |
+| Hook'un macOS'ta çalıştırılması: boşluklu geçici projede gerçek commit'ler; dar PATH (`/usr/bin:/bin`), kayıtlı Python silinmiş, eski bloktan yükseltme, graph hook ile birlikte, kaldırınca kullanıcının hook'u aynı kaldı | Geçti | 2026-12-23 | 9becfe0 | Ana oturum macOS'ta çalıştırdı; Windows kanıtı değildir |
+| PATH'inde `sh` olmayan bir git istemcisi | Denenmedi | - | - | - |
 | GitHub Actions `windows-latest` işi | Denenmedi | - | - | Son commit'ler `[skip ci]` ile gitti. CI Windows kanıtı değildir |
 
 **Kural:** Windows'ta bir şey denediğinizde bu tabloyu güncelleyin: sonuç, tarih, commit ve kanıt. Bir çalıştırma olmadan asla `Geçti` yazmayın.
@@ -333,7 +334,7 @@ Sayılar `python -m pytest -q -rs -p no:cacheprovider` çıktısından alındı.
 |---|---|---|---|
 | Symlink izni yok (WinError 1314, Geliştirici Modu kapalı) | 22 | a2a_gateway 1, acp_client 3, field_report_hardening 2, graph_hook 1, project_identity 1, project_memory 1, project_registry 4, router_quality_v62 2, task_card_worker 1, teamwork_chat 1, v78_handoff_contract 1, v79_test_evidence 1, v80_dispatch 2, v80_receipt 1 | Symlink kenar durumları. Geliştirici Modu açık ortamda denenmedi |
 | Opt-in canlı test (`AO_LIVE_OPENCODE=1`) | 1 | managed_exec 1 | Tam Codex turu `managed_exec` üzerinden Windows'ta denenmedi. Canlı opencode testi yalnızca tek kısa istemle yapıldı |
-| Yalnızca POSIX (`/bin/sh`, izin bitleri, süreç grubu) | 7 | task_card_worker 3, field_report_hardening 1, graph_hook 1, run_owner 1, vault 1 | Hook'un Linux'ta gerçek commit ile, macOS'ta ve PATH'inde `sh` olmayan git istemcisiyle denenmesi; sh betikleri, izin bitleri, süreç grubu |
+| Yalnızca POSIX (`/bin/sh`, izin bitleri, süreç grubu) | 7 | task_card_worker 3, field_report_hardening 1, graph_hook 1, run_owner 1, vault 1 | Hook'un Linux'ta gerçek commit ile ve PATH'inde `sh` olmayan git istemcisiyle denenmesi; sh betikleri, izin bitleri, süreç grubu |
 | Diğer | 2 | acp_client 1 (SIGTERM), project_identity 1 (kilit stresi) | Windows'a özel süreç sonlandırma ve kilit davranışı |
 
 JavaScript tarafında 402978b kaydında 5 test atlandı: `tests/js/test_opencode_v2.mjs` 2 (POSIX Python fixture) ve `tests/js/test_plugin_paths.mjs` 3. Bu ağaçta yeniden çalıştırılmadı; üç `test_plugin_paths` atlamasının sebebi kaynakta: `skip: process.platform === 'win32'`.
