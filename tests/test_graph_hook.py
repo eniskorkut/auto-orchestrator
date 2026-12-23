@@ -341,5 +341,60 @@ class GraphHookTests(unittest.TestCase):
         self.assertFalse(any("warning" in hook for hook in result["hooks"]))
 
 
+    def test_existing_hook_without_shebang_gets_one(self):
+        path = self.hook("post-commit")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"echo no-shebang\n")
+        self.assertEqual(self.states(graph_hook.install(self.root))["post-commit"],
+                         "installed")
+        raw = path.read_bytes()
+        self.assertTrue(raw.startswith(b"#!/bin/sh\necho no-shebang\n"))
+        self.assertEqual(raw.count(graph_hook.BEGIN.encode()), 1)
+        self.assertEqual(self.states(graph_hook.install(self.root))["post-commit"],
+                         "unchanged")
+
+
+MEMORY_STUB = (
+    "import json, sys\n"
+    "from pathlib import Path\n"
+    "root = Path(sys.argv[sys.argv.index('--root') + 1])\n"
+    "(root / 'hook-ran.json').write_text(json.dumps(sys.argv[1:]))\n"
+)
+
+
+class BothHooksTests(unittest.TestCase):
+    def test_both_hooks_in_either_order_run_on_one_commit(self):
+        for order in (("graph", "memory"), ("memory", "graph")):
+            with self.subTest(order=order):
+                temp = tempfile.TemporaryDirectory()
+                self.addCleanup(temp.cleanup)
+                root = Path(temp.name) / "both hooks"
+                root.mkdir()
+                subprocess.run(["git", "-C", str(root), "init"],
+                               check=True, capture_output=True)
+                tools = root / "tools"
+                tools.mkdir()
+                log = root / "calls.log"
+                (tools / "code_graph.py").write_text(
+                    STUB.format(log=str(log)), encoding="utf-8")
+                (tools / "universal_teamwork.py").write_text(
+                    MEMORY_STUB, encoding="utf-8")
+                for name in order:
+                    if name == "graph":
+                        graph_hook.install(root)
+                    else:
+                        git_memory_hook.install(root)
+                (root / "a.txt").write_text("a\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(root), "add", "a.txt"],
+                               check=True, capture_output=True)
+                result = subprocess.run(
+                    ["git", "-C", str(root), *GIT_ID, "commit", "-m", "both"],
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("cannot spawn", result.stderr)
+                self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
+                self.assertTrue((root / "hook-ran.json").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

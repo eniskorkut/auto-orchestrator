@@ -146,6 +146,12 @@ def _warning(text: str | None) -> str | None:
     return None
 
 
+def _with_shebang(text: str) -> str:
+    """Git for Windows cannot start a hook without a shebang, so add one in front."""
+    first = text.split("\n", 1)[0]
+    return text if first.startswith("#!") else SHEBANG + text
+
+
 def _install_text(existing: str | None, name: str) -> tuple[str, str]:
     if existing is None or not existing.strip():
         return "installed", SHEBANG + block_body() + "\n"
@@ -153,13 +159,13 @@ def _install_text(existing: str | None, name: str) -> tuple[str, str]:
     if BEGIN in existing or END in existing:
         _check_markers(existing, name)
         body = block_body()
-        updated = re.sub(re.escape(BEGIN) + r".*?" + re.escape(END),
-                         lambda match: body, existing, flags=re.DOTALL)
+        updated = _with_shebang(re.sub(re.escape(BEGIN) + r".*?" + re.escape(END),
+                                       lambda match: body, existing, flags=re.DOTALL))
         return ("unchanged" if updated == existing else "updated"), updated
     prefix = existing
     if not prefix.endswith("\n"):
         prefix += "\n"
-    return "installed", prefix + block_body() + "\n"
+    return "installed", _with_shebang(prefix + block_body() + "\n")
 
 
 def _uninstall_text(text: str, name: str) -> tuple[str, str | None]:
