@@ -6,7 +6,9 @@ Bu belge, projeyi bir Windows makinede sıfırdan kurmak ve gerçekten çalışt
 
 Bu tablo, Windows'ta ne denendiğinin tek kaynağıdır. Diğer belgeler buraya bağlanır. Bir belgede bu tabloyla çelişen bir cümle görürseniz tabloyu esas alın.
 
-Aşağıdaki satırların tarih ve commit alanı, sonucu kaydeden commit'tir. Bu, bugünkü kod üzerinde yeniden çalıştırma değildir. Tam test sayıları 402978b commit'ine aittir.
+Eski satırların tarih ve commit alanı, sonucu kaydeden commit'tir; bugünkü kod üzerinde yeniden çalıştırma değildir. Tam paket sayıları iki kez ölçüldü: 402978b ve 8cc52f1 satırlarında. Her biri kendi commit'ine aittir.
+
+Sonuç değerleri: `Geçti`, `Kısmen`, `Başarısız`, `Denenmedi`, `Atlanıyor`.
 
 | Ne denendi | Sonuç | Tarih | Commit | Kanıt |
 |---|---|---|---|---|
@@ -24,7 +26,10 @@ Aşağıdaki satırların tarih ve commit alanı, sonucu kaydeden commit'tir. Bu
 | Python testleri, Python 3.14: 1841 geçti, 57 atlandı, 0 başarısız, 334 alt test geçti | Geçti | 2026-12-22 | 402978b | Commit'ten hemen önce, aynı dosyalarla. Atlananlar bölüm 10'da |
 | JavaScript testleri: 109 geçti, 5 atlandı, 0 başarısız | Geçti | 2026-12-22 | 402978b | Aynı çalıştırma. Atlananlar bölüm 10'da |
 | Atlanan Python ve JavaScript testleri | Atlanıyor | 2026-12-22 | 402978b | Gruplar ve kanıtlanmayan noktalar bölüm 10'da |
-| Kısmi çalıştırma, 24b0c6f: test_code_graph, test_code_graph_nav, test_code_nav_mcp, test_graph_hook, test_mcp_bridge, test_mcp_bridge_e2e, test_vault (Python 3.14): 303 geçti, 3 atlandı, 1 başarısız | Kısmen | 2026-12-23 | 24b0c6f | Ana oturum çalıştırdı; tam paket çalıştırılmadı. Başarısız: `GatewayBackedTests::test_wait_timeout_polls_with_capped_backoff_and_reports_unfinished` (tests/test_mcp_bridge.py). Doğrulamalar geçti; tearDown, geçici klasör silinirken geçidin hâlâ yazmasıyla WinError 145 verdi. Yükte arada çıkıyor; dört tekrarın hepsi geçti. Henüz düzeltilmedi |
+| Kısmi çalıştırma, 24b0c6f: test_code_graph, test_code_graph_nav, test_code_nav_mcp, test_graph_hook, test_mcp_bridge, test_mcp_bridge_e2e, test_vault (Python 3.14): 303 geçti, 3 atlandı, 1 başarısız | Kısmen | 2026-12-23 | 24b0c6f | Ana oturum çalıştırdı; tam paket çalıştırılmadı. Başarısız: `GatewayBackedTests::test_wait_timeout_polls_with_capped_backoff_and_reports_unfinished` (tests/test_mcp_bridge.py). Doğrulamalar geçti; tearDown, geçici klasör silinirken geçidin hâlâ yazmasıyla WinError 145 verdi. Yükte arada çıkıyor; dört tekrarın hepsi geçti. 8cc52f1 ile düzeltildi |
+| Test teardown düzeltmesi, `test_wait_timeout_polls_with_capped_backoff_and_reports_unfinished`, 8cc52f1: yük altında (12 süreç) önce 36 koşunun 25'i düştü; sonra 108 koşunun 108'i geçti. Test artık geçici klasörü silmeden önce gateway thread'lerini bekliyor. Yalnızca testler değişti | Geçti | 2026-12-23 | 8cc52f1 | Ana oturum çalıştırdı |
+| `test_a2a_gateway` 97 geçti, 1 atlandı; `test_mcp_bridge` 35 geçti; `test_mcp_bridge_e2e` 19 geçti | Geçti | 2026-12-23 | 8cc52f1 | Ana oturum çalıştırdı |
+| Tam paket, 8cc52f1: 95 `tests/test_*.py` dosyası, dosya başına bir pytest süreci, altışar paralel: 1919 geçti, 32 atlandı, 0 başarısız, 339 alt test geçti. JavaScript yeniden çalıştırılmadı | Geçti | 2026-12-23 | 8cc52f1 | Ana oturum çalıştırdı. Atlananlar bölüm 10'da |
 | Yönetilen çalıştırma (`managed_exec`), `tests/test_managed_exec.py`: 36 geçti, 1 atlandı (opt-in canlı test). Önceki commit'te bu dosyanın 25 testi Windows'ta atlanıyordu | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı. Aynı dosya Linux'ta (Docker python:3.10-slim): 33 geçti, 4 atlandı. macOS çalıştırılmadı |
 | Düzeltmeler tek tek kapatılıp kopyada denendi: ağaç sonu 6 hata, ortam 14 hata, `.cmd` reddi 4 hata | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı. Testler düzeltmenin yokluğunu yakaladı |
 | `test_teamwork_runner` 18 geçti; `test_teamwork_chat` 22 geçti, 1 atlandı; `test_capabilities` 35 geçti; `test_platform_contracts` 8 geçti | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı |
@@ -38,7 +43,12 @@ Aşağıdaki satırların tarih ve commit alanı, sonucu kaydeden commit'tir. Bu
 | Obsidian'da vault bağlantılarını açma | Denenmedi | - | - | - |
 | Obsidian kaydı, `vault.py register-obsidian` ([AI_OBSIDIAN.md](AI_OBSIDIAN.md)) | Denenmedi | - | - | AI_OBSIDIAN.md Windows yolunu "not tested by us" diye işaretler |
 | Python 3.14 dışındaki sürümler | Denenmedi | - | - | - |
-| Vault git hook'u (`tools/git_memory_hook.py`) | Denenmedi | - | - | Yalnızca kodu okundu. Windows'ta çalışmayabilir |
+| Vault git hook'u, düzeltme öncesi: commit başarılı oldu ama kayıt yazılmadı (shebang satırı yok, boş Microsoft Store `python3` kısayolu seçildi) | Başarısız | 2026-12-23 | 901159f | Ana oturum çalıştırdı. f1ce33f bunu düzeltti |
+| Vault git hook'u, f1ce33f sonrası: PowerShell'de boşluklu geçici proje; bozuk blok `install-hook` ile onarıldı, gerçek commit bir `git_commit` gözlemi kaydetti. Commit süresi yaklaşık 2,9 sn (hook ile), 0,4 sn (hook olmadan) | Geçti | 2026-12-23 | f1ce33f | Ana oturum çalıştırdı |
+| `test_git_memory_hook` 14 geçti, 0 atlandı (önce 2 atlanıyordu); `test_graph_hook` 26 geçti, 2 atlandı | Geçti | 2026-12-23 | f1ce33f | Ana oturum çalıştırdı. Eski modülle 14 testten 11'i düşüyordu: Worker raporu |
+| Her iki hook (vault ve graph) tek gerçek commit'te birlikte | Geçti | 2026-12-23 | f1ce33f | Worker raporu (testler ve E2E) |
+| Hook dosyası Linux'ta `dash` ve `busybox sh` altında, git yerine sahte bir araçla çalıştı; gerçek Linux commit'i denenmedi | Kısmen | 2026-12-23 | f1ce33f | Ana oturum çalıştırdı |
+| Hook'un macOS'ta çalıştırılması ve PATH'inde `sh` olmayan bir git istemcisi | Denenmedi | - | - | - |
 | GitHub Actions `windows-latest` işi | Denenmedi | - | - | Son commit'ler `[skip ci]` ile gitti. CI Windows kanıtı değildir |
 
 **Kural:** Windows'ta bir şey denediğinizde bu tabloyu güncelleyin: sonuç, tarih, commit ve kanıt. Bir çalıştırma olmadan asla `Geçti` yazmayın.
@@ -46,6 +56,7 @@ Aşağıdaki satırların tarih ve commit alanı, sonucu kaydeden commit'tir. Bu
 ### Ek notlar
 
 - Ana akış (Codex, MCP, geçit, onay, vault) macOS'ta gerçek ajanlarla denendi.
+- Vault git hook'u f1ce33f öncesinde kurulduysa bir kez yeniden kurun: `python tools/universal_teamwork.py --root . memory install-hook`. Her commit'e yaklaşık 2-3 saniye ekler.
 - opencode yalnızca `.cmd` veya `.bat` olarak kuruluysa yönetilen çalıştırma bu kurulumu açık bir hatayla reddeder. `opencode.exe` kurun. Neden: `cmd.exe`, istemdeki metni komut olarak çalıştırabilirdi.
 - Sürümler ve modeller: Codex `gpt-6-luna`, OpenCode `opencode-go/deepseek-v4.1-flash` (v2 CLI), Claude `haiku` (= `claude-haiku-5-5`), Cursor `grok-4.7-medium`, Antigravity `gemini-helium`.
 - Claude ACP bağdaştırıcısı tam kimliği (`claude-haiku-5-5`) listelemez. `haiku` takma adı kullanılır.
@@ -316,13 +327,13 @@ git rev-parse --short HEAD
 
 ## 10. Atlanan testler
 
-Sayılar `python -m pytest -q -rs -p no:cacheprovider` çıktısından alındı. 24b0c6f üzerinde ölçülen 58 atlama, 500b31f ile değişti: `test_managed_exec.py` 25 atlamadan 1 atlamaya indi. Toplam 58 - 25 + 1 = 34. Bu bir hesaptır, yeni bir tam paket çalıştırması değildir; 30eba6c commit'i bu arada dashboard'u ve bir Python test dosyasını değiştirdi. 402978b kaydında 57 idi. Fark `tests/test_graph_hook.py` dosyasındaki `POSIX sh only` atlamasıdır; bu atlama `6053313` commit'inde eklendi.
+Sayılar `python -m pytest -q -rs -p no:cacheprovider` çıktısından alındı. Ölçüm: 8cc52f1'de tam paket, 32 atlama (ana oturum). Önceki ölçümler: 24b0c6f'te 58, 402978b'de 57. Aradaki fark: `500b31f` ile `test_managed_exec.py` içindeki 24 atlama kalktı, f1ce33f ve 8cc52f1 arasında `test_git_memory_hook.py` içindeki 2 atlama kalktı. Aşağıdaki gruplar 32 atlamaya göredir.
 
 | Grup | Sayı | Atlanan dosyalar | Kanıtlanmayan |
 |---|---|---|---|
 | Symlink izni yok (WinError 1314, Geliştirici Modu kapalı) | 22 | a2a_gateway 1, acp_client 3, field_report_hardening 2, graph_hook 1, project_identity 1, project_memory 1, project_registry 4, router_quality_v62 2, task_card_worker 1, teamwork_chat 1, v78_handoff_contract 1, v79_test_evidence 1, v80_dispatch 2, v80_receipt 1 | Symlink kenar durumları. Geliştirici Modu açık ortamda denenmedi |
 | Opt-in canlı test (`AO_LIVE_OPENCODE=1`) | 1 | managed_exec 1 | Tam Codex turu `managed_exec` üzerinden Windows'ta denenmedi. Canlı opencode testi yalnızca tek kısa istemle yapıldı |
-| Yalnızca POSIX (`/bin/sh`, izin bitleri, süreç grubu, git hook kabuğu) | 9 | task_card_worker 3, git_memory_hook 2, field_report_hardening 1, graph_hook 1, run_owner 1, vault 1 | Git hook'un kurulumu ve çalıştırması, sh betikleri, izin bitleri, süreç grubu |
+| Yalnızca POSIX (`/bin/sh`, izin bitleri, süreç grubu) | 7 | task_card_worker 3, field_report_hardening 1, graph_hook 1, run_owner 1, vault 1 | Hook'un Linux'ta gerçek commit ile, macOS'ta ve PATH'inde `sh` olmayan git istemcisiyle denenmesi; sh betikleri, izin bitleri, süreç grubu |
 | Diğer | 2 | acp_client 1 (SIGTERM), project_identity 1 (kilit stresi) | Windows'a özel süreç sonlandırma ve kilit davranışı |
 
 JavaScript tarafında 402978b kaydında 5 test atlandı: `tests/js/test_opencode_v2.mjs` 2 (POSIX Python fixture) ve `tests/js/test_plugin_paths.mjs` 3. Bu ağaçta yeniden çalıştırılmadı; üç `test_plugin_paths` atlamasının sebebi kaynakta: `skip: process.platform === 'win32'`.

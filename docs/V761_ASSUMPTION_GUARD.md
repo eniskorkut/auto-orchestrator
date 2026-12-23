@@ -134,6 +134,8 @@ python3.11 tools/universal_teamwork.py --root . memory hook-status
 python3.11 tools/universal_teamwork.py --root . memory uninstall-hook
 ```
 
+On Windows, use `python` or `py -3` in place of `python3.11`. If the hook was installed before f1ce33f, run `install-hook` once more.
+
 The hook preserves existing user hooks, has explicit begin/end markers, never
 interpolates repository text into a shell command, and only calls the local
 capture command. Platforms without hook support keep the explicit
