@@ -4,29 +4,47 @@ OpenCode tests use a fake ``opencode`` executable (a Python script) that emits
 the verified JSONL shapes. Codex tests use a fake ``app-server`` speaking
 bounded JSON-RPC over stdin/stdout. Neither claims live provider coverage; the
 single live OpenCode test is skipped unless ``AO_LIVE_OPENCODE=1``.
+
+Windows: the fake Codex is started through a real ``codex.cmd`` launcher (the
+npm shape: cmd.exe with a Python child). A native ``opencode.exe`` cannot be
+built with the standard library, so the OpenCode fake keeps its shebang file
+and the test replaces ``argv[0]`` with ``[sys.executable, script]`` in a
+``subprocess.Popen`` wrapper. That proves the adapter's Windows handling of the
+process, pipes, environment and process tree. It does NOT prove that a real
+``opencode.exe`` starts, reads its prompt from argv, or streams the same JSONL.
 """
 from __future__ import annotations
 
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.managed_exec import (
     CodexAdapter,
     ManagedError,
     OpenCodeAdapter,
     adapter_for,
+    sanitized_environment,
 )
+
+
+_IS_WINDOWS = os.name == "nt"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_INJECTION_PROMPT = 'hello "& echo INJECTED>pwned.txt & rem "'
 
 
 FAKE_OPENCODE = r'''#!{python}
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -73,7 +91,13 @@ if mode == "error":
                      "message": "provider rejected: " + prompt}}}})
     sys.exit(0)
 
-if mode == "cancel":
+if mode in ("cancel", "cancel_grand"):
+    if mode == "cancel_grand":
+        # A real grandchild that inherits the stdout pipe, like a tool process.
+        grandchild = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"])
+        with open(os.environ["FAKE_OPENCODE_PID_FILE"], "w", encoding="utf-8") as handle:
+            handle.write(str(grandchild.pid))
     emit({{"type": "step_start", "sessionID": session,
           "part": {{"type": "step-start", "sessionID": session}}}})
     time.sleep(60)
@@ -114,12 +138,19 @@ FAKE_CODEX = r'''#!{python}
 import json
 import os
 import sys
+import time
 
 
 mode = os.environ.get("FAKE_CODEX_MODE", "success")
 log_path = os.environ.get("FAKE_CODEX_METHOD_LOG")
+pid_path = os.environ.get("FAKE_CODEX_PID_FILE")
 thread_id = "th_fake_1"
 turn_id = "tu_fake_1"
+
+if pid_path:
+    # Tests read this to find the fake's own process (the launcher's child).
+    with open(pid_path, "w", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()))
 
 
 def emit(value):
@@ -152,13 +183,21 @@ for raw in sys.stdin:
         continue
     log_method(method)
     if method == "initialize":
+        env_path = os.environ.get("FAKE_CODEX_ENV_LOG")
+        if env_path:
+            with open(env_path, "w", encoding="utf-8") as handle:
+                json.dump(dict(os.environ), handle)
         if mode == "init_error":
             emit({{"jsonrpc": "2.0", "id": message_id,
                   "error": {{"code": -32000, "message": "init boom"}}}})
         else:
             respond(message_id, {{"userAgent": "fake-codex/0.0"}})
     elif method == "thread/start":
-        respond(message_id, {{"thread": {{"id": thread_id}}}})
+        if mode == "start_fail_hold":
+            emit({{"jsonrpc": "2.0", "id": message_id,
+                  "error": {{"code": -32000, "message": "thread boom"}}}})
+        else:
+            respond(message_id, {{"thread": {{"id": thread_id}}}})
     elif method == "thread/resume":
         params = message.get("params") or {{}}
         respond(message_id,
@@ -191,17 +230,23 @@ for raw in sys.stdin:
         elif mode == "huge":
             sys.stdout.write("X" * (1024 * 1024 + 2048) + "\n")
             sys.stdout.flush()
-        elif mode == "cancel":
+        elif mode in ("cancel", "cancel_hold", "silent_hold"):
             pass
     elif method == "turn/interrupt":
+        if mode == "silent_hold":
+            continue  # never answers the interrupt
         respond(message_id, {{"ok": True}})
-        if mode == "cancel":
+        if mode in ("cancel", "cancel_hold"):
             notify("turn/completed", {{
                 "threadId": thread_id, "turnId": turn_id,
                 "turn": {{"id": turn_id, "status": "interrupted"}}}})
     else:
         emit({{"jsonrpc": "2.0", "id": message_id,
               "error": {{"code": -32601, "message": "unknown method"}}}})
+
+if mode.endswith("_hold"):
+    # Stay alive after stdin EOF, so only an explicit tree kill can end it.
+    time.sleep(60)
 '''
 
 
@@ -211,7 +256,94 @@ def _write_executable(path: Path, source: str) -> None:
     path.chmod(0o755)
 
 
-@unittest.skipIf(os.name == 'nt', 'fake CLI fixtures use POSIX shebang execution; Windows product binaries are .exe')
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _cmd_launcher(python: str, script: Path) -> str:
+    """A npm-style .cmd launcher that runs the fake through the interpreter."""
+    return "@echo off\n\"" + python + "\" \"" + str(script) + "\" %*\n"
+
+
+def _pid_alive(pid: int) -> bool:
+    if _IS_WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # limited query
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_dead(pid: int, seconds: float = 5.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while _pid_alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def _kill_pid(pid: int) -> None:
+    """Best-effort cleanup for a fake child a test left behind."""
+    if not _pid_alive(pid):
+        return
+    if _IS_WINDOWS:
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+            creationflags=_NO_WINDOW,
+        )
+        return
+    try:
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+    except OSError:
+        pass
+
+
+def _popen_with_fake_opencode(fake_path: Path):
+    """Popen wrapper for Windows: run the shebang fake through sys.executable.
+
+    Only a call whose argv[0] is the fake path is changed. Every other call
+    (taskkill, the fake's own grandchildren) passes through unchanged.
+    """
+    real_popen = subprocess.Popen
+    target = os.path.normcase(str(fake_path))
+
+    def popen(argv, *args, **kwargs):
+        if (isinstance(argv, (list, tuple)) and argv
+                and os.path.normcase(str(argv[0])) == target):
+            argv = [sys.executable, str(fake_path), *argv[1:]]
+        return real_popen(argv, *args, **kwargs)
+
+    return popen
+
+
 class ManagedExecTestCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -220,11 +352,27 @@ class ManagedExecTestCase(unittest.TestCase):
         self.work = self.root / "work"
         self.work.mkdir()
         self.opencode = self.root / "bin" / "opencode"
-        self.codex = self.root / "bin" / "codex"
+        self.pid_file = self.root / "fake-child.pid"
         _write_executable(
             self.opencode, FAKE_OPENCODE.format(python=sys.executable)
         )
-        _write_executable(self.codex, FAKE_CODEX.format(python=sys.executable))
+        if _IS_WINDOWS:
+            # Real npm shape: codex.cmd -> cmd.exe -> python fake.
+            self.codex_script = self.root / "bin" / "codex_app_server.py"
+            _write_executable(
+                self.codex_script, FAKE_CODEX.format(python=sys.executable)
+            )
+            self.codex = self.root / "bin" / "codex.cmd"
+            _write_text(self.codex, _cmd_launcher(sys.executable, self.codex_script))
+            patcher = mock.patch.object(
+                subprocess, "Popen", _popen_with_fake_opencode(self.opencode)
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        else:
+            self.codex = self.root / "bin" / "codex"
+            self.codex_script = self.codex
+            _write_executable(self.codex, FAKE_CODEX.format(python=sys.executable))
         self.argv_log = self.root / "opencode-argv.json"
         self.method_log = self.root / "codex-methods.txt"
         self.prompt = "PROMPT_SECRET_MARKER_93741 please do the thing"
@@ -233,25 +381,50 @@ class ManagedExecTestCase(unittest.TestCase):
         env = {
             "FAKE_OPENCODE_MODE": mode,
             "FAKE_OPENCODE_ARGV_LOG": str(self.argv_log),
+            "FAKE_OPENCODE_PID_FILE": str(self.pid_file),
             "HARMLESS_TEST_ENV": "ENV_SECRET_MARKER_55221",
         }
         env.update(extra_env or {})
-        return OpenCodeAdapter(
+        adapter = OpenCodeAdapter(
             self.root,
             binary=str(self.opencode),
             model="fake/model",
             env=env,
         )
+        self.addCleanup(adapter.close)
+        return adapter
 
-    def _codex_adapter(self, mode="success"):
-        return CodexAdapter(
+    def _codex_adapter(self, mode="success", *, binary=None, extra_env=None):
+        env = {
+            "FAKE_CODEX_MODE": mode,
+            "FAKE_CODEX_METHOD_LOG": str(self.method_log),
+            "FAKE_CODEX_PID_FILE": str(self.pid_file),
+        }
+        env.update(extra_env or {})
+        adapter = CodexAdapter(
             self.root,
-            binary=str(self.codex),
-            env={
-                "FAKE_CODEX_MODE": mode,
-                "FAKE_CODEX_METHOD_LOG": str(self.method_log),
-            },
+            binary=str(binary or self.codex),
+            env=env,
         )
+        self.addCleanup(adapter.close)
+        return adapter
+
+    def _child_pid(self) -> int:
+        """Return the pid the fake wrote (waits up to 5 s), and clean it up."""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self.pid_file.exists():
+                text = self.pid_file.read_text(encoding="utf-8").strip()
+                if text:
+                    try:
+                        pid = int(text)
+                    except ValueError:
+                        pid = None
+                    if pid is not None:
+                        self.addCleanup(_kill_pid, pid)
+                        return pid
+            time.sleep(0.05)
+        self.fail("the fake child did not write its pid")
 
     # -- OpenCode ---------------------------------------------------------
 
@@ -415,6 +588,23 @@ class ManagedExecTestCase(unittest.TestCase):
         self.assertNotIn(self.prompt, json.dumps(final))
         self.assertNotIn(self.prompt, Path(final["events_path"]).read_text("utf-8"))
 
+    def test_opencode_cancel_ends_child_and_grandchild(self):
+        adapter = self._adapter("cancel_grand")
+        handle = adapter.start(
+            task_id="task-cancel-tree", prompt=self.prompt, cwd=self.work
+        )
+        grandchild = self._child_pid()
+        state = adapter.poll(handle, timeout=0.3)
+        self.assertEqual(state["status"], "running")
+        started = time.monotonic()
+        result = adapter.cancel(handle, grace=2.0)
+        # Without the tree kill, cancel blocks on the pipe the grandchild holds.
+        self.assertLess(time.monotonic() - started, 10.0, "cancel waited on the grandchild")
+        self.assertIs(result["requested"], True)
+        self.assertIs(result["terminated"], True)
+        self.assertEqual(adapter.session_state(handle)["status"], "cancelled")
+        self.assertTrue(_wait_dead(grandchild), "grandchild survived cancel")
+
     def test_evidence_file_is_private_jsonl_without_prompt(self):
         adapter = self._adapter()
         handle = adapter.start(
@@ -486,6 +676,40 @@ class ManagedExecTestCase(unittest.TestCase):
         self.assertIsInstance(codex, CodexAdapter)
         with self.assertRaises(ManagedError):
             adapter_for("antigravity", self.root)
+
+    def test_opencode_cmd_launcher_is_refused_before_any_process(self):
+        # Windows .cmd/.bat launchers pass the prompt through cmd.exe. The
+        # prompt below would create pwned.txt there. Nothing may run.
+        for name in ("opencode.cmd", "opencode.CMD", "opencode.bat"):
+            with self.subTest(launcher=name):
+                launcher = self.root / "wrapper" / name
+                _write_executable(launcher, "@echo off\n")
+                with mock.patch("tools.managed_exec._is_windows", return_value=True), \
+                        mock.patch.object(subprocess, "Popen") as popen:
+                    adapter = OpenCodeAdapter(self.root, binary=str(launcher))
+                    self.assertFalse(adapter.available())
+                    with self.assertRaises(ManagedError) as caught:
+                        adapter.start(
+                            task_id="cmd-refused",
+                            prompt=_INJECTION_PROMPT,
+                            cwd=self.work,
+                        )
+                popen.assert_not_called()
+                self.assertIn(".cmd/.bat", str(caught.exception))
+                self.assertNotIn(_INJECTION_PROMPT, str(caught.exception))
+                self.assertFalse((self.work / "pwned.txt").exists())
+                self.assertFalse((self.root / "pwned.txt").exists())
+                self.assertFalse((self.root / ".auto-orchestrator").exists())
+
+    @unittest.skipUnless(_IS_WINDOWS, "Windows PATHEXT resolves .cmd launchers")
+    def test_opencode_cmd_found_through_path_is_unavailable(self):
+        folder = self.root / "npm bin"
+        _write_executable(folder / "opencode.cmd", "@echo off\n")
+        adapter = OpenCodeAdapter(self.root, env={"PATH": str(folder)})
+        self.assertFalse(adapter.available())
+        with self.assertRaises(ManagedError):
+            adapter.start(task_id="path-cmd", prompt="tiny", cwd=self.work)
+        self.assertFalse((self.root / ".auto-orchestrator").exists())
 
     # -- Codex ------------------------------------------------------------
 
@@ -575,6 +799,52 @@ class ManagedExecTestCase(unittest.TestCase):
         self.assertEqual(final["turn_status"], "interrupted")
         self.assertNotIn(self.prompt, json.dumps(final))
 
+    def test_codex_cancel_with_acknowledged_interrupt_ends_the_tree(self):
+        adapter = self._codex_adapter("cancel_hold")
+        handle = adapter.start(
+            task_id="codex-cancel-ack-tree", prompt=self.prompt, cwd=self.work
+        )
+        child = self._child_pid()
+        adapter.poll(handle, timeout=0.3)
+        started = time.monotonic()
+        result = adapter.cancel(handle, grace=2.0)
+        self.assertLess(time.monotonic() - started, 10.0, "cancel waited on the child")
+        self.assertIs(result["requested"], True)
+        self.assertEqual(adapter.session_state(handle)["status"], "cancelled")
+        self.assertTrue(_wait_dead(child), "codex child survived cancel")
+
+    def test_codex_cancel_without_interrupt_ack_ends_the_tree(self):
+        adapter = self._codex_adapter("silent_hold")
+        handle = adapter.start(
+            task_id="codex-cancel-silent-tree", prompt=self.prompt, cwd=self.work
+        )
+        child = self._child_pid()
+        adapter.poll(handle, timeout=0.3)
+        started = time.monotonic()
+        adapter.cancel(handle, grace=1.0)
+        self.assertLess(time.monotonic() - started, 10.0, "cancel waited on the child")
+        final = adapter.session_state(handle)
+        self.assertEqual(final["cancel_state"], "interrupt_no_ack")
+        self.assertTrue(_wait_dead(child), "codex child survived cancel")
+
+    def test_codex_close_ends_the_tree(self):
+        adapter = self._codex_adapter("silent_hold")
+        handle = adapter.start(
+            task_id="codex-close-tree", prompt=self.prompt, cwd=self.work
+        )
+        child = self._child_pid()
+        adapter.close(handle)
+        self.assertTrue(_wait_dead(child), "codex child survived close")
+
+    def test_codex_failed_start_ends_the_tree(self):
+        adapter = self._codex_adapter("start_fail_hold")
+        with self.assertRaises(ManagedError):
+            adapter.start(
+                task_id="codex-start-fail-tree", prompt=self.prompt, cwd=self.work
+            )
+        child = self._child_pid()
+        self.assertTrue(_wait_dead(child), "codex child survived a failed start")
+
     def test_codex_unknown_notification_does_not_complete_early(self):
         adapter = self._codex_adapter("unknown")
         handle = adapter.start(
@@ -614,6 +884,75 @@ class ManagedExecTestCase(unittest.TestCase):
         self.assertEqual(state["status"], "failed")
         self.assertIn("oversized JSON-RPC message", state["error"])
 
+    @unittest.skipUnless(_IS_WINDOWS, "Windows .cmd launcher")
+    def test_codex_cmd_launcher_in_folder_with_space_runs(self):
+        launcher = self.root / "npm global" / "codex.cmd"
+        _write_text(launcher, _cmd_launcher(sys.executable, self.codex_script))
+        adapter = self._codex_adapter("success", binary=launcher)
+        handle = adapter.start(
+            task_id="codex-cmd-space", prompt=self.prompt, cwd=self.work
+        )
+        state = adapter.poll(handle, timeout=10)
+        self.assertEqual(state["status"], "completed", state)
+        self.assertEqual(state["text"], "DONE_CODEX")
+
+    @unittest.skipUnless(_IS_WINDOWS, "Windows child environment")
+    def test_codex_child_gets_windows_system_variables_only(self):
+        env_log = self.root / "child-env.json"
+        with mock.patch.dict(os.environ, {"AO_TEST_SECRET": "ENV_SECRET_AMBIENT_1"}):
+            adapter = self._codex_adapter(
+                "success", extra_env={"FAKE_CODEX_ENV_LOG": str(env_log)}
+            )
+            handle = adapter.start(
+                task_id="codex-child-env", prompt=self.prompt, cwd=self.work
+            )
+            state = adapter.poll(handle, timeout=10)
+        self.assertEqual(state["status"], "completed", state)
+        child = {key.upper(): value for key, value in json.loads(
+            env_log.read_text(encoding="utf-8")).items()}
+        self.assertIn("SYSTEMROOT", child)
+        self.assertIn("USERPROFILE", child)
+        self.assertNotIn("AO_TEST_SECRET", child)
+        self.assertNotIn("ENV_SECRET_AMBIENT_1", json.dumps(child))
+
+    # -- Environment rules (platform independent) ------------------------
+
+    def test_sanitized_environment_windows_keys_pass_and_secrets_stay_out(self):
+        source = {
+            "Path": r"C:\bin",
+            "SYSTEMROOT": r"C:\Windows",
+            "USERPROFILE": r"C:\Users\tester",
+            "AO_TEST_SECRET": "ENV_SECRET_AMBIENT_2",
+        }
+        env = sanitized_environment({}, os_name="nt", source=source)
+        self.assertEqual(env["PATH"], r"C:\bin")
+        self.assertEqual(env["SYSTEMROOT"], r"C:\Windows")
+        self.assertEqual(env["USERPROFILE"], r"C:\Users\tester")
+        self.assertNotIn("AO_TEST_SECRET", env)
+        self.assertNotIn("ENV_SECRET_AMBIENT_2", json.dumps(env))
+
+    def test_windows_override_names_are_case_insensitive(self):
+        source = {"PATH": r"C:\ambient"}
+        env = sanitized_environment(
+            {"Path": r"C:\override", "pythonpath": "x", "PYTHONPATH": "y"},
+            os_name="nt",
+            source=source,
+        )
+        self.assertEqual([key for key in env if key.upper() == "PATH"], ["PATH"])
+        self.assertEqual(env["PATH"], r"C:\override")
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertNotIn("pythonpath", env)
+
+    def test_posix_override_names_stay_case_sensitive(self):
+        env = sanitized_environment(
+            {"Path": "x", "pythonpath": "y"},
+            os_name="posix",
+            source={"PATH": "/bin"},
+        )
+        self.assertEqual(env["PATH"], "/bin")
+        self.assertEqual(env["Path"], "x")
+        self.assertEqual(env["pythonpath"], "y")
+
     # -- Live (opt-in only) ----------------------------------------------
 
     @unittest.skipUnless(
@@ -629,6 +968,8 @@ class ManagedExecTestCase(unittest.TestCase):
             work = root / "work"
             work.mkdir()
             adapter = OpenCodeAdapter(root, binary=binary)
+            if not adapter.available():
+                self.skipTest("opencode launcher is a .cmd/.bat wrapper; install opencode.exe")
             model = os.environ.get(
                 "AO_LIVE_OPENCODE_MODEL", "opencode-go/deepseek-v4.1-flash"
             )

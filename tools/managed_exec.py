@@ -96,6 +96,30 @@ _SAFE_ENV_KEYS = (
     "OPENCODE_DISABLE_AUTOUPDATE",
 )
 
+# Windows system variables. Without them a native CLI fails at start-up (for
+# example `codex app-server` exits 1, and opencode reports that %SystemRoot% is
+# not set). Only used on Windows.
+_WINDOWS_SAFE_ENV_KEYS = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+)
+
 # Explicit overrides are trusted, apart from loader/interpreter injection.
 _BLOCKED_ENV_KEYS = {
     "LD_PRELOAD",
@@ -109,6 +133,8 @@ _BLOCKED_ENV_KEYS = {
 
 _CACHE_KEY = "cache"
 _SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+KILL_TREE_SECONDS = 10.0
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _SECRET_PATTERNS = (
     re.compile(
@@ -222,16 +248,44 @@ def _optional_argument(value, field: str) -> str | None:
     return value
 
 
-def sanitized_environment(overrides: dict | None = None) -> dict[str, str]:
-    """Build the allow-listed environment for a managed child process."""
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _is_cmd_launcher(path) -> bool:
+    """True for a Windows .cmd/.bat wrapper, which cmd.exe runs with the argv."""
+    return _is_windows() and str(path).lower().endswith((".cmd", ".bat"))
+
+
+def sanitized_environment(
+    overrides: dict | None = None,
+    *,
+    os_name: str | None = None,
+    source=None,
+) -> dict[str, str]:
+    """Build the allow-listed environment for a managed child process.
+
+    On Windows, variable names are case-insensitive: the ambient keys and the
+    override keys are both upper-cased, so ``Path`` and ``PATH`` are one key and
+    ``pythonpath`` is blocked like ``PYTHONPATH``. ``os_name`` and ``source``
+    exist so tests can check the Windows rules on any platform.
+    """
+    name = os.name if os_name is None else os_name
+    windows = name == "nt"
+    ambient = os.environ if source is None else source
+    if windows:
+        ambient = {str(key).upper(): value for key, value in ambient.items()}
+    keys = _SAFE_ENV_KEYS + (_WINDOWS_SAFE_ENV_KEYS if windows else ())
     env: dict[str, str] = {}
-    for key in _SAFE_ENV_KEYS:
-        value = os.environ.get(key)
+    for key in keys:
+        value = ambient.get(key)
         if value is not None:
             env[key] = value
     for key, value in (overrides or {}).items():
         if not isinstance(key, str) or not key or "=" in key or "\x00" in key:
             continue
+        if windows:
+            key = key.upper()
         if key in _BLOCKED_ENV_KEYS or value is None:
             continue
         env[key] = str(value)
@@ -259,12 +313,38 @@ def _close_quietly(stream) -> None:
         pass
 
 
+def _end_windows_tree(process) -> None:
+    """Windows: end the whole process tree while its root is still alive.
+
+    A ``.cmd`` launcher runs as ``cmd.exe`` with the real program as a child, and
+    that child holds the stdout pipe. Ending only the root leaves the child
+    running. ``taskkill /T`` needs the root PID, so it must run before the root
+    exits. Bounded, never raises, no console window. A no-op on POSIX, where the
+    process-group signal already covers the tree.
+    """
+    if os.name != "nt" or process is None or process.poll() is not None:
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=KILL_TREE_SECONDS,
+            check=False,
+            creationflags=_NO_WINDOW,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
 def _terminate_process(process, *, grace: float = 1.0) -> bool:
     """Terminate then kill a child. Returns True when it is no longer alive."""
     if process is None:
         return True
     if process.poll() is not None:
         return True
+    _end_windows_tree(process)
     try:
         process.terminate()
     except (OSError, ProcessLookupError):
@@ -289,6 +369,7 @@ def _signal_process(process, sig) -> bool:
     """Signal a child, preferring its own process group on POSIX."""
     if process is None or process.poll() is not None:
         return False
+    _end_windows_tree(process)
     try:
         if os.name == "posix":
             try:
@@ -409,6 +490,9 @@ class _ManagedAdapter:
                 return str(path)
             return None
         search_path = self.env.get("PATH") if isinstance(self.env, dict) else None
+        if _is_windows() and isinstance(self.env, dict):
+            # Windows keys are case-insensitive: ``Path`` in the overrides is PATH.
+            search_path = sanitized_environment(self.env).get("PATH")
         return shutil.which(candidate, path=str(search_path) if search_path else None)
 
     def available(self) -> bool:
@@ -565,7 +649,11 @@ class _ManagedAdapter:
         ) or ""
         _close_quietly(run.stream)
         run.stream = None
-        if run.process is not None and not run.stdout_eof.is_set():
+        # On Windows, closing a pipe while the reader thread is blocked in
+        # readline() waits for that read, which can take minutes. There the
+        # reader thread closes its own pipe at EOF, so the close is skipped.
+        if (run.process is not None and not run.stdout_eof.is_set()
+                and os.name != "nt"):
             _close_quietly(getattr(run.process, "stdout", None))
         run.redaction_prompt = None
         run.wake.set()
@@ -585,7 +673,10 @@ class OpenCodeAdapter(_ManagedAdapter):
     provider = "opencode"
 
     def available(self) -> bool:
-        return self._resolve_binary("opencode") is not None
+        # A .cmd/.bat launcher would pass the prompt through cmd.exe, which is
+        # command injection. Such a launcher is reported as unavailable.
+        binary = self._resolve_binary("opencode")
+        return binary is not None and not _is_cmd_launcher(binary)
 
     def capabilities(self) -> dict:
         return {
@@ -619,6 +710,14 @@ class OpenCodeAdapter(_ManagedAdapter):
         binary = self._resolve_binary("opencode")
         if binary is None:
             raise ManagedError("opencode binary is not available")
+        if _is_cmd_launcher(binary):
+            # Refused before any evidence file or process exists. The prompt is
+            # never escaped for cmd.exe: a native opencode.exe must be used.
+            raise ManagedError(
+                "refusing OpenCode run: launcher is a .cmd/.bat wrapper and would "
+                "pass the prompt through cmd.exe; install the native opencode.exe "
+                "or pass its path"
+            )
         title = _optional_argument(title, "title")
         model = _optional_argument(model, "model")
         agent = _optional_argument(agent, "agent")
@@ -991,7 +1090,10 @@ class OpenCodeAdapter(_ManagedAdapter):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return self._snapshot(run)
-            run.wake.wait(remaining)
+            # Windows: the reader's EOF wake-up can be cleared before this wait
+            # starts, and the child then exits without setting it again. Re-check
+            # in short slices there. POSIX keeps the single wait.
+            run.wake.wait(min(remaining, 0.05) if os.name == "nt" else remaining)
             run.wake.clear()
 
     def cancel(self, handle: dict, *, grace: float = 5.0) -> dict:
@@ -1279,6 +1381,7 @@ class _JsonRpcConnection:
             self._fatal = message
             self._closed = True
             self._condition.notify_all()
+        _end_windows_tree(self.process)
         try:
             self.process.kill()
         except (OSError, ProcessLookupError):
@@ -1313,6 +1416,7 @@ class _JsonRpcConnection:
         self._close_stdin()
 
     def close(self) -> None:
+        _end_windows_tree(self.process)
         self._close_stdin()
         try:
             self.process.terminate()
@@ -1389,6 +1493,8 @@ class CodexAdapter(_ManagedAdapter):
 
         run = self._new_run(task_id=task_id, model=selected_model, resume=resume)
         run.redaction_prompt = prompt
+        # A Windows codex.cmd launcher (npm install) is allowed: its argv holds
+        # only "app-server", and the prompt goes through stdin, never cmd.exe.
         self._spawn(run, [binary, "app-server"], cwd, stdin=subprocess.PIPE)
         self._register(run)
         run.rpc = _JsonRpcConnection(run.process, prompt=prompt)
@@ -1701,6 +1807,9 @@ class CodexAdapter(_ManagedAdapter):
     def _shutdown_process(
         self, run: _Run, grace: float = 1.0, *, graceful: bool = True
     ) -> bool:
+        if not graceful:
+            # End the tree before stdin EOF can let the root exit on its own.
+            _end_windows_tree(run.process)
         if run.rpc is not None:
             run.rpc.close_stdin()
         if graceful and run.process is not None:
@@ -1839,6 +1948,9 @@ class CodexAdapter(_ManagedAdapter):
             self._drain(run)
         self._finalize(run)
         if run.turn_done:
+            # Cancel was requested: end the tree while the root still runs.
+            # The graceful wait would let the root exit and orphan its children.
+            _end_windows_tree(run.process)
             self._shutdown_process(run)
         return {
             "requested": True,
@@ -1915,6 +2027,7 @@ class CodexAdapter(_ManagedAdapter):
                 if run.turn_done:
                     self._finalize(run)
                 else:
+                    _end_windows_tree(run.process)
                     self._shutdown_process(run, grace=1.0)
                     with run.lock:
                         run.cancel_state = "closed"
