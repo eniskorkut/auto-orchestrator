@@ -103,8 +103,14 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn('\n.auto-orchestrator/\n', '\n' + text + '\n')
 
     def test_blocks_conflict_without_partial_install(self):
+        # A wanted subagent entry that the user's config lacks is a refusal
+        # that writes nothing (inherit would keep the file, so use registry).
+        model_registry.write_scope(self.dest/'.auto-orchestrator'/'models.toml',
+                                   {'codex': {'subagent': {'model': 'gpt-6-luna', 'effort': 'max'}}})
         p=self.dest/'.codex/config.toml';p.parent.mkdir();p.write_text('[myconfig]\nimportant=true\n')
-        with self.assertRaises(Conflict):self.call('all')
+        with self.assertRaises(Conflict):
+            install(self.dest,'all','registry',False,False,home=Path(self.temp.name)/'no-home')
+        self.assertEqual(p.read_text(),'[myconfig]\nimportant=true\n')
         self.assertFalse((self.dest/'AGENTS.md').exists())
 
     def test_dry_run_writes_nothing(self):
@@ -532,13 +538,18 @@ class ModelVaultInstallTests(unittest.TestCase):
         self.call(mode='luna-max')
         self.call(mode='registry')
 
-    def test_user_codex_config_still_conflicts_with_registry(self):
+    def test_user_codex_config_without_subagent_settings_conflicts_with_registry(self):
+        self.write_project_models(
+            {'codex': {'subagent': {'model': 'gpt-6-luna', 'effort': 'max'}}})
         path = self.dest / '.codex/config.toml'
         path.parent.mkdir(parents=True)
         path.write_text('[myconfig]\nimportant=true\n', encoding='utf-8')
-        with self.assertRaises(Conflict):
+        with self.assertRaises(Conflict) as ctx:
             self.call(mode='registry')
+        self.assertIn('default_subagent_model = "gpt-6-luna"', str(ctx.exception))
+        self.assertIn('default_subagent_reasoning_effort = "max"', str(ctx.exception))
         self.assertEqual(path.read_text(), '[myconfig]\nimportant=true\n')
+        self.assertFalse((self.dest / 'AGENTS.md').exists())
 
     def test_v82_runtime_modules_are_copied(self):
         self.call(platform='opencode')
@@ -756,3 +767,129 @@ class ModelsInstallTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('default_subagent_model = "gpt-6-luna"',
                       (self.dest / '.codex/config.toml').read_text())
+
+
+class UserCodexConfigTests(unittest.TestCase):
+    """A user-owned .codex/config.toml is never written by the installer.
+
+    It is kept when it already has the subagent settings from models.toml (or
+    none are wanted). Otherwise the install stops before any write.
+    """
+
+    LUNA_MAX = {'codex': {'subagent': {'model': 'gpt-6-luna', 'effort': 'max'}}}
+    OWN = ('model = "gpt-6-sol"\n\n'
+           '[agents]\nenabled = true\n'
+           'default_subagent_model = "gpt-6-luna"\n'
+           'default_subagent_reasoning_effort = "max"\n\n'
+           '[mcp_servers.x]\ncommand = "true"\n')
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.dest = Path(self.temp.name) / 'my project'
+        self.dest.mkdir()
+        self.home = Path(self.temp.name) / 'home'
+        self.home.mkdir()
+        patcher = mock.patch.object(model_registry, 'list_models', _fake_list_models)
+        patcher.start(); self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    @property
+    def conf(self):
+        return self.dest / '.codex' / 'config.toml'
+
+    def write_conf(self, text):
+        self.conf.parent.mkdir(parents=True, exist_ok=True)
+        self.conf.write_text(text, encoding='utf-8')
+
+    def write_models(self, data):
+        model_registry.write_scope(self.dest / '.auto-orchestrator' / 'models.toml', data)
+
+    def call(self, mode='registry', dry=False, force=False):
+        return install(self.dest, 'codex', mode, dry, force, home=self.home)
+
+    def manifest_files(self):
+        return json.loads((self.dest / MANIFEST_RELATIVE).read_text(encoding='utf-8'))['files']
+
+    def test_lines_present_keeps_file_and_uninstall_leaves_it(self):
+        self.write_models(self.LUNA_MAX)
+        self.write_conf(self.OWN)
+        results = dict(self.call())
+        self.assertEqual(results['.codex/config.toml'], 'kept (your own file)')
+        self.assertEqual(self.conf.read_text(encoding='utf-8'), self.OWN)
+        self.assertNotIn('.codex/config.toml', self.manifest_files())
+        uninstall(self.dest)
+        self.assertEqual(self.conf.read_text(encoding='utf-8'), self.OWN)
+
+    def test_inherit_keeps_user_file_unchanged(self):
+        self.write_models(self.LUNA_MAX)
+        self.write_conf('model = "gpt-6-sol"\n')
+        results = dict(self.call(mode='inherit'))
+        self.assertEqual(results['.codex/config.toml'], 'kept (your own file)')
+        self.assertEqual(self.conf.read_text(encoding='utf-8'), 'model = "gpt-6-sol"\n')
+        self.assertNotIn('.codex/config.toml', self.manifest_files())
+
+    def test_model_right_effort_wrong_conflicts_and_writes_nothing(self):
+        self.write_models(self.LUNA_MAX)
+        text = self.OWN.replace('"max"', '"low"')
+        self.write_conf(text)
+        with self.assertRaises(Conflict) as ctx:
+            self.call()
+        message = str(ctx.exception)
+        self.assertIn('default_subagent_model = "gpt-6-luna"', message)
+        self.assertIn('default_subagent_reasoning_effort = "max"', message)
+        self.assertEqual(self.conf.read_text(encoding='utf-8'), text)
+        self.assertFalse((self.dest / 'AGENTS.md').exists())
+        self.assertFalse((self.dest / MANIFEST_RELATIVE).exists())
+
+    def test_no_subagent_entry_in_models_toml_keeps_file(self):
+        self.write_conf('[mcp_servers.x]\ncommand = "true"\n')
+        results = dict(self.call())
+        self.assertEqual(results['.codex/config.toml'], 'kept (your own file)')
+        self.assertEqual(self.conf.read_text(encoding='utf-8'), '[mcp_servers.x]\ncommand = "true"\n')
+
+    def test_invalid_toml_conflicts_and_writes_nothing(self):
+        text = '[agents\nenabled = \n'
+        self.write_models(self.LUNA_MAX)
+        self.write_conf(text)
+        with self.assertRaises(Conflict) as ctx:
+            self.call()
+        self.assertIn('not valid TOML', str(ctx.exception))
+        self.assertEqual(self.conf.read_text(encoding='utf-8'), text)
+        self.assertFalse((self.dest / 'AGENTS.md').exists())
+
+    def test_agents_not_a_table_conflicts(self):
+        self.write_models(self.LUNA_MAX)
+        self.write_conf('agents = "fast"\n')
+        with self.assertRaises(Conflict):
+            self.call()
+        self.assertEqual(self.conf.read_text(encoding='utf-8'), 'agents = "fast"\n')
+
+    def test_settings_only_in_comment_conflict(self):
+        text = ('# default_subagent_model = "gpt-6-luna"\n'
+                '# default_subagent_reasoning_effort = "max"\n'
+                '[agents]\nenabled = true\n')
+        self.write_models(self.LUNA_MAX)
+        self.write_conf(text)
+        with self.assertRaises(Conflict):
+            self.call()
+        self.assertEqual(self.conf.read_text(encoding='utf-8'), text)
+
+    def test_force_generated_never_overwrites_user_config(self):
+        self.write_models(self.LUNA_MAX)
+        text = 'model = "gpt-6-sol"\n'
+        self.write_conf(text)
+        with self.assertRaises(Conflict):
+            self.call(force=True)
+        self.assertEqual(self.conf.read_text(encoding='utf-8'), text)
+        self.assertFalse(self.conf.with_name('config.toml.bak').exists())
+
+    def test_second_install_stays_the_same(self):
+        self.write_models(self.LUNA_MAX)
+        self.write_conf(self.OWN)
+        self.call()
+        results = dict(self.call())
+        self.assertEqual(results['.codex/config.toml'], 'kept (your own file)')
+        self.assertEqual(self.conf.read_text(encoding='utf-8'), self.OWN)
+        self.assertNotIn('.codex/config.toml', self.manifest_files())

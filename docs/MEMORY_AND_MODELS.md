@@ -22,6 +22,9 @@ stdlib Python and runs on macOS, Linux and Windows.
 - **Codex rendering**: `install.py --codex-model registry` (the default) writes
   `[agents]` in `.codex/config.toml` from the Codex `subagent` entry. With no entry
   it writes the same block as `inherit`. No model id is hard-coded.
+  A user's own `.codex/config.toml` is never overwritten: the installer keeps it when its
+  `[agents]` table already has the wanted lines (or with `inherit`); otherwise it stops
+  before any write and prints the lines to add.
 - **Transport**: `tools/agent_runner.py` is ACP-first (see below), with a CLI fallback.
 
 ## Model list commands

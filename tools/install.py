@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 import re
 
@@ -173,6 +174,40 @@ def is_managed_codex_config(text: str) -> bool:
     normalized = text.replace('\r\n', '\n')
     return (normalized in MODEL_SETTING.values()
             or _CODEX_MANAGED_RE.fullmatch(normalized) is not None)
+
+
+def _check_user_codex_config(conf: Path, text: str, wanted_text: str) -> None:
+    """Check a user-owned config.toml without changing it.
+
+    Returns normally when the file is left as it is: no subagent entry is
+    wanted (inherit, or no codex.subagent in models.toml), or the wanted
+    model and effort are already in its [agents] table. Otherwise raises
+    Conflict before any write, and names the lines to add.
+    """
+    try:
+        parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise Conflict(f'Existing Codex config: {conf} is not valid TOML ({exc}). '
+                       'Fix it, then run again; nothing changed.') from exc
+    agents = parsed.get('agents', {})
+    if not isinstance(agents, dict):
+        raise Conflict(f'Existing Codex config: {conf} has an [agents] setting that is not a table. '
+                       'Fix it, then run again; nothing changed.')
+    wanted = tomllib.loads(wanted_text).get('agents', {})
+    model = wanted.get('default_subagent_model')
+    if model is None:
+        return
+    effort = wanted.get('default_subagent_reasoning_effort')
+    if (agents.get('default_subagent_model') == model
+            and (effort is None or agents.get('default_subagent_reasoning_effort') == effort)):
+        return
+    lines = [f'default_subagent_model = {json.dumps(model, ensure_ascii=False)}']
+    if effort is not None:
+        lines.append(f'default_subagent_reasoning_effort = {json.dumps(effort, ensure_ascii=False)}')
+    raise Conflict(f'Existing Codex config: {conf} does not have the subagent settings from models.toml. '
+                   'Add these lines to its [agents] table and keep your other settings, then run again: '
+                   + ' ; '.join(lines) + ' . Or use --codex-model inherit to leave the file as it is. '
+                   'Nothing changed.')
 
 
 def shell_arg(value:Path)->str:
@@ -584,10 +619,17 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
         guard_dest(target, claude_md)
     if vault:
         guard_dest(target, target / '.vault')
+    codex_kept = False
     if 'codex' in selected and conf.exists():
-        current = conf.read_text(encoding='utf-8')
+        try:
+            current = conf.read_text(encoding='utf-8')
+        except UnicodeDecodeError as exc:
+            raise Conflict(f'Existing Codex config: {conf} is not UTF-8 text; nothing changed.') from exc
         if not is_managed_codex_config(current):
-            raise Conflict(f'Existing Codex config: {conf}. Edit [agents] manually, preserving your settings; nothing changed.')
+            # The user's own file is never written. It is kept when it already
+            # has the wanted subagent settings (or none are wanted).
+            _check_user_codex_config(conf, current, codex_text)
+            codex_kept = True
     # Check AGENTS marker structure before mutations.
     g = target/'AGENTS.md'
     if g.exists():
@@ -634,7 +676,9 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
             'sha256': _sha256_bytes(text.encode('utf-8')),
             'created': bool(not existed or relative in old_created),
         }
-    if 'codex' in selected:
+    if 'codex' in selected and codex_kept:
+        results.append(('.codex/config.toml', 'kept (your own file)'))
+    elif 'codex' in selected:
         existed = conf.is_file()
         state = write_file(conf, codex_text, dry_run, True,
                            managed('.codex/config.toml', conf))
@@ -691,6 +735,10 @@ def install(target: Path, platform: str, codex_model: str, dry_run: bool, force_
         else:
             new_created.discard(relative)
     new_created.difference_update(obsolete)
+    if codex_kept:
+        # A file the user owns is not ours: drop any old record, so uninstall leaves it.
+        new_files.pop('.codex/config.toml', None)
+        new_created.discard('.codex/config.toml')
     new_guidance = set(manifest['guidance'])
     if g.is_file() or not dry_run:
         new_guidance.add('AGENTS.md')

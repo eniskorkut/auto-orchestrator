@@ -24,11 +24,15 @@ Always quote paths with `"..."`.
    `.claude/settings.local.json` gets four observation hooks. Ask for a yes before the real run.
 4. Never sign in for the user. Never type, read, store or print a password, token or API key.
 5. Never overwrite a file the user changed. Never use `--force-generated` without a clear yes.
+   A user's own `.codex/config.toml` is never overwritten. See
+   [Codex only: ask about the subagent settings](#codex-only-ask-about-the-subagent-settings).
 6. Do not run the setup wizard (`setup.cmd`, `setup.ps1`, `setup.sh`) or `tools/model_setup.py`.
    They need an interactive terminal.
 7. Do not install anything, with one exception: Obsidian, and only after a yes to question 4 (see
    [AI_OBSIDIAN.md](AI_OBSIDIAN.md)). If Python 3.11+ or git is missing, show the official page and stop.
 8. If a command fails, stop. Show the exact error text and the step. Do not try other fixes.
+   One exception: the Codex subagent question in
+   [Codex only: ask about the subagent settings](#codex-only-ask-about-the-subagent-settings).
 9. Run `--apply`, `--uninstall` and `consent --set` only after the matching yes.
 
 ## 2. Preflight (read only)
@@ -89,6 +93,45 @@ python "<AO_ROOT>/tools/install.py" --target "<PROJECT>" --platform <IDE> --skip
 
 Add `--vault` only if question 3 is yes. Expected: exit code 0 and a last line that starts with
 `DRY RUN` and says that no files were written. Show the summary and wait for a yes.
+
+### Codex only: ask about the subagent settings
+
+**When.** The IDE is `codex` and the dry run (step A) stops with `INSTALL ERROR: Existing Codex config`.
+This means the user has their own `.codex/config.toml`. This is the one exception to rule 8: do not
+stop with only the error. Ask the user the question below.
+
+The same question applies to a global install (`tools/install_global.py --platform codex`). Its file is
+`~/.codex/config.toml`. Its error starts with `INSTALL ERROR: Existing Codex config requires manual subagent settings`.
+Use the path from that error message as `<CONFIG PATH>`.
+
+**Ask.** Never decide this alone and never skip it silently. Ask this text, translated to the user's
+language. Take the values from the error message:
+
+> Your Codex config has no setting for subagents. The model settings ask for <MODEL> with <EFFORT> effort. Without it, subagents use your main Codex model and effort. Should I add it to <CONFIG PATH>?
+> 1. Yes, make a backup and add only these lines (recommended)  2. No, leave my config as it is
+
+If there is no effort, leave that part out. If the file already has another subagent model or effort,
+say which one and ask whether to replace it. Then list "No" first and mark it as recommended.
+
+**On 1 (yes).**
+
+1. Copy the file to `config.toml.bak-<YYYYMMDD-HHMMSS>` in the same folder.
+2. Add the lines from the error message to the existing `[agents]` table. If there is no `[agents]`
+   table, add one at the end of the file. Never write a second `[agents]` header. If a subagent setting
+   already exists, change only its value. Change no other line, not `model` and not `model_reasoning_effort`.
+3. The file can hold secrets. Do not print it. Show the user only the lines you added.
+4. Check the file:
+   ```
+   python -c "import sys,tomllib; tomllib.load(open(sys.argv[1],'rb')); print('config ok')" "<CONFIG PATH>"
+   ```
+   Expected: `config ok`. On an error, copy the backup back over the file, stop, and show the error text.
+5. Run step A again (the dry run). Ask for a yes before step B.
+
+**On 2 (no).** Add `--codex-model inherit` to the dry run and the real run (for a global install, to
+`tools/install_global.py --platform codex --codex-model inherit`). The file is not changed.
+
+**Subagents switched off.** If `[agents]` has `enabled = false`, tell the user that subagents are
+switched off in Codex. Do not change it without a yes.
 
 ### B. Real run (after a yes)
 
@@ -177,6 +220,8 @@ exists and `status` exits 1 with `no code graph`. That is correct.
   The agent reads `CLAUDE.md` or `AGENTS.md` and the skill, and runs the vault and graph commands itself.
 - The IDE session where the user writes is the Lead (orchestrator). It plans, checks results and starts
   the Workers (subagents).
+- For Codex, tell the user which subagent model and effort is active, or that subagents use the main
+  Codex model. Use `.auto-orchestrator/models.toml` or the user's own `config.toml` to tell which one.
 - The dashboard is optional: `python "<AO_ROOT>/tools/dashboard.py" --root "<PROJECT>" --open`.
 - Installing does not test a live IDE. The doctor check only checks that the files exist.
 
