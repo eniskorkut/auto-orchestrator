@@ -883,14 +883,24 @@ class OfficeDelegatedTests(OfficeTestCase):
         bad_id = task_record("x", "TASK_STATE_COMPLETED")
         bad_id["id"] = "bad/id"
         write_task(self.root, bad_id, name="bad-id.json")
-        real = self.root / "outside.json"
-        real.write_text(json.dumps(task_record("link-target-0001", "TASK_STATE_COMPLETED")),
-                        encoding="utf-8")
-        (directory / "link-task.json").symlink_to(real)
         (directory / "folder.json").mkdir()
         big = task_record("big-task-0001", "TASK_STATE_COMPLETED")
         big["history"] = [{"text": "x" * (2 * 1024 * 1024 + 10)}]
         (directory / "big-task-0001.json").write_text(json.dumps(big), encoding="utf-8")
+        ids = [item["task_id"] for item in self.office(gateway_live=False)["delegated_tasks"]]
+        self.assertEqual(ids, ["good-task-0001"])
+
+    def test_symlinked_task_file_is_skipped(self):
+        directory = self.root / ".auto-orchestrator" / "a2a" / "tasks"
+        directory.mkdir(parents=True)
+        write_task(self.root, task_record("good-task-0001", "TASK_STATE_COMPLETED"))
+        real = self.root / "outside.json"
+        real.write_text(json.dumps(task_record("link-target-0001", "TASK_STATE_COMPLETED")),
+                        encoding="utf-8")
+        try:
+            (directory / "link-task.json").symlink_to(real)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not allowed here")
         ids = [item["task_id"] for item in self.office(gateway_live=False)["delegated_tasks"]]
         self.assertEqual(ids, ["good-task-0001"])
 

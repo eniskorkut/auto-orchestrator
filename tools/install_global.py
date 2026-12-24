@@ -247,6 +247,10 @@ def installed_map(home:Path,platforms:set[str],opencode_version:str,codex_model:
         desired=_codex_agents_text(subagent if rendered else None).encode()
         if not config.exists():
             files[config]=desired
+        elif rendered and config.read_text(encoding='utf-8')==desired.decode('utf-8'):
+            # Already our block once line ends are normalised (CRLF on Windows):
+            # keep the bytes on disk, so nothing is rewritten and the checksum is the real one.
+            files[config]=config.read_bytes()
         elif rendered and _CODEX_MANAGED_RE.fullmatch(config.read_text(encoding='utf-8')):
             files[config]=desired
         elif rendered and subagent is not None:

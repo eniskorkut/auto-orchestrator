@@ -165,15 +165,16 @@ class CodexTranscriptModelTests(unittest.TestCase):
         self.assertNotIn('model',stop)
         self.assertNotIn('effort',stop)
 
-    def test_symlink_missing_wrong_suffix_and_garbage_give_no_model(self):
+    def test_symlink_rollout_gives_no_model(self):
         real=self.rollout([self.meta('child-A'),self.context('gpt-6-luna','max')])
         link=self.dir/'link.jsonl'
-        link.symlink_to(real)
+        try:
+            link.symlink_to(real)
+        except (OSError, NotImplementedError):
+            self.skipTest('symlinks are not allowed here')
         self.assertNotIn('model',self.stop_with(link))
-        self.tmp.cleanup()
-        self.tmp=tempfile.TemporaryDirectory()
-        self.project=Path(self.tmp.name)
-        self.run=opaque('codex','codex-session','codex-turn')
+
+    def test_missing_wrong_suffix_and_garbage_give_no_model(self):
         self.assertNotIn('model',self.stop_with(self.dir/'missing.jsonl'))
         self.tmp.cleanup()
         self.tmp=tempfile.TemporaryDirectory()

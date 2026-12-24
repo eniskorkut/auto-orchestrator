@@ -491,8 +491,15 @@ class CodexUserConfigSubagentTests(unittest.TestCase):
         patcher.start(); self.addCleanup(patcher.stop)
     def tearDown(self): self.tmp.cleanup()
     def write_config(self,text):
-        self.config.write_text(text,encoding='utf-8')
-        return text.encode('utf-8')
+        # Exact bytes: write_text would add CRLF on Windows and break the returned bytes.
+        data=text.encode('utf-8')
+        self.config.write_bytes(data)
+        return data
+    def our_block(self,model='gpt-6-luna',effort='max',newline='\r\n'):
+        lines=['[agents]','enabled = true','max_concurrent_threads_per_session = 3',
+               'default_subagent_model = "'+model+'"']
+        if effort: lines.append('default_subagent_reasoning_effort = "'+effort+'"')
+        return newline.join(lines)+newline
     def assert_nothing_written(self):
         self.assertFalse((self.home/'.auto-orchestrator').exists())
         self.assertFalse((self.home/'.codex/skills').exists())
@@ -552,6 +559,72 @@ class CodexUserConfigSubagentTests(unittest.TestCase):
             execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
         self.assertEqual(self.config.read_bytes(),before)
         self.assert_nothing_written()
+
+    def test_crlf_our_block_installs_and_file_stays_identical(self):
+        before=self.write_config(self.our_block())
+        notes=execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertEqual(self.config.read_bytes(),before)
+        self.assertFalse(self.config.with_name('config.toml.bak').exists())
+        self.assertTrue(any(n.startswith('installed ') for n in notes))
+        self.assertTrue((self.home/'.codex/skills/auto-orchestrator/SKILL.md').is_file())
+
+    def test_crlf_second_install_is_clean(self):
+        before=self.write_config(self.our_block())
+        execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+        execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertEqual(self.config.read_bytes(),before)
+        self.assertFalse(self.config.with_name('config.toml.bak').exists())
+
+    def test_crlf_uninstall_matches_lf(self):
+        results=[]
+        for name,newline in (('lf','\n'),('crlf','\r\n')):
+            home=(Path(self.tmp.name)/name).resolve()
+            (home/'.codex').mkdir(parents=True)
+            config=home/'.codex/config.toml'
+            before=self.our_block(newline=newline).encode('utf-8')
+            config.write_bytes(before)
+            execute(home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+            notes=execute(home,{'codex'},uninstall=True)
+            files=sorted(p.relative_to(home).as_posix() for p in home.rglob('*') if p.is_file())
+            results.append((config.read_bytes()==before,
+                            [n.replace(str(home),'<HOME>') for n in notes], files))
+        self.assertTrue(results[1][0])
+        self.assertEqual(results[0],results[1])
+
+    def test_crlf_other_model_without_manifest_entry_is_refused_and_nothing_written(self):
+        before=self.write_config(self.our_block(model='gpt-6-sol',effort='medium'))
+        with self.assertRaises(InstallError) as ctx:
+            execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertIn('Existing unmanaged/modified file: '+str(self.config),str(ctx.exception))
+        self.assertEqual(self.config.read_bytes(),before)
+        self.assert_nothing_written()
+
+    def test_crlf_config_with_extra_user_settings_installs_and_stays_identical(self):
+        before=self.write_config('model = "gpt-6-sol"\r\n'+self.our_block()+'[features]\r\nhooks = true\r\n')
+        execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertEqual(self.config.read_bytes(),before)
+        self.assertFalse(self.config.with_name('config.toml.bak').exists())
+        self.assertTrue((self.home/'.codex/skills/auto-orchestrator/SKILL.md').is_file())
+
+    def test_crlf_dry_run_writes_nothing(self):
+        before=self.write_config(self.our_block())
+        notes=execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'],dry_run=True)
+        self.assertTrue(any(n.startswith('would install ') for n in notes))
+        self.assertEqual(self.config.read_bytes(),before)
+        self.assertFalse(self.config.with_name('config.toml.bak').exists())
+        self.assert_nothing_written()
+
+    def test_crlf_other_model_known_to_manifest_is_updated_like_lf(self):
+        execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-sol:medium'])
+        crlf=self.our_block(model='gpt-6-sol',effort='medium').encode('utf-8')
+        self.config.write_bytes(crlf)
+        manifest_path=self.home/'.auto-orchestrator/auto-orchestrator-global-manifest.json'
+        manifest=json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest['files'][str(self.config)]=hashlib.sha256(crlf).hexdigest()
+        manifest_path.write_text(json.dumps(manifest),encoding='utf-8')
+        execute(self.home,{'codex'},models_set=['codex.subagent=gpt-6-luna:max'])
+        self.assertEqual(self.config.read_bytes(),self.our_block(newline='\n').encode('utf-8'))
+        self.assertEqual(self.config.with_name('config.toml.bak').read_bytes(),crlf)
 
 
 if __name__=='__main__':unittest.main()
