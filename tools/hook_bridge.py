@@ -4,6 +4,10 @@
 Only Codex SubagentStart/SubagentStop expose authoritative subagent runtimes.
 Antigravity's invoke_subagent Pre/PostToolUse measure tool dispatch only, so they
 must NOT be interpreted as completed agent wall-time or claimed as time saved.
+
+On Codex and Claude SubagentStop the model and effort are read from the
+subagent's own transcript (agent_transcript_path) and stored on agent-stop.
+Nothing else from the transcript is stored, and the path is never stored.
 """
 from __future__ import annotations
 
@@ -90,8 +94,11 @@ def handle_codex(payload: dict, root: Path) -> dict:
         return neutral
     run=opaque('codex',session,turn)
     agent=payload.get('agent_id')
-    if event in ('SubagentStart','SubagentStop') and agent:
-        record(root,run,'agent-start' if event=='SubagentStart' else 'agent-stop',agent_id=opaque(agent))
+    if event=='SubagentStart' and agent:
+        record(root,run,'agent-start',agent_id=opaque(agent))
+    elif event=='SubagentStop' and agent:
+        model,effort=_agent_model(payload.get('agent_transcript_path'),agent,'codex')
+        record(root,run,'agent-stop',agent_id=opaque(agent),model=model,effort=effort)
     elif event=='Stop':
         record(root,run,'finish',status='success')  # Verified only with explicit CLI event.
     return neutral
@@ -155,6 +162,102 @@ def handle_cursor(payload: dict, root: Path, event: str) -> dict:
     return {}
 
 CLAUDE_GENERATIONS = 10000
+TRANSCRIPT_LIMIT = 8 * 1024 * 1024  # bigger transcripts: only the first and last window
+TRANSCRIPT_WINDOW = 1024 * 1024
+SYNTHETIC_MODEL = '<synthetic>'
+
+
+def _transcript_windows(value: object) -> list[bytes]:
+    """Raw lines of a bounded window of a native .jsonl transcript, or [].
+
+    Only a regular, non-symlink .jsonl file is read. A file over the limit
+    contributes its first and last window; partial lines at the cut are dropped.
+    Any problem gives no lines, so the hook stays advisory.
+    """
+    try:
+        if not isinstance(value, str) or not value or '\x00' in value:
+            return []
+        path = Path(value)
+        if path.suffix != '.jsonl' or path.is_symlink() or not path.is_file():
+            return []
+        size = path.stat().st_size
+        with path.open('rb') as handle:
+            if size <= TRANSCRIPT_LIMIT:
+                data = handle.read(TRANSCRIPT_LIMIT + 1)
+                return data.split(b'\n')
+            head = handle.read(TRANSCRIPT_WINDOW)
+            head = head[:head.rfind(b'\n') + 1]
+            handle.seek(size - TRANSCRIPT_WINDOW)
+            tail = handle.read(TRANSCRIPT_WINDOW)
+            cut = tail.find(b'\n')
+            tail = tail[cut + 1:] if cut >= 0 else b''
+        return head.split(b'\n') + tail.split(b'\n')
+    except Exception:  # advisory: no model rather than a broken hook
+        return []
+
+
+def _transcript_objects(raw_lines: list[bytes]) -> list[dict]:
+    values: list[dict] = []
+    for raw in raw_lines:
+        if not raw.strip():
+            continue
+        try:
+            value = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue  # torn or foreign line
+        if isinstance(value, dict):
+            values.append(value)
+    return values
+
+
+def _codex_model(lines: list[dict], agent: str):
+    """Last turn_context of a Codex rollout; ignored when session_meta names another agent."""
+    if lines and lines[0].get('type') == 'session_meta':
+        meta = lines[0].get('payload')
+        ident = meta.get('id') if isinstance(meta, dict) else None
+        if isinstance(ident, str) and ident and ident != agent:
+            return None
+    contexts = [line for line in lines if line.get('type') == 'turn_context']
+    if not contexts or not isinstance(contexts[-1].get('payload'), dict):
+        return None
+    payload = contexts[-1]['payload']
+    return payload.get('model'), payload.get('effort')
+
+
+def _claude_model(lines: list[dict], agent: str):
+    """Last assistant line with a real model; lines of another agentId are skipped."""
+    for line in reversed(lines):
+        if line.get('type') != 'assistant':
+            continue
+        ident = line.get('agentId')
+        if ident is not None and ident != agent:
+            continue
+        message = line.get('message')
+        model = message.get('model') if isinstance(message, dict) else None
+        if not isinstance(model, str) or not model or model == SYNTHETIC_MODEL:
+            continue
+        return model, line.get('effort')
+    return None
+
+
+def _agent_model(transcript: object, agent: object, platform: str) -> tuple:
+    """(model, effort) from the subagent transcript; (None, None) when unknown.
+
+    The payload's own ``model`` is never used: it may describe the session.
+    """
+    if not isinstance(agent, str) or not agent:
+        return None, None
+    try:
+        lines = _transcript_objects(_transcript_windows(transcript))
+        found = (_codex_model(lines, agent) if platform == 'codex'
+                 else _claude_model(lines, agent))
+    except Exception:  # advisory: never break the hook
+        return None, None
+    if not found:
+        return None, None
+    model, effort = found
+    return (model if isinstance(model, str) else None,
+            effort if isinstance(effort, str) else None)
 
 
 def _claude_run(root: Path, session: str, create: bool) -> str | None:
@@ -181,6 +284,7 @@ def handle_claude(payload: dict, root: Path) -> dict:
 
     Stop is not used because it can fire while background subagents still run.
     Prompts, messages, transcript paths, agent types and raw ids are never stored.
+    On SubagentStop the model and effort are read from the transcript; only those two values are kept.
     """
     event = payload.get('hook_event_name')
     session = payload.get('session_id')
@@ -205,7 +309,8 @@ def handle_claude(payload: dict, root: Path) -> dict:
         native = opaque(agent)
         if any(x.get('event') == 'agent-start' and x.get('agent_id') == native
                for x in load_events(path_for(root, run))):
-            record(root, run, 'agent-stop', agent_id=native)
+            model, effort = _agent_model(payload.get('agent_transcript_path'), agent, 'claude')
+            record(root, run, 'agent-stop', agent_id=native, model=model, effort=effort)
     elif event == 'SessionEnd':
         run = _claude_run(root, session, create=False)
         if run is not None:

@@ -405,3 +405,110 @@ test('permission requests: every element id used by app.js exists in index.html'
     assert.match(html, new RegExp(`id="${id}"`), `${id} exists in index.html`);
   }
 });
+
+/* Office roster model line and delegated tasks. office.js reads the i18n
+ * dictionary through globalThis.AOI18n, so both files share one sandbox here. */
+function loadOfficeWithI18n() {
+  const sandbox = { console };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  for (const name of ['i18n.js', 'office.js']) {
+    vm.runInContext(readFileSync(join(assets, name), 'utf8'), sandbox, { filename: name });
+  }
+  return sandbox.AOOffice;
+}
+
+test('office roster model line shows recorded, configured and none in both languages', () => {
+  const O = loadOfficeWithI18n();
+  const recorded = { kind: 'session', session: { platform: 'codex', model_info: { model: 'gpt-6-luna', effort: 'max', source: 'recorded' } } };
+  const configured = { kind: 'agent', agent: { platform: 'codex', model_info: { model: 'demo-large', effort: 'high', source: 'configured' } } };
+  const none = { kind: 'delegated', task: { platform: 'opencode', model_info: { model: null, effort: null, source: 'none' } } };
+  const delegated = { kind: 'delegated', task: { platform: 'opencode', model_info: { model: 'opencode-go/deepseek-v4.1-flash', effort: null, source: 'recorded' } } };
+
+  assert.equal(O.officeModelText(recorded, 'en').source, 'recorded');
+  assert.equal(O.officeModelText(recorded, 'en').text, 'codex · gpt-6-luna · max');
+  assert.equal(O.officeModelText(configured, 'en').text, 'codex · set: demo-large · high');
+  assert.equal(O.officeModelText(configured, 'en').source, 'configured');
+  assert.equal(O.officeModelText(configured, 'tr').text, 'codex · ayarlanan: demo-large · high');
+  assert.equal(O.officeModelText(none, 'en').text, 'opencode · model not recorded');
+  assert.equal(O.officeModelText(none, 'en').source, 'none');
+  assert.equal(O.officeModelText(none, 'tr').text, 'opencode · model kaydı yok');
+  assert.equal(O.officeModelText(delegated, 'en').text, 'opencode · opencode-go/deepseek-v4.1-flash', 'effort null is left out');
+  for (const entry of [recorded, configured, none]) {
+    const en = O.officeModelText(entry, 'en').title;
+    const tr = O.officeModelText(entry, 'tr').title;
+    assert.ok(en && tr && en !== tr, 'each source has a one-sentence title in both languages');
+  }
+});
+
+test('office roster model line tolerates missing model_info, unknown platform and old payloads', () => {
+  const O = loadOfficeWithI18n();
+  const legacy = { kind: 'agent', agent: { platform: 'codex', agent_definition_id: 'a_1' } };
+  assert.equal(O.officeModelText(legacy, 'en').source, 'none');
+  assert.equal(O.officeModelText(legacy, 'en').text, 'codex · model not recorded');
+  const noPlatform = { kind: 'session', session: { platform: 'unknown', model_info: { model: 'gpt-6-luna', effort: null, source: 'recorded' } } };
+  assert.equal(O.officeModelText(noPlatform, 'en').text, 'gpt-6-luna', 'unknown platform is left out');
+  const unknownSource = { kind: 'session', session: { platform: 'codex', model_info: { model: 'x', effort: null, source: 'guessed' } } };
+  assert.equal(O.officeModelText(unknownSource, 'en').source, 'none', 'an unknown source is never shown as recorded');
+  const modelWithoutSource = { kind: 'session', session: { platform: 'codex', model_info: { model: 'x', source: null } } };
+  assert.equal(O.modelInfo(modelWithoutSource.session).source, 'none');
+  const payload = {
+    agents: [{ agent_definition_id: 'a_1', name: 'One', platform: 'codex' }],
+    unlinked_sessions: [{ run_id: 'r1', agent_id: 'x', platform: 'opencode', status: 'working' }],
+  };
+  const entries = O.normalizedOfficeEntries(payload);
+  assert.equal(entries.length, 2, 'payloads without delegated_tasks still build');
+  assert.equal(O.summaryCounts(payload, O.officeEntries(payload, [])).delegated, 0);
+});
+
+test('hostile model text stays text: no markup is parsed and no HTML sink is used', () => {
+  const O = loadOfficeWithI18n();
+  const hostile = '<img src=x onerror="alert(1)"><script>x()</script>';
+  const entry = { kind: 'delegated', task: { platform: 'opencode', model_info: { model: hostile, effort: '<b>max</b>', source: 'recorded' } } };
+  assert.equal(O.officeModelText(entry, 'en').text, `opencode · ${hostile} · <b>max</b>`);
+  const office = readFileSync(join(assets, 'office.js'), 'utf8');
+  assert.doesNotMatch(office, /innerHTML|insertAdjacentHTML|outerHTML/);
+});
+
+test('delegated tasks are listed, counted apart and never spawnable', () => {
+  const O = loadOfficeWithI18n();
+  const payload = {
+    agents: [{ agent_definition_id: 'a_1', name: 'One', status: 'working', platform: 'codex' }],
+    unlinked_sessions: [{ run_id: 'r1', agent_id: 'x', platform: 'codex', status: 'working' }],
+    managed_sessions: [],
+    delegated_tasks: [
+      { kind: 'delegated', task_id: 't1', name: 'implementer · ab565ec8', role: 'implementer', platform: 'opencode', status: 'working', task_state: 'running', room: 'lobby', session_key: 'd:t1', spawnable: false, model_info: { model: 'opencode-go/deepseek-v4.1-flash', effort: null, source: 'recorded' } },
+      { kind: 'delegated', task_id: 't2', name: 'qa · 3f01aa77', role: 'qa', platform: 'opencode', status: 'failed', task_state: 'failed', room: 'lobby', session_key: 'd:t2', spawnable: false, model_info: { source: 'none' } },
+    ],
+  };
+  const before = O.summaryCounts({ ...payload, delegated_tasks: undefined }, O.officeEntries({ ...payload, delegated_tasks: undefined }, []));
+  const listed = O.officeEntries(payload, []);
+  assert.deepEqual([...listed.map((entry) => entry.kind)], ['agent', 'session', 'delegated', 'delegated']);
+  assert.equal(listed[2].key, 'd:t1');
+  const after = O.summaryCounts(payload, listed);
+  assert.equal(after.delegated, 2);
+  assert.equal(after.desks, before.desks, 'desk count is unchanged by delegated tasks');
+  assert.equal(after.agents, before.agents, 'character count is unchanged');
+  assert.equal(after.unlinked, before.unlinked, 'ghost count is unchanged');
+  assert.equal(after.working, before.working, 'delegated status never joins the status buckets');
+  const normalized = O.normalizedOfficeEntries(payload);
+  const delegated = normalized.filter((entry) => entry.kind === 'delegated');
+  assert.equal(delegated.length, 2);
+  assert.ok(delegated.every((entry) => entry.spawnable === false), 'delegated tasks are not drawn');
+  assert.equal(delegated[0].room, 'lobby');
+  assert.equal(O.officeEntryName(delegated[0]), 'implementer · ab565ec8', 'the backend name already carries the role: no role repeated');
+  assert.equal(O.officeEntryName({ kind: 'delegated', task: { task_id: 't9' } }), 't9');
+  assert.equal(normalized.filter((entry) => entry.spawnable).length, 1, 'only the observed session is drawable; the unbound agent and delegated tasks are not');
+  assert.equal(O.officeModelText(delegated[1], 'en').text, 'opencode · model not recorded');
+});
+
+test('delegated and model copy is translated and the roster row has a muted model style', () => {
+  for (const key of ['office.model.setPrefix', 'office.model.none', 'office.model.titleRecorded',
+    'office.model.titleConfigured', 'office.model.titleNone', 'inspector.delegatedTitle', 'inspector.delegatedLead', 'inspector.taskState']) {
+    assert.ok(key in I18n.dictionary.en && key in I18n.dictionary.tr, `${key} exists in both languages`);
+  }
+  assert.equal(I18n.dictionary.en['inspector.delegatedTitle'], 'Delegated task');
+  assert.match(I18n.dictionary.en['inspector.delegatedLead'], /not a native or managed session/);
+  const css = readFileSync(join(assets, 'app.css'), 'utf8');
+  assert.match(css, /\.office-agent-copy \.office-agent-model \{[^}]*overflow-wrap: anywhere/);
+});

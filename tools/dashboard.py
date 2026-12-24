@@ -308,9 +308,13 @@ def _agent_spans(events: list[dict], end_time: float) -> tuple[list[dict], int]:
                                       "native_hash": _short(event.get("native_hash"), 64)})
         elif kind == "agent-stop" and agent in active:
             begun = active.pop(agent)
-            spans.append({**begun, "end": max(at, begun["start"]), "open": False})
+            # model/effort exist only on stop, and only when a transcript recorded them.
+            spans.append({**begun, "end": max(at, begun["start"]), "open": False,
+                          "model": _short(event.get("model"), 128) or None,
+                          "effort": _short(event.get("effort"), 32) or None})
     for begun in active.values():
-        spans.append({**begun, "end": max(end_time, begun["start"]), "open": True})
+        spans.append({**begun, "end": max(end_time, begun["start"]), "open": True,
+                      "model": None, "effort": None})
     spans.sort(key=lambda item: (item["start"], item["id"]))
     for span in spans:
         span["short_id"] = span["id"][:8]
@@ -557,6 +561,29 @@ def _run_files(root: Path) -> list[Path]:
     return sorted(paths, key=sort_key, reverse=True)[:RUN_LIMIT]
 
 
+def _a2a_tasks_signature(root: Path) -> str:
+    """Count and newest mtime of gateway task files: a cheap change detector, nothing is parsed."""
+    directory = root / ".auto-orchestrator" / "a2a" / "tasks"
+    count = 0
+    newest = 0
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return "-"
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                count += 1
+                newest = max(newest, info.st_mtime_ns)
+    except OSError:
+        return "-"
+    return f"{count}:{newest}"
+
+
 def _fingerprint(root: Path, paths: list[Path]) -> str:
     digest = hashlib.sha256()
     for path in paths:
@@ -572,6 +599,7 @@ def _fingerprint(root: Path, paths: list[Path]) -> str:
             digest.update(f"{name}:{stat.st_mtime_ns}:{stat.st_size};".encode())
         except OSError:
             pass
+    digest.update(f"a2a-tasks:{_a2a_tasks_signature(root)};".encode())
     return digest.hexdigest()[:24]
 
 
@@ -931,6 +959,69 @@ class Store:
         return payload
 
 
+def _worker_models(root: Path) -> dict:
+    """Effective Worker (subagent) setting per platform, read from registry files only.
+
+    No CLI is run and nothing is written. Any error gives an empty mapping.
+    """
+    if model_registry is None:
+        return {}
+    try:
+        rows = model_registry.status_rows(root=root)
+    except Exception:
+        return {}
+    result = {}
+    for row in rows:
+        if row.get("role") != "subagent" or not isinstance(row.get("model"), str):
+            continue
+        result[row["platform"]] = {"model": row["model"], "effort": row.get("effort")}
+    return result
+
+
+def _gateway_live(root: Path) -> bool:
+    """True only when the recorded gateway process is alive and serves this project root."""
+    if a2a_protocol is None:
+        return False
+    try:
+        state = a2a_protocol.read_state()
+        served = state.get("root") if isinstance(state, dict) else None
+        if not isinstance(served, str) or Path(served).resolve() != root.resolve():
+            return False
+        return a2a_protocol.discover() is not None
+    except Exception:
+        return False
+
+
+def _demo_worker_models() -> dict:
+    """Synthetic Worker values for the demo; the registry is not read."""
+    result = {}
+    for values in (_DEMO_GLOBAL, _DEMO_PROJECT):
+        for (platform, role), (model, effort) in values.items():
+            if role == "subagent":
+                result[platform] = {"model": model, "effort": effort}
+    return result
+
+
+def _demo_delegated_records() -> list[dict]:
+    """Two synthetic gateway task records shaped like the gateway's own files. Nothing is written."""
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def record(task_id, state, platform, role, model, effort):
+        return {"id": task_id, "contextId": "demo-context",
+                "status": {"state": state, "timestamp": now},
+                "artifacts": [], "history": [],
+                "metadata": {"agentId": None, "platform": platform, "role": role,
+                             "model": model, "effort": effort, "depth": 1,
+                             "vaultTaskId": None}}
+
+    return [
+        record("demo-delegate-done", "TASK_STATE_COMPLETED", "codex", "implementer",
+               "demo-fast", None),
+        record("demo-delegate-live", "TASK_STATE_WORKING", "opencode", "reviewer",
+               "demo-large", "high"),
+    ]
+
+
 def _demo_hash(profile: str, label: str) -> str:
     return hashlib.sha256(
         f"auto-orchestrator-demo|{profile}|{label}".encode("utf-8")).hexdigest()
@@ -967,8 +1058,13 @@ def _demo_data(profile: str = "ai") -> tuple[dict[str, tuple[dict, dict]], dict]
                 payload["native_hash"] = span["native_hash"]
             events.append(payload)
             if not span.get("open"):
-                events.append({"event": "agent-stop", "agent_id": span["id"],
-                               "time": started + span["end"]})
+                stop = {"event": "agent-stop", "agent_id": span["id"],
+                        "time": started + span["end"]}
+                # Synthetic model names only; some stopped spans keep no model on purpose.
+                if span.get("model"):
+                    stop["model"] = span["model"]
+                    stop["effort"] = span["effort"]
+                events.append(stop)
         events.extend({"event": "mutation", "time": started + offset} for offset in mutations)
         events.extend({"event": "check", "check_id": name, "exit_code": code,
                        "source": "native-tool", "time": started + offset}
@@ -991,8 +1087,10 @@ def _demo_data(profile: str = "ai") -> tuple[dict[str, tuple[dict, dict]], dict]
     add(run_ids["verified"], "opencode", 90,
         [{"id": "a1f4c9e2b7d01358", "start": 0, "end": 24,
           "native_hash": _demo_hash(profile, "verified-0")},
-         {"id": "b82d4e6a91c3f057", "start": 18, "end": 62},
-         {"id": "c93e5f7b22a4d168", "start": 50, "end": 76}],
+         {"id": "b82d4e6a91c3f057", "start": 18, "end": 62,
+          "model": "demo-fast", "effort": "low"},
+         {"id": "c93e5f7b22a4d168", "start": 50, "end": 76,
+          "model": "demo-large", "effort": "high"}],
         ("success", 80), checks=[("unit", 0, 66), ("lint", 0, 70)],
         mutations=[22, 40, 55, 61], route={"mode": "consider-parallel", "max_agents": 3,
                                           "selected_count": 1, "latency_ms": 18},
@@ -1000,7 +1098,8 @@ def _demo_data(profile: str = "ai") -> tuple[dict[str, tuple[dict, dict]], dict]
     add(run_ids["unverified"], "codex", 1500,
         [{"id": "d04f6a8c33b5e279", "start": 0, "end": 64,
           "native_hash": _demo_hash(profile, "unverified-0")},
-         {"id": "e15a7b9d44c6f380", "start": 22, "end": 81}],
+         {"id": "e15a7b9d44c6f380", "start": 22, "end": 81,
+          "model": "demo-large", "effort": "high"}],
         ("success", 84), checks=[("unit", 1, 70)], mutations=[18, 44],
         route={"mode": "single", "max_agents": 1, "selected_count": 0, "latency_ms": 9})
     add(run_ids["incomplete"], "antigravity", 100,
@@ -1011,7 +1110,8 @@ def _demo_data(profile: str = "ai") -> tuple[dict[str, tuple[dict, dict]], dict]
     add(run_ids["failed"], "cursor", 7200,
         [{"id": "073c9d1f66e815a2", "start": 0, "end": 51,
           "native_hash": _demo_hash(profile, "failed-0")},
-         {"id": "184d0e2a77f926b3", "start": 14, "end": 73}],
+         {"id": "184d0e2a77f926b3", "start": 14, "end": 73,
+          "model": "demo-fast", "effort": "low"}],
         ("failed", 76), checks=[("unit", 2, 74)], mutations=[12, 39, 65])
 
     def task(task_id, role, objective, state, dependencies, read_scope, write_scope,
@@ -2654,9 +2754,24 @@ class Catalog:
         if entry.error:
             raise DashboardError(entry.error)
         state = self.project_state(project_id)
+        if entry.store.demo:
+            # Synthetic only: no registry, gateway or task file is read (root None).
+            payload = office_model.build_office(
+                {**entry.project, "root": None}, state, bindings=self.bindings(project_id),
+                detail_provider=entry.store.detail, worker_models=_demo_worker_models(),
+                gateway_live=True)
+            if project_id == self.default_id:
+                delegated = [item for item in (
+                    office_model.delegated_item(record, gateway_live=True)
+                    for record in _demo_delegated_records()) if item is not None]
+                payload["delegated_tasks"] = delegated
+                payload["summary"]["delegated"] = len(delegated)
+            return payload
+        root = Path(entry.project["root"])
         return office_model.build_office(
             entry.project, state, bindings=self.bindings(project_id),
-            detail_provider=entry.store.detail)
+            detail_provider=entry.store.detail,
+            worker_models=_worker_models(root), gateway_live=_gateway_live(root))
 
     def inspector(self, project_id: str, agent_definition_id: str) -> dict:
         if office_model is None:
@@ -2665,11 +2780,13 @@ class Catalog:
         if entry.error:
             raise DashboardError(entry.error)
         state = self.project_state(project_id)
+        worker_models = (_demo_worker_models() if entry.store.demo
+                         else _worker_models(Path(entry.project["root"])))
         try:
             payload = office_model.build_inspector(
                 entry.project, agent_definition_id, state,
                 bindings=self.bindings(project_id),
-                detail_provider=entry.store.detail)
+                detail_provider=entry.store.detail, worker_models=worker_models)
         except office_model.OfficeModelError as exc:
             raise DashboardError(str(exc)) from exc
         # Task and evidence already come from the office model. Add the

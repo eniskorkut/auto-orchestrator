@@ -2603,6 +2603,7 @@
         onInspect: (agent, trigger) => openAgentInspector(agent, trigger),
         onInspectSession: (session, trigger) => openUnlinkedInspector(session, trigger),
         onInspectManaged: (managed, trigger) => openManagedInspector(managed, trigger),
+        onInspectDelegated: (task, trigger) => openDelegatedInspector(task, trigger),
         onTrigger: (element) => { state.inspector.trigger = element; },
         onMove: (key, delta) => moveDesk(key, delta),
         onRetry: () => loadOffice({ force: true }),
@@ -4086,6 +4087,11 @@
       run_id: details.run_id || managed.run_id,
       task_id: details.task_id || managed.task_id,
     }, trigger);
+  }
+
+  function openDelegatedInspector(task, trigger) {
+    if (!task || typeof task !== 'object') return;
+    openUnlinkedInspector({ ...task, delegated: true, managed: false }, trigger);
   }
 
   function openUnlinkedInspector(session, trigger) {

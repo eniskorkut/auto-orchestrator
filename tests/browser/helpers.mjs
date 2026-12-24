@@ -67,8 +67,10 @@ export async function officeDebug(page) {
         kind: entry.kind,
         room: entry.room,
         spawnable: entry.spawnable,
-        name: entry.kind === 'agent' ? entry.agent?.name : entry.session?.name,
-        status: entry.kind === 'agent' ? entry.agent?.status : entry.session?.status,
+        name: entry.kind === 'agent' ? entry.agent?.name
+          : entry.kind === 'delegated' ? entry.task?.name : entry.session?.name,
+        status: entry.kind === 'agent' ? entry.agent?.status
+          : entry.kind === 'delegated' ? entry.task?.status : entry.session?.status,
         roomSource: entry.kind === 'agent' ? entry.agent?.room_source : null,
         sessionKey: entry.kind === 'agent' ? entry.agent?.session_key : entry.session?.session_key,
       })),

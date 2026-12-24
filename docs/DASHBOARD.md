@@ -220,6 +220,18 @@ Each request shows the agent, the project root, the reason in plain words, the f
 
 The dashboard reads the gateway state from the home directory the gateway wrote and contacts it only when the recorded process is alive and the recorded URL is a loopback `http://` address. With no running gateway the panel shows an empty state. `--demo` never contacts a gateway.
 
+## Model and effort on workers
+
+Each worker in the Office shows a model and effort line with a label that says where the value came from:
+
+- **recorded**: read from evidence. A native Codex or Claude Code subagent that has stopped shows the model and effort from its own transcript. A delegated task shows the model in its gateway task file. A managed session shows the model stored in its Supervisor record.
+- **configured**: the Worker setting from the model registry (`models.toml`). It is a setting, not proof of what ran. A worker that is still working can show it when no recorded value exists. An agent definition's own model is also shown as configured.
+- **none**: nothing is known, so the line shows no model. An old run never shows today's setting.
+
+The dashboard never guesses a model and never runs a CLI to find one. OpenCode, Cursor and Antigravity native subagents do not record a model, so their workers show a configured value or none.
+
+**Delegated tasks** are the jobs sent through the local A2A gateway. The gateway writes one file per task under `.auto-orchestrator/a2a/tasks/`. The Office lists the newest 20 as delegated tasks, in the lobby, with no map position. The dashboard reads only the id, state, timestamp, role, platform, model and effort from each file, never the prompt, history, artifacts or message text. A task that is still running shows as working only while the gateway for this project is alive; otherwise it shows as unknown.
+
 ## Privacy and security model
 
 The dashboard is local by construction:

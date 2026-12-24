@@ -5,6 +5,7 @@ import json
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from tools.dashboard import Store
@@ -17,6 +18,7 @@ from tools.event_model import (
 )
 from tools.office_model import (
     DISPATCHING_DETAIL,
+    delegated_item,
     NO_BINDING_DETAIL,
     ROLE_ROOMS,
     STALE_DETAIL,
@@ -122,7 +124,7 @@ class OfficeStatusTests(OfficeTestCase):
         self.assertIsNone(entry["current"]["run_id"])
         self.assertEqual(office["summary"], {"agents": 1, "working": 0, "unknown": 1,
                                              "completed": 0, "unlinked": 0,
-                                             "managed": 0})
+                                             "managed": 0, "delegated": 0})
 
     def test_failed_run_maps_to_failed(self):
         write_run(self.root, "failed-run",
@@ -671,6 +673,244 @@ class EventModelTests(unittest.TestCase):
                          {"check_id": "unit", "exit_code": 0, "passed": True,
                           "source": "native-tool"})
         self.assertNotIn("SECRET", json.dumps(normalized))
+
+
+def rooted(root: Path, *agents) -> dict:
+    value = project(*agents)
+    value["root"] = str(root)
+    return value
+
+
+def stamp(offset: float = 0.0) -> str:
+    moment = datetime.fromtimestamp(time.time() + offset, timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def task_record(task_id: str, state: str, *, role: str = "implementer",
+                platform: str = "codex", model=None, effort=None, offset: float = 0.0,
+                prompt: str = "SECRET-DELEGATED-PROMPT") -> dict:
+    return {
+        "id": task_id,
+        "contextId": "ctx-" + task_id,
+        "status": {"state": state, "timestamp": stamp(offset),
+                   "message": {"role": "ROLE_AGENT", "parts": [{"text": prompt}]}},
+        "artifacts": [{"name": "result", "parts": [{"text": prompt}]}],
+        "history": [{"role": "ROLE_USER", "parts": [{"text": prompt}]}],
+        "metadata": {"agentId": None, "platform": platform, "role": role,
+                     "model": model, "effort": effort, "depth": 1, "vaultTaskId": None},
+    }
+
+
+def write_task(root: Path, record, name: str | None = None) -> Path:
+    directory = root / ".auto-orchestrator" / "a2a" / "tasks"
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / (name or f"{record['id']}.json")
+    target.write_text(json.dumps(record), encoding="utf-8")
+    return target
+
+
+class OfficeModelInfoTests(OfficeTestCase):
+    def test_bound_span_model_is_recorded_and_inspector_verifies_it(self):
+        started = time.time() - 60
+        write_run(self.root, "rec-run", [
+            {"event": "start", "platform": "codex", "time": started},
+            {"event": "agent-start", "agent_id": "a1b2c3d4", "native_hash": HASH_A,
+             "time": started + 1},
+            {"event": "agent-stop", "agent_id": "a1b2c3d4", "time": started + 5,
+             "model": "gpt-6-luna", "effort": "max"},
+            {"event": "finish", "status": "success", "verified": False, "time": started + 6},
+        ])
+        store = Store(self.root)
+        bound = [binding(run_id="rec-run", native_hash=HASH_A)]
+        office = build_office(project(agent(model="own-model", effort="low")), store.state(),
+                              bindings=bound, detail_provider=store.detail,
+                              worker_models={"opencode": {"model": "w", "effort": None}})
+        self.assertEqual(office["agents"][0]["model_info"],
+                         {"model": "gpt-6-luna", "effort": "max", "source": "recorded"})
+        inspector = build_inspector(project(agent(model="own-model")), "a_000000000001",
+                                    store.state(), bindings=bound, detail_provider=store.detail)
+        self.assertEqual(inspector["identity"]["verified_model"], "gpt-6-luna")
+        self.assertIsNone(inspector["identity"]["model_note"])
+        self.assertEqual(inspector["agent"]["model_info"]["source"], "recorded")
+
+    def test_unbound_agent_uses_its_own_model_as_configured(self):
+        office = build_office(project(agent(model="own-model", effort="high")),
+                              Store(self.root).state())
+        self.assertEqual(office["agents"][0]["model_info"],
+                         {"model": "own-model", "effort": "high", "source": "configured"})
+
+    def test_working_worker_without_record_shows_setting_only_while_working(self):
+        write_run(self.root, "live-run", [
+            {"event": "start", "platform": "opencode", "time": time.time()},
+            {"event": "agent-start", "agent_id": "a1b2c3d4", "native_hash": HASH_A,
+             "time": time.time()},
+        ])
+        store = Store(self.root)
+        bound = [binding(run_id="live-run", native_hash=HASH_A)]
+        setting = {"opencode": {"model": "w-model", "effort": "low"}}
+        working = build_office(project(agent()), store.state(), bindings=bound,
+                               detail_provider=store.detail, worker_models=setting)
+        self.assertEqual(working["agents"][0]["status"], "working")
+        self.assertEqual(working["agents"][0]["model_info"],
+                         {"model": "w-model", "effort": "low", "source": "configured"})
+        no_setting = build_office(project(agent()), store.state(), bindings=bound,
+                                  detail_provider=store.detail)
+        self.assertEqual(no_setting["agents"][0]["model_info"],
+                         {"model": None, "effort": None, "source": "none"})
+
+    def test_finished_worker_without_record_never_gets_today_setting(self):
+        write_run(self.root, "old-run", terminal_run(time.time() - 300, "success", HASH_A))
+        store = Store(self.root)
+        office = build_office(project(agent()), store.state(),
+                              bindings=[binding(run_id="old-run", native_hash=HASH_A)],
+                              detail_provider=store.detail,
+                              worker_models={"opencode": {"model": "w-model", "effort": None}})
+        self.assertEqual(office["agents"][0]["model_info"],
+                         {"model": None, "effort": None, "source": "none"})
+
+    def test_unlinked_session_branches(self):
+        now = time.time()
+        write_run(self.root, "recorded-unlinked", [
+            {"event": "start", "platform": "codex", "time": now - 70},
+            {"event": "agent-start", "agent_id": "u1u1u1u1", "native_hash": HASH_B,
+             "time": now - 69},
+            {"event": "agent-stop", "agent_id": "u1u1u1u1", "time": now - 68,
+             "model": "gpt-6-luna", "effort": "max"},
+            {"event": "finish", "status": "success", "verified": False, "time": now - 67},
+        ])
+        write_run(self.root, "old-unlinked", [
+            {"event": "start", "platform": "opencode", "time": now - 600},
+            {"event": "agent-start", "agent_id": "o2o2o2o2", "native_hash": HASH_C,
+             "time": now - 599},
+            {"event": "agent-stop", "agent_id": "o2o2o2o2", "time": now - 598},
+            {"event": "finish", "status": "success", "verified": False, "time": now - 597},
+        ])
+        write_run(self.root, "live-unlinked", [
+            {"event": "start", "platform": "opencode", "time": now},
+            {"event": "agent-start", "agent_id": "w3w3w3w3", "native_hash": "d" * 64,
+             "time": now},
+        ])
+        store = Store(self.root)
+        setting = {"codex": {"model": "setting-codex", "effort": "low"},
+                   "opencode": {"model": "setting-opencode", "effort": None}}
+        office = build_office(project(), store.state(), bindings=[],
+                              detail_provider=store.detail, worker_models=setting)
+        by_run = {item["run_id"]: item for item in office["unlinked_sessions"]}
+        self.assertEqual(by_run["recorded-unlinked"]["model_info"],
+                         {"model": "gpt-6-luna", "effort": "max", "source": "recorded"})
+        self.assertEqual(by_run["live-unlinked"]["status"], "working")
+        self.assertEqual(by_run["live-unlinked"]["model_info"],
+                         {"model": "setting-opencode", "effort": None, "source": "configured"})
+        self.assertEqual(by_run["old-unlinked"]["model_info"],
+                         {"model": None, "effort": None, "source": "none"})
+
+    def test_registry_agent_without_any_model_is_none(self):
+        office = build_office(project(agent()), Store(self.root).state())
+        self.assertEqual(office["agents"][0]["model_info"],
+                         {"model": None, "effort": None, "source": "none"})
+
+
+class OfficeDelegatedTests(OfficeTestCase):
+    def office(self, **kwargs):
+        return build_office(rooted(self.root, agent()), Store(self.root).state(), **kwargs)
+
+    def test_states_map_to_the_office_vocabulary(self):
+        cases = {
+            "TASK_STATE_COMPLETED": ("completed", "TASK_STATE_COMPLETED"),
+            "TASK_STATE_FAILED": ("failed", "TASK_STATE_FAILED"),
+            "TASK_STATE_REJECTED": ("failed", "TASK_STATE_REJECTED"),
+            "TASK_STATE_CANCELED": ("unknown", "TASK_STATE_CANCELED"),
+        }
+        for index, (state, expected) in enumerate(cases.items()):
+            write_task(self.root, task_record(f"t-{index:08d}-0000-0000-0000-000000000000",
+                                              state, offset=-index))
+        by_state = {item["task_state"]: item for item in self.office(gateway_live=True)["delegated_tasks"]}
+        for state, (status, raw) in cases.items():
+            self.assertEqual(by_state[state]["status"], status)
+            self.assertEqual(by_state[state]["task_state"], raw)
+
+    def test_live_states_are_working_only_while_the_gateway_serves_this_project(self):
+        write_task(self.root, task_record("live-task-0001", "TASK_STATE_WORKING"))
+        write_task(self.root, task_record("live-task-0002", "TASK_STATE_INPUT_REQUIRED", offset=-1))
+        live = self.office(gateway_live=True)["delegated_tasks"]
+        self.assertEqual({item["status"] for item in live}, {"working"})
+        dead = self.office(gateway_live=False)["delegated_tasks"]
+        self.assertEqual({item["status"] for item in dead}, {"unknown"})
+        self.assertEqual({item["status"] for item in self.office()["delegated_tasks"]}, {"unknown"})
+
+    def test_item_shape_model_source_and_privacy(self):
+        write_task(self.root, task_record("abcdef12-3456-7890-abcd-ef1234567890",
+                                          "TASK_STATE_COMPLETED", role="reviewer",
+                                          platform="opencode",
+                                          model="opencode-go/deepseek-v4.1-flash", effort="low"))
+        write_task(self.root, task_record("nomodel00-0000-0000-0000-000000000000",
+                                          "TASK_STATE_COMPLETED", model=None))
+        office = self.office(gateway_live=False)
+        self.assertEqual(office["summary"]["delegated"], 2)
+        item = next(x for x in office["delegated_tasks"] if x["task_id"].startswith("abcdef12"))
+        self.assertEqual(set(item), {"kind", "task_id", "name", "role", "platform", "status",
+                                     "task_state", "last_event_at", "room", "room_source",
+                                     "session_key", "spawnable", "model_info"})
+        self.assertEqual(item["kind"], "delegated")
+        self.assertEqual(item["name"], "reviewer \u00b7 abcdef12")
+        self.assertEqual(item["session_key"], "d:abcdef12-3456-7890-abcd-ef1234567890")
+        self.assertEqual((item["room"], item["room_source"], item["spawnable"]),
+                         ("lobby", "delegated", False))
+        self.assertEqual(item["model_info"], {"model": "opencode-go/deepseek-v4.1-flash",
+                                              "effort": "low", "source": "recorded"})
+        none = next(x for x in office["delegated_tasks"] if x["task_id"].startswith("nomodel00"))
+        self.assertEqual(none["model_info"], {"model": None, "effort": None, "source": "none"})
+        self.assertIsInstance(item["last_event_at"], float)
+        self.assertNotIn("SECRET-DELEGATED-PROMPT", json.dumps(office))
+        self.assertNotIn("history", json.dumps(office["delegated_tasks"]))
+        self.assertNotIn("artifacts", json.dumps(office["delegated_tasks"]))
+
+    def test_malformed_symlink_oversize_and_non_regular_files_are_skipped(self):
+        directory = self.root / ".auto-orchestrator" / "a2a" / "tasks"
+        directory.mkdir(parents=True)
+        write_task(self.root, task_record("good-task-0001", "TASK_STATE_COMPLETED"))
+        (directory / "garbage.json").write_text("{not json", encoding="utf-8")
+        (directory / "list.json").write_text("[1, 2]", encoding="utf-8")
+        (directory / "nostatus.json").write_text(json.dumps({"id": "nostatus-0001"}), encoding="utf-8")
+        bad_state = task_record("bad-state-0001", "TASK_STATE_UNKNOWN_FUTURE")
+        write_task(self.root, bad_state)
+        no_meta = task_record("no-meta-0001", "TASK_STATE_COMPLETED")
+        del no_meta["metadata"]
+        write_task(self.root, no_meta)
+        no_role = task_record("no-role-0001", "TASK_STATE_COMPLETED")
+        no_role["metadata"]["role"] = None
+        write_task(self.root, no_role)
+        bad_id = task_record("x", "TASK_STATE_COMPLETED")
+        bad_id["id"] = "bad/id"
+        write_task(self.root, bad_id, name="bad-id.json")
+        real = self.root / "outside.json"
+        real.write_text(json.dumps(task_record("link-target-0001", "TASK_STATE_COMPLETED")),
+                        encoding="utf-8")
+        (directory / "link-task.json").symlink_to(real)
+        (directory / "folder.json").mkdir()
+        big = task_record("big-task-0001", "TASK_STATE_COMPLETED")
+        big["history"] = [{"text": "x" * (2 * 1024 * 1024 + 10)}]
+        (directory / "big-task-0001.json").write_text(json.dumps(big), encoding="utf-8")
+        ids = [item["task_id"] for item in self.office(gateway_live=False)["delegated_tasks"]]
+        self.assertEqual(ids, ["good-task-0001"])
+
+    def test_at_most_twenty_newest_tasks_by_status_timestamp(self):
+        for index in range(25):
+            write_task(self.root, task_record(f"task-{index:04d}", "TASK_STATE_COMPLETED",
+                                              offset=index))
+        items = self.office(gateway_live=False)["delegated_tasks"]
+        self.assertEqual(len(items), 20)
+        self.assertEqual(items[0]["task_id"], "task-0024")
+        self.assertEqual(items[-1]["task_id"], "task-0005")
+        self.assertEqual(self.office(gateway_live=False)["summary"]["delegated"], 20)
+
+    def test_missing_or_unreadable_directory_gives_an_empty_list(self):
+        self.assertEqual(self.office()["delegated_tasks"], [])
+        self.assertEqual(build_office(project(agent()), Store(self.root).state())["delegated_tasks"], [])
+
+    def test_delegated_item_helper_rejects_non_records(self):
+        self.assertIsNone(delegated_item(None, gateway_live=True))
+        self.assertIsNone(delegated_item({"id": 5}, gateway_live=True))
 
 
 if __name__ == "__main__":

@@ -14,8 +14,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
+import stat
+from datetime import datetime, timezone
 from pathlib import Path
 
 try:
@@ -27,6 +30,14 @@ except ModuleNotFoundError:
         owner_alive = None
         read_json = None
         read_recovery_state = None
+
+try:
+    from tools import a2a_protocol
+except ModuleNotFoundError:  # Running as ``python tools/office_model.py``.
+    try:
+        import a2a_protocol
+    except ModuleNotFoundError:  # pragma: no cover
+        a2a_protocol = None
 
 try:
     from tools.event_model import EventModelError, normalize_run_event
@@ -76,6 +87,13 @@ TERMINAL_REASON = ("No authenticated live terminal stream is attached. "
 MAX_EVENTS = 50
 MAX_UNLINKED = 50
 MAX_UNLINKED_RUNS = 10
+MAX_DELEGATED = 20
+DELEGATED_CANDIDATES = 100  # newest task files by mtime; the rest are never opened
+DELEGATED_FILE_LIMIT = 2 * 1024 * 1024
+MODEL_LIMIT = 128
+EFFORT_LIMIT = 32
+ROLE_LIMIT = 40
+MODEL_SOURCES = ("recorded", "configured", "none")
 
 
 class OfficeModelError(ValueError):
@@ -411,8 +429,60 @@ def _evaluate_binding(binding: dict, state: dict, supervisor: dict,
     return entry, context
 
 
+def _text_value(value, limit: int) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()[:limit]
+        return text or None
+    return None
+
+
+def _model_info(model, effort, source: str) -> dict:
+    """Model and effort with an honest source: recorded, configured or none.
+
+    ``recorded`` is read from evidence; ``configured`` is a setting that may
+    not have been used by this run; ``none`` means nothing is known.
+    """
+    model_text = _text_value(model, MODEL_LIMIT)
+    if model_text is None:
+        return {"model": None, "effort": None, "source": "none"}
+    return {"model": model_text, "effort": _text_value(effort, EFFORT_LIMIT),
+            "source": source}
+
+
+def _worker_setting(worker_models, platform) -> tuple[str, str | None] | None:
+    if not isinstance(worker_models, dict) or not isinstance(platform, str):
+        return None
+    item = worker_models.get(platform)
+    if not isinstance(item, dict):
+        return None
+    model = _text_value(item.get("model"), MODEL_LIMIT)
+    if model is None:
+        return None
+    return model, _text_value(item.get("effort"), EFFORT_LIMIT)
+
+
+def _agent_model_info(agent: dict, span, status: str, worker_models) -> dict:
+    if isinstance(span, dict) and _text_value(span.get("model"), MODEL_LIMIT):
+        return _model_info(span.get("model"), span.get("effort"), "recorded")
+    if _text_value(agent.get("model"), MODEL_LIMIT):
+        return _model_info(agent.get("model"), agent.get("effort"), "configured")
+    setting = _worker_setting(worker_models, agent.get("platform")) if status == "working" else None
+    if setting is not None:
+        return _model_info(setting[0], setting[1], "configured")
+    return _model_info(None, None, "none")
+
+
+def _unlinked_model_info(span: dict, platform, item_status: str, worker_models) -> dict:
+    if _text_value(span.get("model"), MODEL_LIMIT):
+        return _model_info(span.get("model"), span.get("effort"), "recorded")
+    setting = _worker_setting(worker_models, platform) if item_status == "working" else None
+    if setting is not None:
+        return _model_info(setting[0], setting[1], "configured")
+    return _model_info(None, None, "none")
+
+
 def _agent_entry(agent: dict, binding: dict | None, state: dict,
-                 supervisor: dict, detail_provider) -> dict:
+                 supervisor: dict, detail_provider, worker_models=None) -> dict:
     base = {
         "agent_definition_id": agent.get("agent_definition_id"),
         "name": agent.get("name"),
@@ -429,11 +499,14 @@ def _agent_entry(agent: dict, binding: dict | None, state: dict,
         "room_source": "unassigned",
         "session_key": None,
         "spawnable": False,
+        "model_info": _model_info(None, None, "none"),
     }
     task = None
+    span = None
     if binding is not None:
         evaluated, context = _evaluate_binding(binding, state, supervisor, detail_provider)
         task = context["task"]
+        span = context["span"]
         base.update({
             "status": evaluated["status"],
             "status_label": evaluated["status_label"],
@@ -444,12 +517,18 @@ def _agent_entry(agent: dict, binding: dict | None, state: dict,
         base["session_key"] = _session_key(binding)
         base["spawnable"] = base["session_key"] is not None
     base["room"], base["room_source"] = _room_assignment(agent, task)
+    base["model_info"] = _agent_model_info(agent, span, base["status"], worker_models)
     return base
 
 
 def build_office(project: dict, state: dict, *, bindings=None,
-                 detail_provider=None) -> dict:
-    """Build the office payload from registry agents and explicit evidence."""
+                 detail_provider=None, worker_models=None, gateway_live=None) -> dict:
+    """Build the office payload from registry agents and explicit evidence.
+
+    ``worker_models`` maps platform to ``{"model", "effort"}`` for the Worker
+    (subagent) setting. ``gateway_live`` is True only when the gateway that
+    serves this project is running. Every item carries ``model_info``.
+    """
     if not isinstance(project, dict):
         raise OfficeModelError("Project metadata is required")
     supervisor = _supervisor_tasks(state)
@@ -463,10 +542,13 @@ def build_office(project: dict, state: dict, *, bindings=None,
     agents = []
     for agent in _project_agents(project):
         agents.append(_agent_entry(agent, bindings_by_agent.get(
-            agent["agent_definition_id"]), state, supervisor, detail_provider))
+            agent["agent_definition_id"]), state, supervisor, detail_provider,
+            worker_models))
 
-    unlinked = _unlinked_sessions(project, state, bindings_by_agent, detail_provider)
+    unlinked = _unlinked_sessions(project, state, bindings_by_agent, detail_provider,
+                                  worker_models)
     managed = _managed_sessions(project)
+    delegated = _delegated_tasks(project.get("root"), gateway_live is True)
     summary = {
         "agents": len(agents),
         "working": sum(entry["status"] == "working" for entry in agents),
@@ -474,6 +556,7 @@ def build_office(project: dict, state: dict, *, bindings=None,
         "completed": sum(entry["status"] == "completed" for entry in agents),
         "unlinked": len(unlinked),
         "managed": len(managed),
+        "delegated": len(delegated),
     }
     return {
         "project_id": project.get("project_id"),
@@ -482,8 +565,136 @@ def build_office(project: dict, state: dict, *, bindings=None,
         "agents": agents,
         "unlinked_sessions": unlinked,
         "managed_sessions": managed,
+        "delegated_tasks": delegated,
         "summary": summary,
     }
+
+
+# -- delegated tasks: gateway task files, read-only ---------------------------------------
+
+_TASK_STATE_MAP = {}
+if a2a_protocol is not None:
+    _TASK_STATE_MAP = {
+        a2a_protocol.TASK_STATE_COMPLETED: "completed",
+        a2a_protocol.TASK_STATE_FAILED: "failed",
+        a2a_protocol.TASK_STATE_REJECTED: "failed",
+        a2a_protocol.TASK_STATE_CANCELED: "unknown",
+        a2a_protocol.TASK_STATE_UNSPECIFIED: "unknown",
+        a2a_protocol.TASK_STATE_SUBMITTED: "live",
+        a2a_protocol.TASK_STATE_WORKING: "live",
+        a2a_protocol.TASK_STATE_INPUT_REQUIRED: "live",
+        a2a_protocol.TASK_STATE_AUTH_REQUIRED: "live",
+    }
+
+
+def _gateway_time(value) -> float | None:
+    """Epoch seconds of a gateway timestamp (``%Y-%m-%dT%H:%M:%S.%fZ``), else None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ")
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc).timestamp()
+
+
+def delegated_item(record, *, gateway_live: bool) -> dict | None:
+    """Office item for one gateway task record, or None when it is malformed.
+
+    Only id, state, timestamp, role, platform and the model/effort metadata are
+    read. The prompt, history, artifacts and status message text are never used.
+    """
+    if not isinstance(record, dict) or not _TASK_STATE_MAP:
+        return None
+    task_id = record.get("id")
+    if not isinstance(task_id, str) or not SAFE_ID.fullmatch(task_id):
+        return None
+    status = record.get("status")
+    if not isinstance(status, dict):
+        return None
+    state = status.get("state")
+    if not isinstance(state, str) or state not in _TASK_STATE_MAP:
+        return None
+    metadata = record.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    role = _text_value(metadata.get("role"), ROLE_LIMIT)
+    platform = _text_value(metadata.get("platform"), ROLE_LIMIT)
+    if role is None or platform is None:
+        return None
+    mapped = _TASK_STATE_MAP[state]
+    if mapped == "live":
+        item_status = "working" if gateway_live else "unknown"
+    else:
+        item_status = mapped
+    model = _text_value(metadata.get("model"), MODEL_LIMIT)
+    return {
+        "kind": "delegated",
+        "task_id": task_id,
+        "name": f"{role} \u00b7 {task_id[:8]}",
+        "role": role,
+        "platform": platform,
+        "status": item_status,
+        "task_state": state,
+        "last_event_at": _gateway_time(status.get("timestamp")),
+        "room": "lobby",
+        "room_source": "delegated",
+        "session_key": f"d:{task_id}",
+        "spawnable": False,
+        "model_info": _model_info(model, metadata.get("effort"),
+                                  "recorded" if model else "none"),
+    }
+
+
+def _read_task_file(path: str) -> dict | None:
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > DELEGATED_FILE_LIMIT:
+            return None
+        with open(path, "rb") as handle:
+            raw = handle.read(DELEGATED_FILE_LIMIT + 1)
+        if len(raw) > DELEGATED_FILE_LIMIT:
+            return None
+        value = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _delegated_tasks(root, gateway_live: bool) -> list[dict]:
+    """Newest delegated tasks from <root>/.auto-orchestrator/a2a/tasks, at most 20.
+
+    Candidates are chosen by mtime first, so a refresh never opens every file.
+    Symlinks, non-regular files, oversize files and bad records are skipped.
+    """
+    if not isinstance(root, str) or not root:
+        return []
+    directory = Path(root) / ".auto-orchestrator" / "a2a" / "tasks"
+    candidates = []
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    candidates.append((info.st_mtime_ns, entry.name, entry.path))
+    except OSError:
+        return []
+    candidates.sort(reverse=True)
+    items = []
+    for _, _, path in candidates[:DELEGATED_CANDIDATES]:
+        item = delegated_item(_read_task_file(path), gateway_live=gateway_live)
+        if item is not None:
+            items.append(item)
+    items.sort(key=lambda item: item["last_event_at"] or 0, reverse=True)
+    return items[:MAX_DELEGATED]
+
 
 
 MANAGED_STATUS = {
@@ -579,6 +790,7 @@ def _managed_sessions(project: dict) -> list[dict]:
             "platform": row["provider"],
             "provider": row["provider"],
             "model": row["model"],
+            "model_info": _model_info(row["model"], None, "recorded"),
             "status": MANAGED_STATUS.get(effective_status, "unknown"),
             "managed_status": effective_status,
             "raw_status": managed_status,
@@ -639,7 +851,7 @@ def _managed_sessions(project: dict) -> list[dict]:
 
 
 def _unlinked_sessions(project: dict, state: dict, bindings: dict,
-                       detail_provider) -> list[dict]:
+                       detail_provider, worker_models=None) -> list[dict]:
     if not callable(detail_provider):
         return []
     runs = _run_summaries(state)
@@ -697,12 +909,14 @@ def _unlinked_sessions(project: dict, state: dict, bindings: dict,
                 item_status = "completed"
             else:
                 item_status = "unknown"
+            platform = run.get("platform", "unknown")
             result.append({
                 "run_id": run_id,
                 "agent_id": agent_id,
                 "native_hash": digest if isinstance(digest, str) else None,
-                "platform": run.get("platform", "unknown"),
+                "platform": platform,
                 "status": item_status,
+                "model_info": _unlinked_model_info(span, platform, item_status, worker_models),
                 "open": opened,
                 "duration": _number(span.get("duration")),
                 "last_event_at": _number(run.get("last_event_at")),
@@ -747,7 +961,7 @@ def _normalised_events(project_id: str, detail: dict | None) -> list[dict]:
 
 
 def build_inspector(project: dict, agent_definition_id: str, state: dict, *,
-                    bindings=None, detail_provider=None) -> dict:
+                    bindings=None, detail_provider=None, worker_models=None) -> dict:
     """Build the inspector payload for one registered agent definition."""
     if not isinstance(project, dict):
         raise OfficeModelError("Project metadata is required")
@@ -760,13 +974,15 @@ def build_inspector(project: dict, agent_definition_id: str, state: dict, *,
         raise OfficeModelError("Unknown agent definition")
     supervisor = _supervisor_tasks(state)
     binding = _bindings_map(bindings).get(agent_definition_id)
-    entry = _agent_entry(agent, binding, state, supervisor, detail_provider)
+    entry = _agent_entry(agent, binding, state, supervisor, detail_provider, worker_models)
     context = {"run": None, "task": None, "span": None, "detail": None}
     if binding is not None:
         _, context = _evaluate_binding(binding, state, supervisor, detail_provider)
     run = context["run"]
     task = context["task"]
+    span = context["span"]
     detail = context["detail"]
+    span_model = _text_value(span.get("model"), MODEL_LIMIT) if isinstance(span, dict) else None
 
     task_summary = None
     if isinstance(task, dict):
@@ -836,13 +1052,14 @@ def build_inspector(project: dict, agent_definition_id: str, state: dict, *,
             "room_source": entry["room_source"],
             "session_key": entry["session_key"],
             "spawnable": entry["spawnable"],
+            "model_info": entry["model_info"],
         },
         "binding": binding,
         "task": task_summary,
         "identity": {
             "platform": entry["current"].get("platform"),
-            "verified_model": None,
-            "model_note": "Model is not attested by run telemetry",
+            "verified_model": span_model,
+            "model_note": None if span_model else "Model is not attested by run telemetry",
             "native_session": (binding.get("session_id")
                                if isinstance(binding, dict) else None),
         },

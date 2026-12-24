@@ -12,6 +12,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 SAFE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$')
+# Optional model/effort recorded only on agent-stop. Invalid values are dropped, never raised.
+MODEL_TEXT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/\[\]@+-]{0,127}$')
+EFFORT_TEXT = re.compile(r'^[a-z][a-z0-9_-]{0,31}$')
 EVENTS = {'start','route','agent-start','agent-stop','check','mutation','verified','finish','diagnostic'}
 DIAGNOSTIC_REASONS = {'session_ownership_lost','session_deleted_without_terminal',
                       'event_stream_closed','event_stream_error','plugin_unloaded'}
@@ -64,7 +67,8 @@ def load_events(path: Path) -> list[dict]:
 def append_event(root: Path, run_id: str, event: str, *, platform: str | None = None, agent_id: str | None = None,
                  status: str | None = None, verified: bool = False, at: float | None = None,
                  check_id: str | None = None, exit_code: int | None = None,
-                 source: str | None = None, policy_hash: str | None = None) -> None:
+                 source: str | None = None, policy_hash: str | None = None,
+                 model: str | None = None, effort: str | None = None) -> None:
     if event not in EVENTS:
         raise EventError('Unsupported event')
     if agent_id is not None:
@@ -82,6 +86,12 @@ def append_event(root: Path, run_id: str, event: str, *, platform: str | None = 
         if not agent_id:
             raise EventError('Agent ID required')
         payload['agent_id'] = agent_id
+        if event == 'agent-stop':
+            # Advisory evidence from the native transcript; an invalid value is dropped silently.
+            if isinstance(model, str) and MODEL_TEXT.fullmatch(model):
+                payload['model'] = model
+            if isinstance(effort, str) and EFFORT_TEXT.fullmatch(effort):
+                payload['effort'] = effort
     elif event == 'check':
         if not check_id or not SAFE_ID.fullmatch(check_id) or type(exit_code) is not int or source != 'native-tool':
             raise EventError('Check requires ID, native source and integer exit code')

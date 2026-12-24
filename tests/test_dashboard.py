@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import os
 import tempfile
 import threading
 import time
@@ -10,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tools import dashboard
 from tools.dashboard import Catalog, DashboardServer, Store
 from tools.supervisor import Supervisor
 
@@ -333,6 +335,100 @@ class DashboardHTTPTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertIn(b"Evidence Console", body)
         self.assertIn(b"/assets/app.js", body)
+
+
+class DashboardModelInfoTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        now = time.time()
+        write_run(self.root, "model-run", [
+            {"event": "start", "platform": "codex", "time": now - 30},
+            {"event": "agent-start", "agent_id": "aaaa1111", "time": now - 29},
+            {"event": "agent-stop", "agent_id": "aaaa1111", "time": now - 20,
+             "model": "gpt-6-luna", "effort": "max"},
+            {"event": "agent-start", "agent_id": "bbbb2222", "time": now - 19},
+            {"event": "agent-stop", "agent_id": "bbbb2222", "time": now - 10},
+            {"event": "agent-start", "agent_id": "cccc3333", "time": now - 9},
+            {"event": "finish", "status": "success", "verified": False, "time": now - 5},
+        ])
+
+    def test_span_carries_model_and_effort_only_when_recorded(self):
+        detail = Store(self.root).detail("model-run")
+        spans = {span["id"]: span for span in detail["agents"]}
+        self.assertEqual(spans["aaaa1111"]["model"], "gpt-6-luna")
+        self.assertEqual(spans["aaaa1111"]["effort"], "max")
+        self.assertIsNone(spans["bbbb2222"]["model"])
+        self.assertIsNone(spans["bbbb2222"]["effort"])
+        self.assertTrue(spans["cccc3333"]["open"])
+        self.assertIsNone(spans["cccc3333"]["model"])
+
+    def test_refresh_signature_changes_when_a_delegated_task_file_changes(self):
+        store = Store(self.root)
+        before = store.fingerprint()
+        self.assertEqual(before, store.fingerprint())
+        directory = self.root / ".auto-orchestrator" / "a2a" / "tasks"
+        directory.mkdir(parents=True)
+        (directory / "t1.json").write_text("{}", encoding="utf-8")
+        after_add = store.fingerprint()
+        self.assertNotEqual(before, after_add)
+        os.utime(directory / "t1.json", ns=(1_000_000_000, 2_000_000_000))
+        self.assertNotEqual(after_add, store.fingerprint())
+
+    def test_gateway_is_live_only_when_it_serves_this_root_and_is_running(self):
+        other = self.root / "other"
+        other.mkdir()
+        fake = mock.Mock()
+        with mock.patch.object(dashboard, "a2a_protocol", fake):
+            fake.read_state.return_value = {"root": str(other)}
+            fake.discover.return_value = {"url": "x", "token": "t"}
+            self.assertFalse(dashboard._gateway_live(self.root))
+            fake.read_state.return_value = {"root": str(self.root)}
+            fake.discover.return_value = None
+            self.assertFalse(dashboard._gateway_live(self.root))
+            fake.discover.return_value = {"url": "x", "token": "t"}
+            self.assertTrue(dashboard._gateway_live(self.root))
+            fake.read_state.side_effect = OSError("boom")
+            self.assertFalse(dashboard._gateway_live(self.root))
+
+    def test_live_office_uses_registry_setting_and_gateway_state(self):
+        catalog = Catalog.from_store(Store(self.root))
+        directory = self.root / ".auto-orchestrator" / "a2a" / "tasks"
+        directory.mkdir(parents=True)
+        record = {"id": "live-task-0001", "status": {"state": "TASK_STATE_WORKING",
+                  "timestamp": "2026-12-24T10:00:00.000000Z"},
+                  "metadata": {"platform": "codex", "role": "implementer", "model": None,
+                               "effort": None}}
+        (directory / "live-task-0001.json").write_text(json.dumps(record), encoding="utf-8")
+        setting = {"codex": {"model": "setting-codex", "effort": "low"}}
+        with mock.patch.object(dashboard, "_worker_models", return_value=setting), \
+                mock.patch.object(dashboard, "_gateway_live", return_value=True):
+            office = catalog.office(catalog.default_id)
+        self.assertEqual(office["delegated_tasks"][0]["status"], "working")
+        self.assertEqual(office["delegated_tasks"][0]["model_info"]["source"], "none")
+        self.assertEqual(office["summary"]["delegated"], 1)
+        with mock.patch.object(dashboard, "_worker_models", return_value=setting), \
+                mock.patch.object(dashboard, "_gateway_live", return_value=False):
+            office = catalog.office(catalog.default_id)
+        self.assertEqual(office["delegated_tasks"][0]["status"], "unknown")
+
+    def test_demo_office_is_synthetic_and_never_reads_registry_or_gateway(self):
+        catalog = dashboard._demo_catalog()
+        project_id = catalog.default_id
+        with mock.patch.object(dashboard, "_worker_models", side_effect=AssertionError("read")), \
+                mock.patch.object(dashboard, "_gateway_live", side_effect=AssertionError("read")):
+            office = catalog.office(project_id)
+        self.assertEqual(sorted(item["status"] for item in office["delegated_tasks"]),
+                         ["completed", "working"])
+        self.assertEqual(office["summary"]["delegated"], 2)
+        done = next(item for item in office["delegated_tasks"] if item["status"] == "completed")
+        self.assertEqual(done["model_info"]["source"], "recorded")
+        self.assertEqual(done["model_info"]["model"], "demo-fast")
+        detail = catalog.project_detail(project_id, "demo-verified")
+        stopped = [span for span in detail["agents"] if not span["open"]]
+        self.assertTrue(any(span["model"] == "demo-fast" and span["effort"] == "low" for span in stopped))
+        self.assertTrue(any(span["model"] is None for span in stopped))
 
 
 if __name__ == "__main__":

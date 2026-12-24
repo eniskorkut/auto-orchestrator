@@ -102,6 +102,7 @@ Cursor have no external managed-session integration in this version.
 - `SubagentStart` and `SubagentStop` can carry `agent_id`, but only when project hooks are enabled, trusted and actually executed.
 - The Supervisor accepts a stop only as part of a matching start + stop pair for the same ID. A stop without an observed start is rejected. Hooks that never fire leave the task reserved.
 - Raw native IDs are hashed before persistence; telemetry contains status, opaque IDs and timestamps.
+- On `SubagentStop` the model and effort are read from the subagent's own rollout (`agent_transcript_path`, the last `turn_context`) and stored on the stop event. The path and other transcript content are not stored. Not verified live: the rollout format was checked on one machine only.
 - No external spawn, cancel, background-child completion, resume or terminal stream is established.
 
 ### OpenCode V2
@@ -109,6 +110,7 @@ Cursor have no external managed-session integration in this version.
 **Evidence source:** `adapters/opencode-v2/auto_orchestrator.js` observes the native `subagent` tool and session events in-process; `tests/js/test_opencode.mjs` simulates the event shapes; the README records V6/V6.1 field-test limits.
 
 - Foreground native subagent tool begin/end can be matched by tool-call ID.
+- Native subagents do not record a model. The Office shows a configured Worker value or none.
 - A background `subagent` call returns as soon as dispatch is acknowledged. That return is **not** child completion, and no authoritative background stop is established. Treating it as a stop would fabricate evidence.
 - The plugin receives an in-process event stream. The stream is not exposed to the dashboard or an external orchestrator, and an interrupted stream is retained as incomplete evidence rather than repaired.
 - The plugin must be loaded by the installed Desktop build. A passing mock test does not prove that it loaded.
@@ -119,6 +121,7 @@ Cursor have no external managed-session integration in this version.
 
 - `SessionStart` and `Stop` identify a conversation, not an individual child.
 - `PreToolUse`/`PostToolUse` measure `invoke_subagent` dispatch. They do not prove which child started or stopped, and are never used as per-child completion evidence.
+- Native subagents do not record a model. The Office shows a configured Worker value or none.
 - Multi-workspace sessions are ambiguous; the bridge refuses to guess a project root.
 - Antigravity therefore cannot release a native-supervised task on its documented hooks.
 
@@ -129,6 +132,7 @@ Cursor have no external managed-session integration in this version.
 - `subagentStart` documents `subagent_id`, so start identity is reliable.
 - The documented `subagentStop` payload may omit the ID, and some Cursor versions do not fire a stop for background subagents. Identity is therefore `start-only`, and start/stop proof is `conditional` on an exact matching stop ID.
 - An unmatched stop, a different ID, or a stop with no ID leaves the task reserved. Task text, subagent type and transcript paths are never used to guess identity.
+- Native subagents do not record a model. The Office shows a configured Worker value or none.
 - User-level Cursor hooks are intentionally not enabled by the global installer because their stdin does not attest a workspace. Project-local hooks are required for observation.
 
 ### Claude Code
@@ -137,7 +141,8 @@ Cursor have no external managed-session integration in this version.
 
 - `SubagentStart` and `SubagentStop` carry `agent_id`. A stop counts only when a start with the same id was recorded in the same run. A stop with no start creates no run.
 - `SessionEnd` closes the run. `Stop` is not used, because it can fire while background subagents still run.
-- Stored: opaque hashed ids, times and platform. Not stored: prompts, messages, transcript paths or the agent type.
+- Stored: opaque hashed ids, times, platform, and on stop the model and effort from the subagent transcript (the last assistant line with a real model). Not stored: prompts, messages, transcript paths or the agent type.
+- The model and effort lines are read from the transcript format seen on one machine. They are not verified live on other Claude Code versions.
 - Two live sessions (Claude Code 2.1.355, Windows, 2026-12-22) recorded subagent start and stop and the session end. In the second, watched through the Office API, the subagent was `working` while it ran, `unknown` after its stop and `completed` after the session end. A stop is not proof of success.
 - Not tested live: other Claude Code versions or platforms, background subagents beyond that session, native spawn or cancel.
 

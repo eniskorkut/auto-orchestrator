@@ -102,4 +102,110 @@ class HookTests(unittest.TestCase):
         self.assertIn('Stop',antigravity['auto-orchestrator'])
         self.assertNotIn('SubagentStart',antigravity['auto-orchestrator'])
 
+class CodexTranscriptModelTests(unittest.TestCase):
+    """SubagentStop reads model and effort from the subagent rollout, never from the payload."""
+
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.project=Path(self.tmp.name)
+        self.transcripts=tempfile.TemporaryDirectory()
+        self.addCleanup(self.transcripts.cleanup)
+        self.dir=Path(self.transcripts.name)
+        self.base={'session_id':'codex-session','turn_id':'codex-turn'}
+        self.run=opaque('codex','codex-session','codex-turn')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def send(self,payload):
+        command=[sys.executable,str(ROOT/'tools/hook_bridge.py'),'codex','--root',str(self.project)]
+        r=subprocess.run(command,input=json.dumps(payload),text=True,capture_output=True,timeout=5)
+        self.assertEqual(r.returncode,0,r.stderr)
+        return json.loads(r.stdout) if r.stdout.strip() else {}
+
+    def rollout(self,lines,name='rollout-secret-name.jsonl'):
+        path=self.dir/name
+        path.write_text(''.join(json.dumps(line)+'\n' for line in lines),encoding='utf-8')
+        return path
+
+    def stop_with(self,transcript,agent='child-A'):
+        self.send({**self.base,'hook_event_name':'UserPromptSubmit','prompt':'SECRET-XYZ'})
+        self.send({**self.base,'hook_event_name':'SubagentStart','agent_id':agent})
+        self.send({**self.base,'hook_event_name':'SubagentStop','agent_id':agent,
+                   'agent_transcript_path':str(transcript),'model':'session-model'})
+        stops=[e for e in load_events(path_for(self.project,self.run)) if e['event']=='agent-stop']
+        self.assertEqual(len(stops),1)
+        return stops[0]
+
+    def meta(self,ident):
+        return {'type':'session_meta','payload':{'id':ident}}
+
+    def context(self,model,effort):
+        return {'type':'turn_context','payload':{'model':model,'effort':effort}}
+
+    def test_last_turn_context_wins_and_nothing_private_is_stored(self):
+        path=self.rollout([self.meta('child-A'),self.context('gpt-5-old','low'),
+                           {'type':'user','payload':{'text':'SECRET-XYZ'}},
+                           self.context('gpt-6-luna','max')])
+        stop=self.stop_with(path)
+        self.assertEqual(stop['model'],'gpt-6-luna')
+        self.assertEqual(stop['effort'],'max')
+        log=path_for(self.project,self.run).read_text()
+        self.assertNotIn('SECRET-XYZ',log)
+        self.assertNotIn('rollout-secret-name',log)
+        self.assertNotIn('session-model',log)
+        for file in (self.project/'.auto-orchestrator').rglob('*'):
+            if file.is_file():
+                self.assertNotIn('SECRET-XYZ',file.read_text(errors='ignore'))
+                self.assertNotIn('rollout-secret-name',file.read_text(errors='ignore'))
+
+    def test_session_id_mismatch_ignores_the_file(self):
+        path=self.rollout([self.meta('someone-else'),self.context('gpt-6-luna','max')])
+        stop=self.stop_with(path)
+        self.assertNotIn('model',stop)
+        self.assertNotIn('effort',stop)
+
+    def test_symlink_missing_wrong_suffix_and_garbage_give_no_model(self):
+        real=self.rollout([self.meta('child-A'),self.context('gpt-6-luna','max')])
+        link=self.dir/'link.jsonl'
+        link.symlink_to(real)
+        self.assertNotIn('model',self.stop_with(link))
+        self.tmp.cleanup()
+        self.tmp=tempfile.TemporaryDirectory()
+        self.project=Path(self.tmp.name)
+        self.run=opaque('codex','codex-session','codex-turn')
+        self.assertNotIn('model',self.stop_with(self.dir/'missing.jsonl'))
+        self.tmp.cleanup()
+        self.tmp=tempfile.TemporaryDirectory()
+        self.project=Path(self.tmp.name)
+        self.run=opaque('codex','codex-session','codex-turn')
+        txt=self.dir/'rollout.txt'
+        txt.write_text(json.dumps(self.context('gpt-6-luna','max')))
+        self.assertNotIn('model',self.stop_with(txt))
+        self.tmp.cleanup()
+        self.tmp=tempfile.TemporaryDirectory()
+        self.project=Path(self.tmp.name)
+        self.run=opaque('codex','codex-session','codex-turn')
+        garbage=self.dir/'garbage.jsonl'
+        garbage.write_bytes(b'\xff\xfe{not json\n[1,2]\n')
+        stop=self.stop_with(garbage)
+        self.assertNotIn('model',stop)
+
+    def test_big_rollout_reads_only_the_first_and_last_window(self):
+        filler=json.dumps({'type':'response_item','payload':'x'*4096})+'\n'
+        head=json.dumps(self.meta('child-A'))+'\n'+json.dumps(self.context('early-model','low'))+'\n'
+        tail=json.dumps(self.context('gpt-6-luna','max'))+'\n'
+        middle=(filler*((9*1024*1024)//len(filler)))
+        path=self.dir/'big.jsonl'
+        path.write_text(head+middle+tail,encoding='utf-8')
+        self.assertGreater(path.stat().st_size,8*1024*1024)
+        stop=self.stop_with(path)
+        self.assertEqual(stop['model'],'gpt-6-luna')
+        self.assertEqual(stop['effort'],'max')
+
+    def test_session_model_in_payload_is_never_used(self):
+        path=self.rollout([self.meta('child-A')])
+        self.assertNotIn('model',self.stop_with(path))
+
+
 if __name__=='__main__': unittest.main()

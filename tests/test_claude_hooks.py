@@ -236,5 +236,71 @@ class OfficeAndPlatformTests(unittest.TestCase):
             self.assertEqual(load_events(path_for(Path(tmp), 'perf-claude'))[0]['platform'], 'claude')
 
 
+class ClaudeTranscriptModelTests(unittest.TestCase):
+    """SubagentStop reads model and effort from the subagent transcript, never from the payload."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.project = Path(self.tmp.name)
+        self.transcripts = tempfile.TemporaryDirectory()
+        self.addCleanup(self.transcripts.cleanup)
+        self.dir = Path(self.transcripts.name)
+
+    def send(self, payload):
+        r = subprocess.run([PY, BRIDGE, 'claude', '--root', str(self.project)],
+                           input=json.dumps(payload), text=True, capture_output=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, '')
+
+    def run_files(self):
+        return sorted((self.project / '.auto-orchestrator' / 'runs').glob('*.jsonl'))
+
+    def events(self, run):
+        return load_events(path_for(self.project, run))
+
+    def transcript(self, lines, name='agent-secret-transcript.jsonl'):
+        path = self.dir / name
+        path.write_text(''.join(json.dumps(line) + '\n' for line in lines), encoding='utf-8')
+        return path
+
+    def stop_after(self, transcript, session='claude-session-m', agent='agent-m'):
+        self.send({'hook_event_name': 'SessionStart', 'session_id': session})
+        self.send({'hook_event_name': 'SubagentStart', 'session_id': session, 'agent_id': agent})
+        self.send({'hook_event_name': 'SubagentStop', 'session_id': session, 'agent_id': agent,
+                   'agent_transcript_path': str(transcript), 'model': 'payload-model',
+                   'prompt': SECRET})
+        stops = [e for e in self.events(self.run_files()[0].stem) if e['event'] == 'agent-stop']
+        self.assertEqual(len(stops), 1)
+        return stops[0]
+
+    def assistant(self, agent, model, effort='medium'):
+        return {'type': 'assistant', 'isSidechain': True, 'agentId': agent, 'effort': effort,
+                'message': {'model': model}}
+
+    def test_last_real_model_of_this_agent_wins_and_private_text_stays_out(self):
+        path = self.transcript([
+            {'type': 'user', 'agentId': 'agent-m', 'message': {'content': SECRET}},
+            self.assistant('agent-m', 'claude-old-1', 'low'),
+            self.assistant('agent-m', 'claude-haiku-5-5', 'medium'),
+            self.assistant('agent-m', '<synthetic>', 'high'),
+            self.assistant('other-agent', 'claude-other', 'max'),
+        ])
+        stop = self.stop_after(path)
+        self.assertEqual(stop['model'], 'claude-haiku-5-5')
+        self.assertEqual(stop['effort'], 'medium')
+        data = ''.join(p.read_text(encoding='utf-8') for p in self.run_files())
+        for secret in (SECRET, 'agent-secret-transcript', 'payload-model', 'claude-other'):
+            self.assertNotIn(secret, data)
+
+    def test_missing_or_unusable_transcript_records_no_model(self):
+        self.assertNotIn('model', self.stop_after(self.dir / 'missing.jsonl'))
+        path = self.dir / 'notes.txt'
+        path.write_text(json.dumps(self.assistant('agent-m', 'claude-haiku-5-5')))
+        self.assertNotIn('model', self.stop_after(path, session='claude-session-n'))
+        path = self.transcript([self.assistant('agent-m', '<synthetic>')], name='synthetic.jsonl')
+        self.assertNotIn('model', self.stop_after(path, session='claude-session-s'))
+
+
 if __name__ == '__main__':
     unittest.main()

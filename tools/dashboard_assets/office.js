@@ -183,12 +183,67 @@
     return `s:${session?.run_id || 'run'}:${session?.agent_id || index}`;
   }
 
+  function delegatedKey(task, index = 0) {
+    return task?.session_key || `d:${task?.task_id || index}`;
+  }
+
+  /* Model and effort, read only from the backend's model_info. Anything else
+   * (missing object, unknown source, empty model) is "none": never guessed. */
+  function modelInfo(item) {
+    const info = item?.model_info;
+    if (!info || typeof info !== 'object') return { model: null, effort: null, source: 'none' };
+    const model = typeof info.model === 'string' && info.model.trim() ? info.model.trim() : null;
+    const effort = typeof info.effort === 'string' && info.effort.trim() ? info.effort.trim() : null;
+    const source = info.source === 'recorded' || info.source === 'configured' ? info.source : 'none';
+    if (!model || source === 'none') return { model: null, effort: null, source: 'none' };
+    return { model, effort, source };
+  }
+
+  function entryRaw(entry) {
+    if (entry?.kind === 'session') return entry.session;
+    if (entry?.kind === 'managed') return entry.managed;
+    if (entry?.kind === 'delegated') return entry.task;
+    return entry?.agent;
+  }
+
+  function entryPlatform(entry) {
+    const raw = entryRaw(entry) || {};
+    const value = entry?.kind === 'managed' ? (raw.provider || raw.platform) : raw.platform;
+    const text = typeof value === 'string' ? value.trim() : '';
+    return text && text.toLowerCase() !== 'unknown' ? text : null;
+  }
+
+  /* One short line for the roster: "<platform> · <model> · <effort>", with the
+   * "set:" prefix for configured models and "model not recorded" when absent. */
+  function officeModelText(entry, lang) {
+    const t = translator(lang);
+    const info = modelInfo(entryRaw(entry));
+    const parts = [];
+    const platform = entryPlatform(entry);
+    if (platform) parts.push(platform);
+    if (info.source === 'none') {
+      parts.push(t('office.model.none'));
+    } else {
+      const prefix = info.source === 'configured' ? t('office.model.setPrefix') : '';
+      parts.push(`${prefix}${info.model}`);
+      if (info.effort) parts.push(info.effort);
+    }
+    const titles = {
+      recorded: 'office.model.titleRecorded',
+      configured: 'office.model.titleConfigured',
+      none: 'office.model.titleNone',
+    };
+    return { source: info.source, text: parts.join(' · '), title: t(titles[info.source]) };
+  }
+
   function officeEntries(payload, order) {
     const agents = Array.isArray(payload?.agents) ? payload.agents : [];
     const sessions = Array.isArray(payload?.unlinked_sessions) ? payload.unlinked_sessions : [];
+    const tasks = Array.isArray(payload?.delegated_tasks) ? payload.delegated_tasks : [];
     const entries = [
       ...agents.map((agent, index) => ({ kind: 'agent', key: agentKey(agent, index), agent })),
       ...sessions.map((session, index) => ({ kind: 'session', key: sessionKey(session, index), session })),
+      ...tasks.map((task, index) => ({ kind: 'delegated', key: delegatedKey(task, index), task })),
     ];
     const byKey = new Map(entries.map((entry) => [entry.key, entry]));
     return sortKeys(entries.map((entry) => entry.key), order)
@@ -445,9 +500,12 @@
 
   function summaryCounts(payload, entries) {
     const list = Array.isArray(entries) ? entries : officeEntries(payload, []);
-    const counts = { desks: list.length, agents: 0, unlinked: 0 };
+    const counts = { desks: 0, agents: 0, unlinked: 0, delegated: 0 };
     for (const key of STATUS_BUCKET_ORDER) counts[key] = 0;
     for (const entry of list) {
+      // Delegated tasks are listed, never drawn: they count apart from characters and ghosts.
+      if (entry.kind === 'delegated') { counts.delegated += 1; continue; }
+      counts.desks += 1;
       const status = statusKey(entry.kind === 'session' ? entry.session?.status
         : entry.kind === 'managed' ? entry.managed?.status : entry.agent?.status);
       if (entry.kind === 'session') counts.unlinked += 1;
@@ -483,7 +541,7 @@
         text: summaryBucketLabel(key, count, lang),
       }));
     }
-    const known = new Set([...STATUS_BUCKET_ORDER, 'desks', 'agents', 'unlinked']);
+    const known = new Set([...STATUS_BUCKET_ORDER, 'desks', 'agents', 'unlinked', 'delegated']);
     for (const key of Object.keys(summary)) {
       if (known.has(key) || !summary[key]) continue;
       chips.push(h('span', {
@@ -578,15 +636,17 @@
       renderOfficeEmpty(root, summaryHost, options);
       return;
     }
+    // The desk grid draws only linked agents and unlinked sessions; delegated tasks are roster-only.
+    const deskEntries = entries.filter((entry) => entry.kind !== 'delegated');
     const theme = normalizeTheme(options.theme || payload.theme);
-    const effectiveKeys = entries.map((entry) => entry.key);
+    const effectiveKeys = deskEntries.map((entry) => entry.key);
     const grid = h('div', {
       class: 'office-grid',
       role: 'list',
       'aria-label': translator(lang)('office.title'),
       'data-motion': options.reducedMotion ? 'reduced' : 'full',
     });
-    entries.forEach((entry, index) => {
+    deskEntries.forEach((entry, index) => {
       const card = deskCard(entry, { ...options, theme }, effectiveKeys, index);
       card.setAttribute('role', 'listitem');
       grid.append(card);
@@ -674,7 +734,15 @@
       status: item.status,
       spawnable: item.spawnable !== false,
     }));
-    return [...agents, ...sessions, ...managed];
+    const delegated = (Array.isArray(payload?.delegated_tasks) ? payload.delegated_tasks : []).map((task, index) => ({
+      kind: 'delegated',
+      key: delegatedKey(task, index),
+      task,
+      room: task.room || 'lobby',
+      status: task.status,
+      spawnable: false,
+    }));
+    return [...agents, ...sessions, ...managed, ...delegated];
   }
 
   function buildOfficeShell(root, lang) {
@@ -742,8 +810,7 @@
 
   function officeStatusText(entry, lang) {
     const i18n = ts();
-    const status = entry.kind === 'session' ? entry.session?.status
-      : entry.kind === 'managed' ? entry.managed?.status : entry.agent?.status;
+    const status = entryRaw(entry)?.status;
     return i18n ? i18n.statusLabel(status || 'unknown', lang) : String(status || 'Unknown');
   }
 
@@ -752,6 +819,11 @@
     if (entry.kind === 'managed') {
       const item = entry.managed || {};
       return `${item.name || item.task_id || 'managed'} · ${item.role || 'agent'}`;
+    }
+    if (entry.kind === 'delegated') {
+      // The backend name already carries the role, e.g. "implementer · ab565ec8".
+      const task = entry.task || {};
+      return task.name || task.task_id || 'delegated';
     }
     return entry.agent?.name || shortId(entry.agent?.agent_definition_id, 14);
   }
@@ -810,16 +882,21 @@
       const name = officeEntryName(entry);
       const room = roomLabel(officeEntryRoom(entry), officeMapState.lang);
       const status = officeStatusText(entry, officeMapState.lang);
+      const model = officeModelText(entry, officeMapState.lang);
       const button = h('button', {
         class: 'office-agent-row', type: 'button',
-        'aria-label': t('office.inspectStatus', { name, status }),
+        'aria-label': `${t('office.inspectStatus', { name, status })}. ${model.text}`,
         onclick: (event) => openOfficeEntry(entry, event.currentTarget),
       },
         h('span', { class: 'office-agent-dot', 'data-status': entry.kind === 'session' ? 'unknown'
-          : entry.kind === 'managed' ? entry.managed?.status : entry.agent?.status }),
+          : entryRaw(entry)?.status }),
         h('span', { class: 'office-agent-copy' },
           h('strong', { text: name }),
           h('span', { class: 'office-agent-meta', text: `${room} · ${status}` }),
+          h('span', {
+            class: 'office-agent-model', 'data-source': model.source,
+            title: model.title, text: model.text,
+          }),
         ),
         h('span', { class: 'office-agent-arrow', 'aria-hidden': 'true', text: '›' }),
       );
@@ -833,6 +910,8 @@
       officeMapState.options?.callbacks?.onInspectSession?.(entry.session, trigger);
     } else if (entry.kind === 'managed') {
       officeMapState.options?.callbacks?.onInspectManaged?.(entry.managed, trigger);
+    } else if (entry.kind === 'delegated') {
+      officeMapState.options?.callbacks?.onInspectDelegated?.(entry.task, trigger);
     } else if (entry.agent) {
       officeMapState.options?.callbacks?.onInspect?.(entry.agent, trigger);
     }
@@ -1315,32 +1394,55 @@
     );
   }
 
+  /* Model value for the inspector: "set:" prefix for configured, effort after a dot,
+   * and an empty field (rendered as not attested) when nothing was recorded. */
+  function modelValue(item, lang) {
+    const info = modelInfo(item);
+    if (info.source === 'none') return null;
+    const prefix = info.source === 'configured' ? translator(lang)('office.model.setPrefix') : '';
+    const effort = info.effort ? ` · ${info.effort}` : '';
+    return h('span', { class: 'mono', text: `${prefix}${info.model}${effort}` });
+  }
+
   function unlinkedInspector(session, project, options) {
     const lang = options.lang;
     const t = translator(lang);
     const meta = ts() ? ts().statusMeta(session?.status, lang) : { key: 'unknown' };
     const runId = session?.run_id || null;
+    const delegated = Boolean(session?.delegated);
+    const titleKey = delegated ? 'inspector.delegatedTitle'
+      : session?.managed ? 'inspector.managedTitle' : 'inspector.unlinkedTitle';
+    const leadKey = delegated ? 'inspector.delegatedLead'
+      : session?.managed ? 'inspector.managedLead' : 'inspector.unlinkedLead';
+    // Legacy managed payloads carry a bare model string; use it only when model_info is absent.
+    const model = modelValue(session, lang)
+      || (!session?.model_info && session?.managed && session.model
+        ? h('span', { class: 'mono', text: String(session.model) }) : null);
     return h('div', { class: 'inspector-body' },
       h('header', { class: 'inspector-header' },
         h('div', { class: 'inspector-heading' },
           h('div', { class: 'eyebrow', text: project?.name || t('inspector.title') }),
           h('h2', {
             id: 'inspector-title', class: 'inspector-name',
-            text: session?.managed ? t('inspector.managedTitle') : t('inspector.unlinkedTitle'),
+            text: t(titleKey),
           }),
           h('p', {
             class: 'inspector-role',
-            text: session?.managed
-              ? `${session.role || 'agent'} · ${session.objective || session.task_id || ''}`
-              : t('office.ghostNote'),
+            text: delegated
+              ? `${session.role || 'agent'} · ${session.task_id || ''}`
+              : session?.managed
+                ? `${session.role || 'agent'} · ${session.objective || session.task_id || ''}`
+                : t('office.ghostNote'),
           }),
           h('div', { class: 'inspector-status-row' },
             statusBadge(session?.status, lang),
             h('span', {
               class: 'inspector-status-detail',
-              text: session?.managed
-                ? `${session.managed_status || session.status} · ${session.provider || 'managed'}`
-                : (session?.open ? t('inspector.sessionOpen') : t('inspector.sessionClosed')),
+              text: delegated
+                ? String(session.task_state || session.status || 'unknown')
+                : session?.managed
+                  ? `${session.managed_status || session.status} · ${session.provider || 'managed'}`
+                  : (session?.open ? t('inspector.sessionOpen') : t('inspector.sessionClosed')),
             }),
           ),
         ),
@@ -1356,15 +1458,15 @@
           t('status.openSpanNote'))
         : null,
       h('div', { class: 'inspector-warning' },
-        h('strong', { text: `${session?.managed ? t('inspector.managedTitle') : t('inspector.unlinkedTitle')}. ` }),
-        session?.managed ? t('inspector.managedLead') : t('inspector.unlinkedLead')),
+        h('strong', { text: `${t(titleKey)}. ` }),
+        t(leadKey)),
       section(t('inspector.identity'), null,
         h('dl', { class: 'inspector-fields' },
-          field(t('inspector.name'), session?.managed ? String(session.name || session.task_id || '') : null, { empty: t('inspector.notAttested') }),
-          field(t('inspector.role'), session?.managed ? String(session.role || '') : null, { empty: t('inspector.notAttested') }),
+          field(t('inspector.name'), session?.managed || delegated ? String(session.name || session.task_id || '') : null, { empty: t('inspector.notAttested') }),
+          field(t('inspector.role'), session?.managed || delegated ? String(session.role || '') : null, { empty: t('inspector.notAttested') }),
           field(t('inspector.project'), project?.name ? String(project.name) : null, { empty: t('inspector.notAttested') }),
           field(t('inspector.platform'), session?.platform ? h('span', { class: 'mono', text: String(session.platform) }) : null, { empty: t('inspector.notAttested'), lang: 'en' }),
-          field(t('inspector.model'), session?.managed && session.model ? h('span', { class: 'mono', text: String(session.model) }) : null, { empty: t('inspector.notAttested') }),
+          field(t('inspector.model'), model, { empty: t('inspector.notAttested') }),
           field(t('inspector.nativeSession'), null, { empty: t('inspector.noNativeSession') }),
         ),
       ),
@@ -1381,12 +1483,14 @@
             session.recovery_state ? t(`milestone.recovery.${session.recovery_state}`) : null) : null,
           session?.managed ? field(t('inspector.orphaned'),
             session.orphaned ? t('common.yes') : t('common.no')) : null,
-          field(t('inspector.sessionSpan'), session?.managed
-            ? (session.open ? t('inspector.managedSpanOpen') : t('inspector.managedSpanClosed'))
-            : (session?.open ? t('inspector.sessionOpen') : t('inspector.sessionClosed'))),
+          delegated
+            ? field(t('inspector.taskState'), session.task_state ? String(session.task_state) : null)
+            : field(t('inspector.sessionSpan'), session?.managed
+              ? (session.open ? t('inspector.managedSpanOpen') : t('inspector.managedSpanClosed'))
+              : (session?.open ? t('inspector.sessionOpen') : t('inspector.sessionClosed'))),
           field(t('inspector.sessionDuration'), session?.duration == null ? null : fmtDuration(session.duration)),
           field(t('inspector.sessionLastEvent'), session?.last_event_at ? `${fmtDateTime(session.last_event_at, lang)} · ${fmtRelative(session.last_event_at, lang)}` : null),
-          session?.managed ? field(t('inspector.task'), String(session.task_id || ''), { wide: true }) : null,
+          session?.managed || delegated ? field(t('inspector.task'), String(session.task_id || ''), { wide: true }) : null,
           session?.managed ? field(t('inspector.toolCount'), String(session.tool_count ?? 0)) : null,
           session?.managed ? field(t('inspector.cost'), session.cost == null ? null : `$${Number(session.cost).toFixed(6)}`) : null,
           session?.managed ? field(t('inspector.sessionStarted'), session.started_at ? fmtDateTime(session.started_at, lang) : null) : null,
@@ -1549,6 +1653,10 @@
     agentKey,
     sessionKey,
     officeEntries,
+    normalizedOfficeEntries,
+    officeEntryName,
+    officeModelText,
+    modelInfo,
     summaryCounts,
     renderOffice,
     destroyOffice,

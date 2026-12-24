@@ -125,6 +125,55 @@ class PerformanceTests(unittest.TestCase):
         self.assertFalse(self.get().has_valid_estimate)
 
 
+class ModelEffortTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.root=Path(self.tmp.name)
+        append_event(self.root,'run_1','start',platform='codex',at=100)
+        append_event(self.root,'run_1','agent-start',agent_id='a',at=101,model='ignored-on-start')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def stored(self):
+        return load_events(path_for(self.root,'run_1'))
+
+    def test_model_and_effort_are_stored_only_on_agent_stop(self):
+        append_event(self.root,'run_1','agent-stop',agent_id='a',at=105,
+                     model='gpt-6-luna',effort='max')
+        start=self.stored()[1]
+        stop=self.stored()[2]
+        self.assertNotIn('model',start)
+        self.assertNotIn('effort',start)
+        self.assertEqual(stop['model'],'gpt-6-luna')
+        self.assertEqual(stop['effort'],'max')
+        append_event(self.root,'run_1','agent-start',agent_id='b',at=106)
+        append_event(self.root,'run_1','agent-stop',agent_id='b',at=107,
+                     model='opencode-go/deepseek-v4.1-flash',effort='low_2')
+        self.assertEqual(self.stored()[-1]['model'],'opencode-go/deepseek-v4.1-flash')
+        self.assertEqual(self.stored()[-1]['effort'],'low_2')
+
+    def test_invalid_model_or_effort_is_dropped_silently(self):
+        # Each field is judged alone: (model, effort) -> (kept model?, kept effort?)
+        cases=(('bad model',None,False,False),('x'*200,'max',False,True),
+               ('-model',None,False,False),('ok-model','Max',True,False),
+               ('ok-model','x'*40,True,False),('a\nb',None,False,False))
+        for model,effort,keep_model,keep_effort in cases:
+            append_event(self.root,'run_1','agent-stop',agent_id='a',at=110,
+                         model=model,effort=effort)
+            event=self.stored()[-1]
+            self.assertEqual('model' in event,keep_model,(model,effort))
+            self.assertEqual('effort' in event,keep_effort,(model,effort))
+        append_event(self.root,'run_1','agent-stop',agent_id='a',at=111,
+                     model=None,effort=None)
+        self.assertNotIn('model',self.stored()[-1])
+
+    def test_old_events_without_model_stay_valid(self):
+        append_event(self.root,'run_1','agent-stop',agent_id='a',at=120)
+        summary=analyze('run_1',self.stored())
+        self.assertEqual(summary.subagents,1)
+
+
 if __name__=='__main__':unittest.main()
 
 class VerifiedEventTests(unittest.TestCase):

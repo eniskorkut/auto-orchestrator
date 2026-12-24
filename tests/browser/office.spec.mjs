@@ -88,7 +88,8 @@ test('rooms follow explicit task departments and the room filter scopes the rost
   expect((await officeDebug(page)).stats.roomFilter).toBe('qa');
 
   await page.locator('.room-chip', { hasText: 'All rooms' }).click();
-  await expect(page.locator('.office-agent-row')).toHaveCount(12);
+  // Every listed row, including roster-only delegated tasks, is back in the list.
+  await expect(page.locator('.office-agent-row')).toHaveCount((await officeDebug(page)).entries.length);
   expect((await officeDebug(page)).stats.roomFilter).toBeNull();
 });
 
@@ -390,3 +391,110 @@ for (const viewport of VIEWPORTS) {
     });
   });
 }
+
+/* Routed office payload: one configured agent, a recorded and a source-none
+ * unlinked session, and one delegated task. Other payload fields stay real. */
+async function routeModelOffice(page, { delegated = true } = {}) {
+  await page.route('**/api/projects/*/office', async (route) => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    payload.agents = [{
+      agent_definition_id: 'a_model', name: 'Model Ada', role: 'backend', platform: 'codex',
+      status: 'working', spawnable: false, room: 'lobby',
+      model_info: { model: 'demo-large', effort: 'high', source: 'configured' },
+    }];
+    payload.unlinked_sessions = [
+      {
+        run_id: 'run-luna', agent_id: 'sess-luna', platform: 'codex', status: 'working', open: true,
+        model_info: { model: 'gpt-6-luna', effort: 'max', source: 'recorded' },
+      },
+      {
+        run_id: 'run-none', agent_id: 'sess-none', platform: 'opencode', status: 'completed', open: false,
+        model_info: { model: null, effort: null, source: 'none' },
+      },
+    ];
+    payload.managed_sessions = [];
+    payload.delegated_tasks = delegated ? [{
+      kind: 'delegated', task_id: 'ab565ec8-0000-4000-8000-task', name: 'implementer · ab565ec8', role: 'implementer', platform: 'opencode',
+      status: 'working', task_state: 'running', last_event_at: null, room: 'lobby', room_source: 'delegated',
+      session_key: 'd:ab565ec8-0000-4000-8000-task', spawnable: false,
+      model_info: { model: 'opencode-go/deepseek-v4.1-flash', effort: null, source: 'recorded' },
+    }] : [];
+    await route.fulfill({ response, json: payload });
+  });
+}
+
+test('roster rows show the model and effort source for every worker (English)', async ({ page }) => {
+  await routeModelOffice(page);
+  await openOffice(page);
+  await waitForSettled(page);
+  const rows = page.locator('.office-agent-row');
+  await expect(rows).toHaveCount(4);
+  await expect(page.locator('.office-agent-model')).toHaveText([
+    'codex · set: demo-large · high',
+    'codex · gpt-6-luna · max',
+    'opencode · model not recorded',
+    'opencode · opencode-go/deepseek-v4.1-flash',
+  ]);
+  const sources = await page.locator('.office-agent-model').evaluateAll((nodes) => nodes.map((node) => node.dataset.source));
+  expect(sources).toEqual(['configured', 'recorded', 'none', 'recorded']);
+  await expect(rows.first()).toHaveAttribute('aria-label', /codex · set: demo-large · high$/);
+
+  const debug = await officeDebug(page);
+  const delegated = debug.entries.filter((entry) => entry.kind === 'delegated');
+  expect(delegated.map((entry) => entry.name)).toEqual(['implementer · ab565ec8']);
+  await expect(page.locator('.office-agent-row strong').nth(3)).toHaveText('implementer · ab565ec8');
+  await expect(page.locator('.office-chip[data-bucket="delegated"]')).toHaveCount(0);
+  expect(delegated[0].spawnable).toBe(false);
+  expect(debug.positions.map((position) => position.key)).not.toContain(delegated[0].key);
+  expect(debug.stats.agents).toBe(debug.entries.filter((entry) => entry.spawnable).length);
+
+  await rows.nth(3).click();
+  await expect(page.locator('#inspector-shell')).toBeVisible();
+  await expect(page.locator('.inspector-name')).toHaveText('Delegated task');
+  const field = (label) => page.locator('.inspector-field').filter({ has: page.locator('dt', { hasText: new RegExp(`^${label}$`) }) }).locator('dd');
+  await expect(field('Name')).toHaveText('implementer · ab565ec8');
+  await expect(field('Role')).toHaveText('implementer');
+  await expect(field('Model')).toHaveText('opencode-go/deepseek-v4.1-flash');
+  await expect(page.locator('#inspector-shell')).not.toContainText('Managed session');
+});
+
+test('delegated tasks add no summary chip, with or without tasks', async ({ page }) => {
+  await routeModelOffice(page, { delegated: false });
+  await openOffice(page);
+  await waitForSettled(page);
+  await expect(page.locator('.office-agent-row')).toHaveCount(3);
+  await expect(page.locator('.office-chip[data-bucket="delegated"]')).toHaveCount(0);
+});
+
+test('roster model lines are translated to Turkish', async ({ page }) => {
+  await page.addInitScript(() => {
+    try {
+      localStorage.setItem('ao-language', 'tr');
+    } catch (error) {
+      /* storage unavailable: the page stays in English */
+    }
+  });
+  await routeModelOffice(page);
+  await openOffice(page);
+  await waitForSettled(page);
+  await expect(page.locator('.office-agent-model')).toHaveText([
+    'codex · ayarlanan: demo-large · high',
+    'codex · gpt-6-luna · max',
+    'opencode · model kaydı yok',
+    'opencode · opencode-go/deepseek-v4.1-flash',
+  ]);
+});
+
+test('roster model lines wrap inside a 375px phone without horizontal overflow', async ({ page }) => {
+  await routeModelOffice(page);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await openOffice(page);
+  await waitForSettled(page);
+  await expect(page.locator('.office-agent-model').first()).toBeVisible();
+  const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
+  expect(fits, 'no horizontal page scroll at 375px').toBe(true);
+  const rowsFit = await page.locator('.office-agent-row').evaluateAll((rows) =>
+    rows.every((row) => row.scrollWidth <= row.clientWidth + 1));
+  expect(rowsFit, 'each roster row stays inside its own width').toBe(true);
+});

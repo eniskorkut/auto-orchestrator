@@ -73,6 +73,22 @@ class ManagedOfficeTests(unittest.TestCase):
                          hashlib.sha256(b"ses_raw_should_not_leak").hexdigest()[:12])
         self.assertNotIn("ses_raw_should_not_leak", str(payload))
 
+    def test_managed_session_model_is_recorded_with_no_effort(self):
+        identity = read_process_identity(os.getpid())
+        atomic_write_json(
+            self.root / ".auto-orchestrator" / "teamwork" / "active.json",
+            {"run_id": "managed-office", "owner": identity,
+             "heartbeat_at": __import__("time").time()},
+        )
+        self.engine.record_managed_session(
+            "managed-office", "backend", attempt=1, provider="opencode",
+            session_id="ses_model_check", status="running", model="demo-model")
+        project = {"project_id": "p_" + "1" * 16, "name": "Managed Lab",
+                   "root": str(self.root), "theme": "ai", "agents": []}
+        office = build_office(project, {})
+        self.assertEqual(office["managed_sessions"][0]["model_info"],
+                         {"model": "demo-model", "effort": None, "source": "recorded"})
+
     def test_running_session_without_live_owner_is_orphaned(self):
         self.engine.record_managed_session(
             "managed-office", "backend", attempt=1, provider="opencode",
