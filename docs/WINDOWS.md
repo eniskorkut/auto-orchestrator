@@ -36,6 +36,13 @@ Sonuç değerleri: `Geçti`, `Kısmen`, `Başarısız`, `Denenmedi`, `Atlanıyor
 | Opt-in canlı test (`AO_LIVE_OPENCODE=1`): gerçek `opencode.exe` v2.6.6, tek kısa istem | Geçti | 2026-12-23 | 500b31f | Ana oturum çalıştırdı |
 | Gerçek `codex app-server` (`codex.cmd`, 0.175.0): azaltılmış ortamla `initialize` yanıtı | Kısmen | 2026-12-23 | 500b31f | Worker raporu. Tam Codex turu `managed_exec` üzerinden Windows'ta denenmedi |
 | Yalnızca `.cmd` veya `.bat` olarak kurulu opencode: açık hatayla reddedildi | Geçti | 2026-12-23 | 500b31f | `test_managed_exec.py` `.cmd` reddi testleri. Bkz. aşağıdaki not |
+| Kısmi çalıştırma, f273047: `test_claude_hooks` 19, `test_perf` 19, `test_office_managed` 4, `test_dashboard` 19, `test_dashboard_sse` 8, `test_install` 63 geçti; `test_managed_exec` 46 geçti, 1 atlandı (opt-in canlı test) | Geçti | 2026-12-24 | f273047 | Ana oturum çalıştırdı |
+| Demo dashboard (`python tools/dashboard.py --demo`): Office işçi listesi İngilizce ve Türkçe, `codex · demo-large · high` ve `model kaydı yok` satırları görüldü | Geçti | 2026-12-24 | f273047 | Ana oturum çalıştırdı. Sentetik veri, gerçek ajan yok |
+| `install_global.py --platform codex --dry-run` gerçek kullanıcı profilinde: çıkış 0, 328 dosya kuracağını yazdı; kontrol edilen ayar dosyaları değişmedi | Geçti | 2026-12-24 | f273047 | Ana oturum çalıştırdı. Yalnızca kuru çalıştırma |
+| Global kurulum, CRLF yapılandırmalı `~/.codex/config.toml` (yalnızca bizim bloğumuz): kurulum dosyayı reddediyordu. f273047'de 7 test düştü: 2 symlink hakkı, 4 LF/CRLF karşılaştırması, 1 gerçek hata | Başarısız | 2026-12-24 | f273047 | Gerçek hata a9d9003 ile düzeltildi |
+| `test_global_install`: `CodexUserConfigSubagentTests` 14 geçti; diğer 33 test: 29 geçti, 4 atlandı (symlink), 0 başarısız | Geçti | 2026-12-24 | a9d9003 | Ana oturum çalıştırdı |
+| `test_hooks` + `test_office_model`: 52 geçti, 2 atlandı (Windows); Linux'ta 54 geçti, symlink testleri dahil. CRLF yapılandırmada kur, ikinci kur ve kaldır: dosya byte byte aynı (sahte model listesi) | Geçti | 2026-12-24 | a9d9003 | Ana oturum çalıştırdı (testler, Windows ve Linux). Kur, ikinci kur ve kaldır: Worker raporu |
+| Global Codex kurulumu gerçek kullanıcı profilinde ve gerçek bir Codex alt ajanının model kaydı | Denenmedi | - | - | Yalnızca kuru çalıştırma yapıldı |
 | Geçit arka planda başlatma ve durdurma | Denenmedi | - | - | Kod var, test edilmedi |
 | OpenCode global yapılandırma klasörü (`%APPDATA%\opencode`) | Denenmedi | - | - | Yol doğrulanmadı |
 | Codex, Cursor, OpenCode ve Antigravity'de ortak teamwork ve grill-me komutları (canlı kullanım) | Denenmedi | - | - | - |
@@ -328,11 +335,11 @@ git rev-parse --short HEAD
 
 ## 10. Atlanan testler
 
-Sayılar `python -m pytest -q -rs -p no:cacheprovider` çıktısından alındı. Ölçüm: 8cc52f1'de tam paket, 32 atlama (ana oturum). Önceki ölçümler: 24b0c6f'te 58, 402978b'de 57. Aradaki fark: `500b31f` ile `test_managed_exec.py` içindeki 24 atlama kalktı, f1ce33f ve 8cc52f1 arasında `test_git_memory_hook.py` içindeki 2 atlama kalktı. Aşağıdaki gruplar 32 atlamaya göredir.
+Sayılar `python -m pytest -q -rs -p no:cacheprovider` çıktısından alındı. Ölçüm: 8cc52f1'de tam paket, 32 atlama (ana oturum). Önceki ölçümler: 24b0c6f'te 58, 402978b'de 57. Aradaki fark: `500b31f` ile `test_managed_exec.py` içindeki 24 atlama kalktı, f1ce33f ve 8cc52f1 arasında `test_git_memory_hook.py` içindeki 2 atlama kalktı. Aşağıdaki gruplar a9d9003 içindir: 38 atlama. 32 ölçüldü (8cc52f1, tam paket). 38 hesaptır (32 + 6: `global_install` 4, `hooks` 1, `office_model` 1); bu commit'te tam paket çalıştırılmadı.
 
 | Grup | Sayı | Atlanan dosyalar | Kanıtlanmayan |
 |---|---|---|---|
-| Symlink izni yok (WinError 1314, Geliştirici Modu kapalı) | 22 | a2a_gateway 1, acp_client 3, field_report_hardening 2, graph_hook 1, project_identity 1, project_memory 1, project_registry 4, router_quality_v62 2, task_card_worker 1, teamwork_chat 1, v78_handoff_contract 1, v79_test_evidence 1, v80_dispatch 2, v80_receipt 1 | Symlink kenar durumları. Geliştirici Modu açık ortamda denenmedi |
+| Symlink izni yok (WinError 1314, Geliştirici Modu kapalı) | 28 | a2a_gateway 1, acp_client 3, field_report_hardening 2, graph_hook 1, project_identity 1, project_memory 1, project_registry 4, router_quality_v62 2, task_card_worker 1, teamwork_chat 1, v78_handoff_contract 1, v79_test_evidence 1, v80_dispatch 2, v80_receipt 1, global_install 4, hooks 1, office_model 1 | Symlink kenar durumları. Geliştirici Modu açık ortamda denenmedi |
 | Opt-in canlı test (`AO_LIVE_OPENCODE=1`) | 1 | managed_exec 1 | Tam Codex turu `managed_exec` üzerinden Windows'ta denenmedi. Canlı opencode testi yalnızca tek kısa istemle yapıldı |
 | Yalnızca POSIX (`/bin/sh`, izin bitleri, süreç grubu) | 7 | task_card_worker 3, field_report_hardening 1, graph_hook 1, run_owner 1, vault 1 | Hook'un Linux'ta gerçek commit ile ve PATH'inde `sh` olmayan git istemcisiyle denenmesi; sh betikleri, izin bitleri, süreç grubu |
 | Diğer | 2 | acp_client 1 (SIGTERM), project_identity 1 (kilit stresi) | Windows'a özel süreç sonlandırma ve kilit davranışı |
